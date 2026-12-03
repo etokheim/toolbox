@@ -186,7 +186,9 @@ export class LiveRowDragController<T = unknown> {
     const sourceSet = new Set<unknown>(source);
     const isTree = !!treePlugin && this.#rows.some((row) => meta(row) !== undefined);
     const tree: RowTreeAccess<T> = {
-      depth: (row) => meta(row)?.depth ?? 0,
+      // Synthetic group rows composed into a tree (parent-scoped GroupingRows) have no
+      // tree metadata; their absolute depth keeps the lifted subtree contiguous.
+      depth: (row) => meta(row)?.depth ?? (row as { __groupDepth?: number } | null)?.__groupDepth ?? 0,
       parent: (row) => {
         const key = meta(row)?.parentKey;
         return key == null ? null : ((treePlugin?.getRowByKey(key) as T | undefined) ?? null);

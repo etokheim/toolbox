@@ -370,6 +370,41 @@ describe('RowDragDropPlugin livePreview', () => {
     expect(p.children).toEqual([p1]);
   });
 
+  it('carries synthetic group rows nested in a tree parent with its subtree', () => {
+    const c: Row = { id: 'c' };
+    const p: Row = { id: 'p', children: [c] };
+    const q: Row = { id: 'q' };
+    const r: Row = { id: 'r' };
+    // A parent-scoped group header between p and its child: no tree metadata, only `__groupDepth`.
+    const g = { id: 'g', __isGroupRow: true, __groupDepth: 1 } as Row;
+    const view = [p, g, c, q, r];
+    const meta = new Map<Row, Meta>([
+      [p, { key: 'p', depth: 0, hasChildren: true, isExpanded: true, parentKey: null }],
+      [c, { key: 'c', depth: 2, hasChildren: false, isExpanded: false, parentKey: 'p' }],
+      [q, { key: 'q', depth: 0, hasChildren: false, isExpanded: false, parentKey: null }],
+      [r, { key: 'r', depth: 0, hasChildren: false, isExpanded: false, parentKey: null }],
+    ]);
+    const byKey = new Map([...meta].map(([row, m]) => [m.key, row]));
+    const tree = {
+      getRowMeta: (row: Row) => meta.get(row),
+      getRowByKey: (key: string) => byKey.get(key),
+      getChildrenField: () => 'children',
+    };
+    const { body, grid, render } = setup([p, q, r], {}, { tree });
+    grid.rows = view;
+    render(view);
+
+    const { target, y } = dragRow(body, 0, 3 * H);
+    expect(rowEl(body, 1).classList.contains('tbw-row-lifted')).toBe(true);
+    expect(rowEl(body, 2).classList.contains('tbw-row-lifted')).toBe(true);
+    expect(rowEl(body, 3).classList.contains('tbw-row-lifted')).toBe(false);
+    pointer('pointerup', target, y);
+    vi.runAllTimers();
+    const detail = events(grid, 'row-move')[0].detail as RowMoveDetail<Row>;
+    expect(detail.movedRows).toEqual([p]);
+    expect(p.children).toEqual([c]);
+  });
+
   it('does not start from interactive elements, opt-out markers or a vetoing guard', () => {
     const shouldStartDrag = vi.fn(() => true);
     const { body } = setup(flat(), { shouldStartDrag });
