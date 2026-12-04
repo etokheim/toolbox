@@ -95,7 +95,8 @@ export function layoutAncestors(
       released = true;
     }
     position();
-    if (released) break;
+    // A retired candidate restores the prior stack height, so retrying it would never progress.
+    if (released || frames[frames.length - 1]?.index !== candidate) break;
   }
   return frames;
 }
