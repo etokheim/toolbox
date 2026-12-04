@@ -99,6 +99,37 @@ describe('active ancestor layout', () => {
     expect(rowAt.mock.calls.length).toBeLessThan(20);
   });
 
+  it('stops when a pushed descendant is retired by its scope end', () => {
+    const levels = [1, 2, 3, 1];
+    const heights = [20, 20, 40, 20];
+    const offsets = [0, 20, 40, 80, 100];
+    const rows = levels.map((level) => ({ level }));
+    const metadata = new Map<unknown, { level: number }>(rows.map((row) => [row, row]));
+    const index = buildAncestorIndex(rows, (row) => metadata.get(row));
+    const rowAt = (offset: number) =>
+      Math.max(
+        0,
+        offsets.findIndex((_, i) => offset < offsets[i + 1]),
+      );
+    const heightAt = vi.fn((i: number) => {
+      if (heightAt.mock.calls.length > 100) throw new Error('layout did not converge');
+      return heights[i];
+    });
+    const frames = layoutAncestors(
+      index,
+      rows.map(() => true),
+      (i) => offsets[i],
+      heightAt,
+      rowAt,
+      45,
+      100,
+      (offset) => ({ owner: rowAt(offset), surface: rowAt(offset) }),
+      // A bottom slot shortens row 1's scope so it retires at the stack edge.
+      (i) => (i === 1 ? 50 : offsets[index.subtreeEnds[i]]),
+    );
+    expect(frames).toEqual([{ index: 0, top: 0, height: 20 }]);
+  });
+
   it('indexes excluded parents before scroll and does not pull unscrolled deep rows into view', () => {
     const rows = Array.from({ length: 500 }, (_, i) => ({ level: i + 1 }));
     const metadata = new Map<unknown, { level: number }>(rows.map((row) => [row, row]));
