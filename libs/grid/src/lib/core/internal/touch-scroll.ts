@@ -387,6 +387,22 @@ function nestedWheelOwner(event: WheelEvent, scrollArea: HTMLElement): boolean {
 }
 
 /**
+ * Swallow a horizontal-dominant trackpad delta that hits the grid's horizontal edge, so
+ * browsers (Safari ignores `overscroll-behavior-x` here) don't turn it into a history
+ * swipe. Vertical / Shift-mapped deltas and nested scrollers are untouched.
+ */
+function guardHorizontalEdge(e: WheelEvent, scrollArea: HTMLElement): void {
+  if (e.shiftKey || Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return;
+  const maxX = scrollArea.scrollWidth - scrollArea.clientWidth;
+  if (maxX <= 0 || nestedWheelOwner(e, scrollArea)) return;
+  const rtl = getComputedStyle(scrollArea).direction === 'rtl';
+  const left = rtl ? -maxX : 0;
+  const right = rtl ? 0 : maxX;
+  if ((e.deltaX < 0 && scrollArea.scrollLeft <= left) || (e.deltaX > 0 && scrollArea.scrollLeft >= right))
+    e.preventDefault();
+}
+
+/**
  * Forward wheel gestures from the content area to the faux scrollbar / scroll area.
  *
  * The content area never scrolls natively (rows are positioned via transforms), so
@@ -419,16 +435,18 @@ export function setupWheelScrollListeners(
         fauxScrollbar.scrollHeight <= fauxScrollbar.clientHeight
       ) {
         const host = gridContentEl.closest<HTMLElement>('tbw-grid, [data-tbw-grid]');
-        if (!host || nestedWheelOwner(e, scrollArea)) return;
+        if (!host || nestedWheelOwner(e, scrollArea)) return guardHorizontalEdge(e, scrollArea);
         const owner = outerWheelOwner(host, e.deltaY);
-        if (!owner) return;
+        if (!owner) return guardHorizontalEdge(e, scrollArea);
         const areaStyle = getComputedStyle(scrollArea);
-        if (areaStyle.overscrollBehaviorY === 'contain' || areaStyle.overscrollBehaviorY === 'none') return;
+        if (areaStyle.overscrollBehaviorY === 'contain' || areaStyle.overscrollBehaviorY === 'none')
+          return guardHorizontalEdge(e, scrollArea);
         const maxX = scrollArea.scrollWidth - scrollArea.clientWidth;
         const rtl = areaStyle.direction === 'rtl';
         const minX = rtl ? -maxX : 0;
         const endX = rtl ? 0 : maxX;
-        if (!((e.deltaX > 0 && scrollArea.scrollLeft < endX) || (e.deltaX < 0 && scrollArea.scrollLeft > minX))) return;
+        if (!((e.deltaX > 0 && scrollArea.scrollLeft < endX) || (e.deltaX < 0 && scrollArea.scrollLeft > minX)))
+          return guardHorizontalEdge(e, scrollArea);
         const style = getComputedStyle(gridContentEl);
         const line = Number.parseFloat(style.lineHeight) || Number.parseFloat(style.fontSize) * 1.2;
         const xScale = e.deltaMode === 1 ? line : e.deltaMode === 2 ? scrollArea.clientWidth : 1;
@@ -449,7 +467,7 @@ export function setupWheelScrollListeners(
         if (canScroll) {
           e.preventDefault();
           scrollArea.scrollLeft += delta;
-        }
+        } else guardHorizontalEdge(e, scrollArea);
       } else if (!isHorizontal) {
         const { scrollTop, scrollHeight, clientHeight } = fauxScrollbar;
         const canScroll = (e.deltaY > 0 && scrollTop < scrollHeight - clientHeight) || (e.deltaY < 0 && scrollTop > 0);

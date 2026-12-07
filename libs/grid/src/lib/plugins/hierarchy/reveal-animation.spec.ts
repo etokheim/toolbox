@@ -48,6 +48,19 @@ describe('reveal animation ownership', () => {
     expect(row.classList.contains('tbw-tree-fade-in')).toBe(false);
   });
 
+  it('sets motion vars inline and removes them when the reveal ends', () => {
+    const body = document.createElement('div');
+    const row = document.createElement('div');
+    body.append(row);
+    document.body.append(body);
+    const animation = new RevealAnimation();
+    animation.apply(row, 'k', 'tbw-tree-slide-in', { '--tbw-reveal-travel': '32px' });
+    expect(row.style.getPropertyValue('--tbw-reveal-travel')).toBe('32px');
+    animation.clear();
+    expect(row.style.getPropertyValue('--tbw-reveal-travel')).toBe('');
+    expect(row.classList.contains('tbw-tree-slide-in')).toBe(false);
+  });
+
   it('prunes class-stripped reveals without resolving the flag', () => {
     const { body, row, animation } = fixture();
     const enabled = vi.fn(() => true);

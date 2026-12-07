@@ -112,6 +112,8 @@
       overflow-x: auto;
       overflow-y: hidden;
       overflow-anchor: none;
+      /* Horizontal overscroll must not chain into browser back/forward swipes. */
+      overscroll-behavior-x: contain;
     }
 
     .rows-body-wrapper {

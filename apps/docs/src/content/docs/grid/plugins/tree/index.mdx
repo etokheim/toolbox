@@ -483,6 +483,27 @@ features: { tree: { animation: false, ... } }
 Animation respects the grid-level `animation.mode` setting.
 :::
 
+#### Expand / collapse motion
+
+Expanding or collapsing uses *tail travel*: the layout jumps straight to its final
+position and only the last `--tbw-toggle-motion-distance` (32px) animates, using
+`transform` and `opacity` only. Revealed rows slide out of the parent and fade in,
+with a stagger that winds down along an ease-out curve. Rows below the group settle
+over the same distance, with no overshoot. On collapse, the first few child rows
+remain as inert ghost copies that slide up into the parent while they fade. The
+ghosts are removed when the motion ends, or sooner on scroll, a re-render or another
+toggle. Expands taller than the viewport animate as one block, and the clicked row
+stays anchored. Newly revealed rows get a short tint that fades out. Under
+`prefers-reduced-motion` all travel is removed, but the fade and tint remain.
+
+### Recursive expand / collapse
+
+Hold <kbd>Ctrl</kbd>/<kbd>⌘</kbd>, <kbd>Shift</kbd> or <kbd>Alt</kbd>/<kbd>⌥</kbd>
+while clicking a toggle to expand or collapse the whole subtree. With the focused
+row's toggle cell, <kbd>Shift</kbd>+<kbd>→</kbd> expands the subtree and
+<kbd>Shift</kbd>+<kbd>←</kbd> collapses it. A recursive collapse also closes every
+descendant, so a later plain click reopens only one level.
+
 ### Tree Column
 
 By default, the tree toggle and indentation appear on the first visible column. Use `treeColumn` to target a specific column — useful when combining with pinned columns or when the first column is narrow:
@@ -572,8 +593,13 @@ The tree plugin supports CSS custom properties for theming. Override these on `t
 | `--tbw-tree-toggle-size` | `1.25em` (~20px) | Toggle icon and spacer width |
 | `--tbw-tree-indent-width` | `var(--tbw-tree-toggle-size)` | Indentation per level (must be ≥ toggle size) |
 | `--tbw-tree-accent` | `var(--tbw-color-accent)` | Toggle icon hover color |
-| `--tbw-animation-duration` | `200ms` | Expand/collapse animation |
-| `--tbw-animation-easing` | `ease-out` | Animation curve |
+| `--tbw-toggle-motion-duration` | `240ms` | Expand/collapse travel (tail travel and settle) |
+| `--tbw-toggle-motion-easing` | `cubic-bezier(0.16, 1, 0.3, 1)` | Travel curve (ease-out, no overshoot) |
+| `--tbw-toggle-motion-distance` | `32px` | Distance of the animated tail; the rest of the move is instant |
+| `--tbw-toggle-fade-duration` | `180ms` | Linear opacity fade of revealed rows |
+| `--tbw-toggle-stagger` | `120ms` | Total ease-out stagger budget across revealed rows |
+| `--tbw-reveal-highlight-color` | accent at 16% | Brief tint on newly revealed rows |
+| `--tbw-reveal-highlight-duration` | `600ms` | Fade-out of the tint (kept under reduced motion) |
 
 :::note
 `--tbw-tree-indent-width` defaults to `--tbw-tree-toggle-size` to ensure leaf nodes align with parent nodes. If you override indent width, ensure it's at least as wide as the toggle icon.
@@ -587,7 +613,7 @@ tbw-grid {
   --tbw-tree-toggle-size: 1.5em; /* Larger toggle icons */
   --tbw-tree-indent-width: 1.75em; /* Slightly wider indent */
   --tbw-tree-accent: #10b981;
-  --tbw-animation-duration: 150ms;
+  --tbw-toggle-motion-duration: 180ms;
 }
 ```
 

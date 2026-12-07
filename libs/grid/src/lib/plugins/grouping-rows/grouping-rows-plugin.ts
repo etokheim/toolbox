@@ -17,7 +17,7 @@ import type { PublicGrid, RowElementInternal } from '../../core/types';
 import type { HierarchyContributor, HierarchyNode, HierarchyRowMeta, HierarchySiblingContext } from '../hierarchy';
 import { buildHierarchy, HierarchyPlugin } from '../hierarchy';
 import { FLAT_HIERARCHY, hasDefaultHierarchyHooks, type HierarchyModel } from '../hierarchy/hierarchy';
-import { RevealAnimation } from '../hierarchy/reveal-animation';
+import { hasRecursiveModifier, resolveToggleMotion, ToggleReveal } from '../hierarchy/toggle-motion';
 import type {
   DataSourceChildrenDetail,
   DataSourceDataDetail,
@@ -27,6 +27,8 @@ import type {
   ViewportMappingResponse,
 } from '../server-side/datasource-types';
 import {
+  expandRecursively,
+  expandedDescendants,
   collapseScopedPeers,
   collapseUnscopedPeers,
   buildGroupedRowModel,
@@ -265,7 +267,13 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
   private isActive = false;
   private previousVisibleKeys = new Set<unknown>();
   private keysToAnimate = new Set<unknown>();
-  #reveal = new RevealAnimation();
+  readonly #fx = new ToggleReveal(
+    () => this.gridElement,
+    (element) => this.#renderedRevealKey(element),
+    () =>
+      resolveToggleMotion(this.config.animation, this.isAnimationEnabled, this.grid?.effectiveConfig?.animation?.mode),
+    ['tbw-group-slide-in', 'tbw-group-fade-in'],
+  );
   /** Track if initial defaultExpanded has been applied */
   private hasAppliedDefaultExpanded = false;
   /**
@@ -359,19 +367,12 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
   #anyGroup = false;
   #childExpansion = new ChildGroupExpansion();
   #nestedParents = new Map<string, { scope: string | null; parent: string | null }>();
+  /** Groups whose whole subtree the next build expands (see `expandRecursively`). */
+  #recursiveRoots = new Set<string>();
   #rootKeys = new RootGroupKeys();
   // #endregion
 
   // #region Animation
-
-  /**
-   * Get expand/collapse animation style from plugin config.
-   * Uses base class isAnimationEnabled to respect grid-level settings.
-   */
-  private get animationStyle(): ExpandCollapseAnimation {
-    if (!this.isAnimationEnabled) return false;
-    return this.config.animation ?? 'slide';
-  }
 
   // #endregion
 
@@ -387,7 +388,8 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     this.isActive = false;
     this.previousVisibleKeys.clear();
     this.keysToAnimate.clear();
-    this.#reveal.clear();
+    this.#fx.clear();
+    this.#recursiveRoots.clear();
     this.hasAppliedDefaultExpanded = false;
     this.pendingExpansion = undefined;
     this.groupConfigDirty = false;
@@ -807,9 +809,14 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
         keyPaths: isRoot ? this.#rootKeys.paths : undefined,
       });
 
-    const grouped = isRoot
-      ? this.#buildRootGroups(build)
-      : this.#childExpansion.build(build, config, this.expandedKeys, context.parentKey ?? '', this.#pending);
+    const grouped = expandRecursively(
+      this.#recursiveRoots,
+      this.expandedKeys,
+      isRoot
+        ? this.#buildRootGroups(build)
+        : this.#childExpansion.build(build, config, this.expandedKeys, context.parentKey ?? '', this.#pending),
+      build,
+    );
     if (!isRoot && this.#pending !== undefined) this.#pendingApplied = true;
     if (grouped.length === 0) return nodes;
 
@@ -841,7 +848,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     this.#rootKeys.prepare(false, this.expandedKeys);
     const input = [...rows];
     const groupSortDirections = this.resolveGroupSortDirections(input, { parent: null, depth: 0 });
-    const grouped = this.#buildRootGroups((expanded, initialExpanded) =>
+    const build = (expanded: Set<string>, initialExpanded?: Set<string>) =>
       buildGroupedRowModel({
         rows: input,
         config: this.config,
@@ -849,14 +856,15 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
         initialExpanded,
         groupSortDirections,
         keyPaths: this.#rootKeys.paths,
-      }),
-    );
+      });
+    const grouped = expandRecursively(this.#recursiveRoots, this.expandedKeys, this.#buildRootGroups(build), build);
     this.#anyGroup = grouped.length > 0;
     this.#finishRows(grouped);
     return { rows: this.#anyGroup ? flattenGroupRows(grouped, meta) : input, positions: meta };
   }
 
   #finishRows(flat: RenderRow[]): boolean {
+    this.#recursiveRoots.clear();
     this.isActive = this.#anyGroup;
     this.flattenedRows = this.#anyGroup ? flat : [];
     this.previousVisibleKeys = collectVisibleRowKeys(flat, this.previousVisibleKeys, this.keysToAnimate, (item) =>
@@ -937,7 +945,9 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
       if (target?.closest(`.${GridClasses.GROUP_TOGGLE}`)) {
         // #568: claim but ignore the `dblclick` core routes here — its two clicks already toggled
         if (event.originalEvent.type === 'dblclick') return true;
-        this.toggle(row.__groupKey as string);
+        const key = row.__groupKey as string;
+        if (hasRecursiveModifier(event.originalEvent)) this.#toggle(key, true);
+        else this.toggle(key);
         return true; // Prevent default
       }
     }
@@ -946,8 +956,9 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
   /** @internal */
   override onKeyDown(event: KeyboardEvent): boolean | void {
     if (isControlEvent(event, this.gridElement)) return;
-    // SPACE toggles expansion on group rows
-    if (event.key !== ' ') return;
+    // SPACE toggles one level; Shift+→ / Shift+← expand / collapse the whole subtree.
+    const recursive = event.shiftKey && (event.key === 'ArrowRight' || event.key === 'ArrowLeft');
+    if (event.key !== ' ' && !recursive) return;
     // Inputs (e.g. in a custom group renderer) own Space (#546).
     if (isFormFieldKeyTarget(event)) return;
 
@@ -958,7 +969,9 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     if (!row?.__isGroupRow || row.__groupCollapsible === false) return;
 
     event.preventDefault();
-    this.toggle(row.__groupKey as string);
+    const key = row.__groupKey as string;
+    if (recursive) this.#toggle(key, true, event.key === 'ArrowRight');
+    else this.toggle(key);
 
     // Restore focus styling after render completes via render pipeline
     this.requestRenderWithFocus();
@@ -1020,8 +1033,9 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     }
 
     // Helper to toggle expansion
-    const handleToggle = () => {
-      this.toggle(row.__groupKey);
+    const handleToggle = (event?: MouseEvent) => {
+      if (event && hasRecursiveModifier(event)) this.#toggle(row.__groupKey, true);
+      else this.toggle(row.__groupKey);
     };
 
     // Default group row rendering - keep data-grid-row class for focus/keyboard navigation
@@ -1061,35 +1075,14 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     this.#disclosures.refresh();
     this.#releaseRowMetadata(this.isActive);
     const body = this.gridElement?.querySelector('.rows') ?? null;
-    // Resolve lazily: animationStyle reads computed style, and most renders have nothing to animate.
-    let resolved: ExpandCollapseAnimation | undefined;
-    const animation = () => (resolved ??= this.animationStyle);
-    this.#reveal.reconcile(
-      body,
-      (element) => this.#renderedRevealKey(element),
-      () => this.isActive && animation() !== false,
-    );
-    if (!this.isActive || !body || this.keysToAnimate.size === 0) return;
-    const style = animation();
-    if (style === false) return;
-    const animClass = style === 'fade' ? 'tbw-group-fade-in' : 'tbw-group-slide-in';
-
-    for (const rowEl of body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')) {
-      const key = this.#renderedRevealKey(rowEl);
-      if (key !== undefined && this.keysToAnimate.has(key)) {
-        this.#reveal.apply(rowEl, key, animClass);
-      }
-    }
+    this.#fx.begin(body, this.isActive);
+    this.#fx.revealIn(this.isActive ? body : null, this.keysToAnimate);
     this.keysToAnimate.clear();
   }
 
   /** @internal */
   override onScrollRender(): void {
-    this.#reveal.reconcile(
-      this.gridElement?.querySelector('.rows') ?? null,
-      (element) => this.#renderedRevealKey(element),
-      () => this.isActive,
-    );
+    this.#fx.scroll(this.gridElement?.querySelector('.rows'), this.isActive);
   }
 
   #renderedRevealKey(element: HTMLElement): unknown {
@@ -1292,8 +1285,16 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
    * @param key - The group key to toggle
    */
   toggle(key: string): void {
+    this.#toggle(key, false);
+  }
+
+  /**
+   * `recursive` applies the new state to every descendant group (modifier-click / Shift+Arrow).
+   * An `isExpanding` equal to the current state leaves `key` as is and only updates the subtree.
+   */
+  #toggle(key: string, recursive: boolean, isExpanding = !this.expandedKeys.has(key)): void {
     if (this.#isFixedGroup(key)) return;
-    const isExpanding = !this.expandedKeys.has(key);
+    this.#fx.capture(`group:${key}`, !isExpanding);
     const config = this.config;
 
     // Find the group to get its depth for accordion mode
@@ -1302,7 +1303,10 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
       typeof config.accordion === 'function' ? !!group && config.accordion(group.depth) : config.accordion;
 
     // In accordion mode, collapse sibling groups when expanding
-    if (accordion && isExpanding && group) {
+    const unchanged = isExpanding === this.expandedKeys.has(key);
+    if (unchanged) {
+      // Already in the requested state: the subtree still follows (Shift+Arrow).
+    } else if (accordion && isExpanding && group) {
       this.expandedKeys = this.#nestedParents.has(key)
         ? collapseScopedPeers(this.expandedKeys, key, this.#nestedParents)
         : collapseUnscopedPeers(this.expandedKeys, key, group.depth, this.flattenedRows);
@@ -1310,6 +1314,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     } else {
       this.expandedKeys = toggleGroupExpansion(this.expandedKeys, key);
     }
+    if (recursive) this.#markRecursive(key, isExpanding);
 
     this.broadcast<GroupToggleDetail>('group-toggle', {
       key,
@@ -1319,19 +1324,24 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
       expandedKeys: [...this.expandedKeys],
     });
 
-    this.#notifyPreDefinedToggle(key, isExpanding);
+    if (!unchanged) this.#notifyPreDefinedToggle(key, isExpanding);
 
     // Announce group state change for screen readers
-    const expanded = this.expandedKeys.has(key);
     const groupName = group?.value != null ? String(group.value) : key;
-    if (expanded) {
-      const rowCount = group?.rows?.length ?? 0;
-      announce(this.gridElement, getA11yMessage(this.gridElement, 'groupExpanded', groupName, rowCount));
-    } else {
-      announce(this.gridElement, getA11yMessage(this.gridElement, 'groupCollapsed', groupName));
-    }
+    const message = isExpanding
+      ? getA11yMessage(this.gridElement, 'groupExpanded', groupName, group?.rows?.length ?? 0)
+      : getA11yMessage(this.gridElement, 'groupCollapsed', groupName);
+    announce(this.gridElement, message);
 
     this.requestRender();
+  }
+
+  /** Recursive expand resolves while building; recursive collapse closes expanded descendants now. */
+  #markRecursive(key: string, expand: boolean): void {
+    if (expand) this.#recursiveRoots.add(key);
+    else
+      for (const d of expandedDescendants(this.flattenedRows, key, this.expandedKeys, this.#nestedParents))
+        this.expandedKeys.delete(d);
   }
 
   #notifyPreDefinedToggle(key: string, isExpanding: boolean): void {

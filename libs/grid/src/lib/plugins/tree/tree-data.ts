@@ -4,6 +4,7 @@
  * Pure functions for tree flattening, expansion, and traversal.
  */
 
+import type { Subscribable } from '../server-side/datasource-types';
 import type { FlattenedTreeRow, TreeConfig as FullTreeConfig, TreeRow } from './types';
 
 type TreeConfig = Omit<FullTreeConfig, 'disclosureRenderer'>;
@@ -200,4 +201,38 @@ export function expandToKey(
     newExpanded.add(path[i]);
   }
   return newExpanded;
+}
+
+/**
+ * Take-one subscription: deliver the first emission or error, then unsubscribe —
+ * a never-completing (subject-like) source must not stay subscribed once
+ * consumed, or after `signal` aborts.
+ */
+export function subscribeOnce<T>(
+  source: Subscribable<T>,
+  next: (value: T) => void,
+  error: (error: unknown) => void,
+  signal: AbortSignal,
+): void {
+  let settled = false;
+  let active: { unsubscribe(): void } | null = null;
+  const release = (): void => {
+    settled = true;
+    active?.unsubscribe();
+    active = null;
+  };
+  const subscription = source.subscribe({
+    next: (value) => {
+      next(value);
+      release();
+    },
+    error: (err) => {
+      error(err);
+      release();
+    },
+  });
+  // A synchronous emission ran `release()` before `subscription` was bound.
+  if (settled) return subscription.unsubscribe();
+  active = subscription;
+  signal.addEventListener('abort', release, { once: true });
 }

@@ -108,35 +108,5 @@
       --tbw-spinner-size: var(--tbw-tree-toggle-size, 1.25em);
       flex-shrink: 0;
     }
-
-    /* Slide animation for child rows appearing */
-    .data-grid-row.tbw-tree-slide-in {
-      animation: tbw-tree-slide-in var(--tbw-animation-duration, 200ms) var(--tbw-animation-easing, ease-out) forwards;
-    }
-
-    /* Fade animation for child rows appearing */
-    .data-grid-row.tbw-tree-fade-in {
-      animation: tbw-tree-fade-in var(--tbw-animation-duration, 200ms) var(--tbw-animation-easing, ease-out) forwards;
-    }
-  }
-
-  @keyframes tbw-tree-slide-in {
-    from {
-      opacity: 0;
-      transform: translateX(-8px);
-    }
-    to {
-      opacity: 1;
-      transform: translateX(0);
-    }
-  }
-
-  @keyframes tbw-tree-fade-in {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
   }
 } /* End @layer tbw-plugins */

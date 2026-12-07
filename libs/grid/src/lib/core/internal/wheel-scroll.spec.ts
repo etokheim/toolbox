@@ -188,3 +188,73 @@ describe('outer mixed-axis wheel ownership', () => {
     expect(outer.scrollTop).toBe(120);
   });
 });
+
+describe('horizontal edge history-swipe guard', () => {
+  let host: HTMLElement;
+  let area: HTMLElement;
+  let content: HTMLElement;
+  let faux: HTMLElement;
+  let abort: AbortController;
+
+  function size(element: HTMLElement, values: Record<string, number>) {
+    for (const [key, value] of Object.entries(values))
+      Object.defineProperty(element, key, { configurable: true, value });
+  }
+
+  function wheel(init: WheelEventInit = {}, target: HTMLElement = content) {
+    const event = new WheelEvent('wheel', { bubbles: true, composed: true, cancelable: true, ...init });
+    for (const key of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey'] as const) {
+      Object.defineProperty(event, key, { value: init[key] ?? false });
+    }
+    target.dispatchEvent(event);
+    return event;
+  }
+
+  beforeEach(() => {
+    host = document.createElement('tbw-grid');
+    area = document.createElement('div');
+    content = document.createElement('div');
+    faux = document.createElement('div');
+    area.style.overflowX = 'auto';
+    host.append(area, faux);
+    area.append(content);
+    document.body.append(host);
+    size(area, { clientWidth: 600, scrollWidth: 1600 });
+    size(faux, { clientHeight: 400, scrollHeight: 1000 });
+    abort = new AbortController();
+    setupWheelScrollListeners(content, { fauxScrollbar: faux, scrollArea: area }, abort.signal);
+  });
+
+  afterEach(() => {
+    abort.abort();
+    host.remove();
+  });
+
+  it('cancels horizontal deltas only at the edge in their direction', () => {
+    expect(wheel({ deltaX: -40 }).defaultPrevented).toBe(true);
+    expect(area.scrollLeft).toBe(0);
+    expect(wheel({ deltaX: -40, deltaY: 5 }).defaultPrevented).toBe(true);
+    area.scrollLeft = 1000;
+    expect(wheel({ deltaX: 40 }).defaultPrevented).toBe(true);
+    expect(area.scrollLeft).toBe(1000);
+    expect(wheel({ deltaX: -40 }).defaultPrevented).toBe(true);
+    expect(area.scrollLeft).toBe(960);
+  });
+
+  it('leaves vertical, Shift-mapped, non-overflowing and nested-scroller wheels alone', () => {
+    faux.scrollTop = 0;
+    size(faux, { scrollHeight: 400 });
+    expect(wheel({ deltaY: -40 }).defaultPrevented).toBe(false);
+    expect(wheel({ deltaX: -5, deltaY: -40 }).defaultPrevented).toBe(false);
+    expect(wheel({ deltaY: -40, shiftKey: true }).defaultPrevented).toBe(false);
+
+    const editor = document.createElement('div');
+    editor.style.overflowX = 'auto';
+    size(editor, { clientWidth: 100, scrollWidth: 300 });
+    content.append(editor);
+    expect(wheel({ deltaX: -40 }, editor).defaultPrevented).toBe(false);
+
+    size(area, { scrollWidth: 600 });
+    expect(wheel({ deltaX: -40 }).defaultPrevented).toBe(false);
+  });
+});

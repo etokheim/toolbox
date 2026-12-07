@@ -42,7 +42,7 @@ export class GroupRowView {
     row: { __groupKey: string; __groupDepth: number; __groupExpanded: boolean; __groupCollapsible?: boolean },
     rowEl: HTMLElement,
     cell: HTMLElement,
-    handleToggle: () => void,
+    handleToggle: (event?: MouseEvent) => void,
   ): void {
     if (row.__groupCollapsible === false) return;
     const renderer = this.config.disclosureRenderer;
@@ -64,7 +64,7 @@ export class GroupRowView {
   /**
    * Create a toggle button for expanding/collapsing a group.
    */
-  createToggleButton(expanded: boolean, handleToggle: () => void): HTMLButtonElement {
+  createToggleButton(expanded: boolean, handleToggle: (event?: MouseEvent) => void): HTMLButtonElement {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `${GridClasses.GROUP_TOGGLE}${expanded ? ` ${GridClasses.EXPANDED}` : ''}`;
@@ -72,7 +72,7 @@ export class GroupRowView {
     this.setIcon(btn, expanded ? 'collapse' : 'expand');
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      handleToggle();
+      handleToggle(e);
     });
     return btn;
   }
@@ -85,7 +85,11 @@ export class GroupRowView {
     return config.formatLabel ? config.formatLabel(value, depth, key) : String(value);
   }
 
-  renderFullWidthGroupRow(row: ReturnType<typeof createGroupRow>, rowEl: HTMLElement, handleToggle: () => void): void {
+  renderFullWidthGroupRow(
+    row: ReturnType<typeof createGroupRow>,
+    rowEl: HTMLElement,
+    handleToggle: (event?: MouseEvent) => void,
+  ): void {
     const config = this.config;
     const aggregators = config.aggregators ?? {};
     const groupRows = row.__groupRows ?? [];
@@ -142,7 +146,11 @@ export class GroupRowView {
     if (cell.parentElement !== rowEl) rowEl.appendChild(cell);
   }
 
-  renderPerColumnGroupRow(row: ReturnType<typeof createGroupRow>, rowEl: HTMLElement, handleToggle: () => void): void {
+  renderPerColumnGroupRow(
+    row: ReturnType<typeof createGroupRow>,
+    rowEl: HTMLElement,
+    handleToggle: (event?: MouseEvent) => void,
+  ): void {
     const config = this.config;
     const aggregators = config.aggregators ?? {};
     const columns = this.columns;

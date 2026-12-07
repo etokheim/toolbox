@@ -741,3 +741,63 @@ export function mapViewportToNodes(
   return { startNode: ownerAt(viewportStart), endNode: ownerAt(viewportEnd) + 1, totalLoadedNodes: count };
 }
 // #endregion
+
+/** @internal Collapsible groups below any of `roots` that are not yet in `expanded` (recursive expand). */
+export function collapsedUnder(
+  flat: readonly RenderRow[],
+  roots: ReadonlySet<string>,
+  expanded: ReadonlySet<string>,
+): string[] {
+  const missing: string[] = [];
+  let rootDepth = -1;
+  for (const item of flat) {
+    if (item.kind !== 'group') continue;
+    if (rootDepth >= 0 && item.depth <= rootDepth) rootDepth = -1;
+    if (rootDepth < 0) {
+      if (roots.has(item.key)) rootDepth = item.depth;
+      continue;
+    }
+    if (item.collapsible !== false && !expanded.has(item.key)) missing.push(item.key);
+  }
+  return missing;
+}
+
+/** @internal Expanded groups below `key` — visible in `flat`, key-path nested, or via scoped parents. */
+export function expandedDescendants(
+  flat: readonly RenderRow[],
+  key: string,
+  expanded: ReadonlySet<string>,
+  parents: ReadonlyMap<string, { parent: string | null }>,
+): Set<string> {
+  const result = new Set<string>();
+  const start = flat.findIndex((r) => r.kind === 'group' && r.key === key);
+  const depth = start >= 0 ? (flat[start] as GroupRowModelItem).depth : 0;
+  for (let i = start + 1; start >= 0 && i < flat.length; i++) {
+    const item = flat[i];
+    if (item.kind !== 'group') continue;
+    if (item.depth <= depth) break;
+    result.add(item.key);
+  }
+  for (const candidate of expanded) {
+    if (candidate.startsWith(`${key}||`)) result.add(candidate);
+    for (let meta = parents.get(candidate); meta?.parent; meta = parents.get(meta.parent))
+      if (meta.parent === key) result.add(candidate);
+  }
+  return result;
+}
+
+/** @internal Rebuild until every group under a recursive root is expanded (bounded by the group depth). */
+export function expandRecursively(
+  roots: ReadonlySet<string>,
+  expanded: Set<string>,
+  grouped: RenderRow[],
+  build: (expanded: Set<string>) => RenderRow[],
+): RenderRow[] {
+  for (let pass = 0; pass < 64 && roots.size > 0; pass++) {
+    const missing = collapsedUnder(grouped, roots, expanded);
+    if (missing.length === 0) break;
+    for (const key of missing) expanded.add(key);
+    grouped = build(expanded);
+  }
+  return grouped;
+}

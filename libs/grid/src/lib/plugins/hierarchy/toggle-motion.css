@@ -1,0 +1,121 @@
+/*
+ * Expand / collapse "tail-travel" motion shared by Tree and GroupingRows.
+ * The DOM jumps to its final layout; only the last --tbw-toggle-motion-distance
+ * animates, using transform / opacity / clip-path only (no per-frame layout).
+ *
+ * Public knobs (set on tbw-grid or any ancestor):
+ *   --tbw-toggle-motion-duration   spatial duration          (240ms)
+ *   --tbw-toggle-motion-easing     spatial easing            (cubic-bezier(0.16, 1, 0.3, 1))
+ *   --tbw-toggle-motion-distance   travelled tail            (32px)
+ *   --tbw-toggle-fade-duration     linear opacity duration   (180ms)
+ *   --tbw-toggle-stagger           max total reveal stagger  (120ms)
+ *   --tbw-reveal-highlight-color   new-row tint              (accent at 16%)
+ *   --tbw-reveal-highlight-duration tint fade-out            (600ms)
+ *
+ * Per-row inline vars written by ToggleMotion: --tbw-reveal-travel,
+ * --tbw-reveal-clip, --tbw-reveal-order (0..1 of the stagger), --tbw-settle-from.
+ */
+@layer tbw-plugins {
+  tbw-grid {
+    .data-grid-row:is(.tbw-tree-slide-in, .tbw-group-slide-in) {
+      animation:
+        tbw-reveal-move var(--tbw-toggle-motion-duration, 240ms)
+          var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) var(--_tbw-reveal-delay) backwards,
+        tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
+        tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
+    }
+
+    .data-grid-row:is(.tbw-tree-fade-in, .tbw-group-fade-in) {
+      animation:
+        tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
+        tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
+    }
+
+    .data-grid-row:is(.tbw-tree-slide-in, .tbw-group-slide-in, .tbw-tree-fade-in, .tbw-group-fade-in) {
+      --_tbw-reveal-delay: calc(var(--tbw-toggle-stagger, 120ms) * var(--tbw-reveal-order, 0));
+    }
+
+    /* Rows outside the toggled subtree: already at their final slot, settle the tail. */
+    .data-grid-row.tbw-row-settle {
+      animation: tbw-row-settle var(--tbw-toggle-motion-duration, 240ms)
+        var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
+    }
+
+    /* Collapse ghosts: decorative copies of the first hidden children. */
+    .tbw-toggle-ghosts {
+      position: absolute;
+      z-index: 1;
+      overflow: clip;
+      pointer-events: none;
+
+      > div {
+        animation:
+          tbw-ghost-move var(--tbw-toggle-motion-duration, 240ms)
+            var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) forwards,
+          tbw-ghost-fade var(--tbw-toggle-fade-duration, 180ms) linear forwards;
+      }
+    }
+  }
+
+  /* Reduced motion (default grid mode): no travel — fade + highlight only. */
+  @media (prefers-reduced-motion: reduce) {
+    tbw-grid[data-animation-mode='reduced-motion'] {
+      .data-grid-row:is(.tbw-tree-slide-in, .tbw-group-slide-in) {
+        animation:
+          tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
+          tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
+      }
+      .data-grid-row.tbw-row-settle {
+        animation: none;
+      }
+      .tbw-toggle-ghosts {
+        display: none;
+      }
+    }
+  }
+
+  @keyframes tbw-reveal-move {
+    from {
+      transform: translateY(calc(-1 * var(--tbw-reveal-travel, 0px)));
+      clip-path: inset(var(--tbw-reveal-clip, 0px) 0 0 0);
+    }
+    to {
+      transform: none;
+      clip-path: inset(0);
+    }
+  }
+
+  @keyframes tbw-reveal-fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes tbw-reveal-highlight {
+    from {
+      box-shadow: inset 0 0 0 100vmax
+        var(--tbw-reveal-highlight-color, color-mix(in srgb, var(--tbw-color-accent, #1a73e8) 16%, transparent));
+    }
+    to {
+      box-shadow: inset 0 0 0 100vmax transparent;
+    }
+  }
+
+  @keyframes tbw-row-settle {
+    from {
+      transform: translateY(var(--tbw-settle-from, 0px));
+    }
+  }
+
+  @keyframes tbw-ghost-move {
+    to {
+      transform: translateY(calc(-1 * var(--tbw-toggle-motion-distance, 32px)));
+    }
+  }
+
+  @keyframes tbw-ghost-fade {
+    to {
+      opacity: 0;
+    }
+  }
+}
