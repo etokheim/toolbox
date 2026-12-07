@@ -84,7 +84,12 @@ export class ScopedFooters<TRow = unknown> implements RowFlow {
         throw new RangeError('scopedFooters height must be a positive finite number');
       }
       const previous = this.#footers.get(scope.key);
-      if (previous && previous.definition.render !== definition.render) this.#release(previous);
+      let slot = previous?.slot;
+      // A new renderer (e.g. an inline closure) re-renders into the same host: footer identity survives.
+      if (slot && previous?.definition.render !== definition.render) {
+        slot.dispose();
+        slot = new ControlSlot(slot.host, definition.render, grid);
+      }
       next.set(scope.key, {
         scope,
         definition,
@@ -94,7 +99,7 @@ export class ScopedFooters<TRow = unknown> implements RowFlow {
         ownerDepth,
         collapsible,
         inset: 0,
-        slot: previous?.slot,
+        slot,
       });
     };
     add({ kind: 'grid', key: 'grid' }, 0, grid._rows.length, -1);
