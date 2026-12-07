@@ -1273,6 +1273,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
       this.requestRender();
       return;
     }
+    this.#fx.capture(undefined, true);
     this.expandedKeys = new Set([...this.expandedKeys].filter((key) => this.#isFixedGroup(key)));
     this.broadcast<GroupToggleDetail>('group-toggle', { expandedKeys: [...this.expandedKeys] });
     this.requestRender();
