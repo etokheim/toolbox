@@ -183,6 +183,8 @@ export function handleGridKeyDown(grid: GridHost, e: KeyboardEvent): void {
     if (!cell) return;
     grid._focusRow = getRowIndexFromCell(cell);
     grid._focusCol = getColIndexFromCell(cell);
+    // Shift+←/→ on a disclosure is a recursive toggle request; let the owning plugin claim it.
+    if (e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && grid._dispatchKeyDown?.(e)) return;
   }
   // Dispatch to plugin system first - if any plugin handles it, stop here
   if (!controlEvent && grid._dispatchKeyDown?.(e)) return;

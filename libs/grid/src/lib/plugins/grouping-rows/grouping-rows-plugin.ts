@@ -6,7 +6,7 @@
 
 import { GridClasses } from '../../core/constants';
 import { announce, getA11yMessage } from '../../core/internal/aria';
-import { isControlEvent, releaseCell } from '../../core/internal/control-lifecycle';
+import { disclosureNavigationCell, isControlEvent, releaseCell } from '../../core/internal/control-lifecycle';
 import { isFormFieldKeyTarget } from '../shared/form-field-target';
 import { renderLoadingPlaceholderRow } from '../shared/loading-placeholder';
 import { setSanitizedHTML } from '../../core/internal/sanitize';
@@ -17,7 +17,7 @@ import type { PublicGrid, RowElementInternal } from '../../core/types';
 import type { HierarchyContributor, HierarchyNode, HierarchyRowMeta, HierarchySiblingContext } from '../hierarchy';
 import { buildHierarchy, HierarchyPlugin } from '../hierarchy';
 import { FLAT_HIERARCHY, hasDefaultHierarchyHooks, type HierarchyModel } from '../hierarchy/hierarchy';
-import { hasRecursiveModifier, resolveToggleMotion, ToggleReveal } from '../hierarchy/toggle-motion';
+import { isRecursiveToggleEvent, resolveToggleMotion, ToggleReveal } from '../hierarchy/toggle-motion';
 import type {
   DataSourceChildrenDetail,
   DataSourceDataDetail,
@@ -347,7 +347,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     grid: () => this.grid as PublicGrid & HTMLElement,
     config: () => this.config,
     state: (index) => this.#disclosureState(index),
-    toggle: (key) => this.toggle(key),
+    toggle: (key, recursive, expanded) => (recursive ? this.#toggle(key, true, expanded) : this.toggle(key)),
     nativeButton: (key) => this.#rowView.createToggleButton(this.isExpanded(key), () => this.toggle(key)),
   });
 
@@ -946,7 +946,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
         // #568: claim but ignore the `dblclick` core routes here — its two clicks already toggled
         if (event.originalEvent.type === 'dblclick') return true;
         const key = row.__groupKey as string;
-        if (hasRecursiveModifier(event.originalEvent)) this.#toggle(key, true);
+        if (isRecursiveToggleEvent(event.originalEvent)) this.#toggle(key, true);
         else this.toggle(key);
         return true; // Prevent default
       }
@@ -955,9 +955,10 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
 
   /** @internal */
   override onKeyDown(event: KeyboardEvent): boolean | void {
-    if (isControlEvent(event, this.gridElement)) return;
-    // SPACE toggles one level; Shift+→ / Shift+← expand / collapse the whole subtree.
+    // SPACE toggles one level; Shift+→/← toggle the whole subtree (even from a disclosure control).
     const recursive = event.shiftKey && (event.key === 'ArrowRight' || event.key === 'ArrowLeft');
+    const grid = this.gridElement;
+    if (isControlEvent(event, grid) && !(recursive && disclosureNavigationCell(event, grid))) return;
     if (event.key !== ' ' && !recursive) return;
     // Inputs (e.g. in a custom group renderer) own Space (#546).
     if (isFormFieldKeyTarget(event)) return;
@@ -1033,10 +1034,8 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     }
 
     // Helper to toggle expansion
-    const handleToggle = (event?: MouseEvent) => {
-      if (event && hasRecursiveModifier(event)) this.#toggle(row.__groupKey, true);
-      else this.toggle(row.__groupKey);
-    };
+    const handleToggle = (event?: MouseEvent): void =>
+      event && isRecursiveToggleEvent(event) ? this.#toggle(row.__groupKey, true) : this.toggle(row.__groupKey);
 
     // Default group row rendering - keep data-grid-row class for focus/keyboard navigation
     rowEl.className = 'data-grid-row group-row';

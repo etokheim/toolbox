@@ -35,8 +35,12 @@ export interface GroupingRowsDisclosureContext {
   ariaLabel: string;
   expanded: boolean;
   disabled: boolean;
-  /** Uses the same toggle, accordion and broadcast path as the native control. */
-  setExpanded(expanded: boolean): void;
+  /**
+   * Uses the same toggle, accordion and broadcast path as the native control.
+   * `recursive` applies the same state to every nested group (see `isRecursiveToggleEvent`).
+   * @since 3.11.0 `options`
+   */
+  setExpanded(expanded: boolean, options?: { recursive?: boolean }): void;
 }
 
 /**

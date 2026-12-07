@@ -5,6 +5,7 @@
  * @module Plugins/Grouping Rows
  */
 export { GroupingRowsPlugin } from './grouping-rows-plugin';
+export { isRecursiveToggleEvent } from '../hierarchy/toggle-motion';
 export type { GroupState } from './grouping-rows-plugin';
 export type {
   AggregatorMap,

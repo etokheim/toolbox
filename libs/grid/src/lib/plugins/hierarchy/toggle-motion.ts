@@ -14,8 +14,13 @@ const DEFAULT_DISTANCE = 32;
 /** Rows whose position belongs to the sticky-rows plugin, not to the row flow. */
 const PINNED = '.tbw-ancestor-live, [data-stuck], .tbw-sticky-row';
 
-/** Cmd/Ctrl, Shift or Option/Alt on a disclosure click toggles the whole subtree. */
-export function hasRecursiveModifier(event: MouseEvent | KeyboardEvent): boolean {
+/**
+ * Whether a disclosure activation should toggle the whole subtree: Cmd/Ctrl,
+ * Shift or Option/Alt was held. Custom `disclosureRenderer`s pass the result as
+ * `setExpanded(next, { recursive: isRecursiveToggleEvent(event) })`.
+ * @since 3.11.0
+ */
+export function isRecursiveToggleEvent(event: MouseEvent | KeyboardEvent): boolean {
   return event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
 }
 
