@@ -12,12 +12,14 @@
  *   --tbw-reveal-highlight-color   new-row tint              (accent at 16%)
  *   --tbw-reveal-highlight-duration tint fade-out            (600ms)
  *
+ * PinnedRows scoped footers created by a reveal (or moved by it) share these classes.
+ *
  * Per-row inline vars written by ToggleMotion: --tbw-reveal-travel,
  * --tbw-reveal-clip, --tbw-reveal-order (0..1 of the stagger), --tbw-settle-from.
  */
 @layer tbw-plugins {
   tbw-grid {
-    .data-grid-row:is(.tbw-tree-slide-in, .tbw-group-slide-in) {
+    :is(.data-grid-row, .tbw-scoped-footer):is(.tbw-tree-slide-in, .tbw-group-slide-in) {
       animation:
         tbw-reveal-move var(--tbw-toggle-motion-duration, 240ms)
           var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) var(--_tbw-reveal-delay) backwards,
@@ -25,18 +27,23 @@
         tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
     }
 
-    .data-grid-row:is(.tbw-tree-fade-in, .tbw-group-fade-in) {
+    :is(.data-grid-row, .tbw-scoped-footer):is(.tbw-tree-fade-in, .tbw-group-fade-in) {
       animation:
         tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
         tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
     }
 
-    .data-grid-row:is(.tbw-tree-slide-in, .tbw-group-slide-in, .tbw-tree-fade-in, .tbw-group-fade-in) {
+    :is(.data-grid-row, .tbw-scoped-footer):is(
+      .tbw-tree-slide-in,
+      .tbw-group-slide-in,
+      .tbw-tree-fade-in,
+      .tbw-group-fade-in
+    ) {
       --_tbw-reveal-delay: calc(var(--tbw-toggle-stagger, 120ms) * var(--tbw-reveal-order, 0));
     }
 
     /* Rows outside the toggled subtree: already at their final slot, settle the tail. */
-    .data-grid-row.tbw-row-settle {
+    :is(.data-grid-row, .tbw-scoped-footer).tbw-row-settle {
       animation: tbw-row-settle var(--tbw-toggle-motion-duration, 240ms)
         var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
     }
@@ -60,12 +67,12 @@
   /* Reduced motion (default grid mode): no travel — fade + highlight only. */
   @media (prefers-reduced-motion: reduce) {
     tbw-grid[data-animation-mode='reduced-motion'] {
-      .data-grid-row:is(.tbw-tree-slide-in, .tbw-group-slide-in) {
+      :is(.data-grid-row, .tbw-scoped-footer):is(.tbw-tree-slide-in, .tbw-group-slide-in) {
         animation:
           tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
           tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
       }
-      .data-grid-row.tbw-row-settle {
+      :is(.data-grid-row, .tbw-scoped-footer).tbw-row-settle {
         animation: none;
       }
       .tbw-toggle-ghosts {

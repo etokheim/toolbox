@@ -1,3 +1,4 @@
+import { getRowFlow } from '../../core/internal/row-flow';
 import type { RowElementInternal } from '../../core/types';
 import { RevealAnimation, stripRevealAnimation } from './reveal-animation';
 
@@ -13,6 +14,8 @@ const GHOST_TIMEOUT = 1000;
 const DEFAULT_DISTANCE = 32;
 /** Rows whose position belongs to the sticky-rows plugin, not to the row flow. */
 const PINNED = '.tbw-ancestor-live, [data-stuck], .tbw-sticky-row';
+/** PinnedRows scoped footers: absolutely placed in `.rows`; `data-level` is the owner row's `aria-level`. */
+const FOOTERS = ':scope > .tbw-scoped-footer';
 
 /**
  * Whether a disclosure activation should toggle the whole subtree: Cmd/Ctrl,
@@ -55,6 +58,34 @@ function prefersReducedMotion(): boolean {
 }
 
 const dataOf = (element: HTMLElement) => (element as RowElementInternal).__rowDataRef;
+/** Rows are tracked by data occurrence; footers (no row data) by their live host element. */
+const refOf = (element: HTMLElement): unknown => dataOf(element) ?? element;
+const isStuck = (footer: HTMLElement) => footer.dataset['stuck'] === 'true';
+const levelOf = (element: HTMLElement) =>
+  Number(
+    element.classList.contains('tbw-scoped-footer') ? element.dataset['level'] : element.getAttribute('aria-level'),
+  );
+
+interface FlowItem {
+  element: HTMLElement;
+  rect: DOMRect;
+  footer: boolean;
+}
+
+/** Elements that have layout (not detached / display:none / test DOM), in visual (top) order. */
+function measured(elements: Iterable<HTMLElement>, footer: boolean, items: FlowItem[] = []): FlowItem[] {
+  for (const element of elements) {
+    const rect = element.getBoundingClientRect();
+    if (rect.height > 0) items.push({ element, rect, footer });
+  }
+  return items.sort((a, b) => a.rect.top - b.rect.top);
+}
+
+/** Rows (minus sticky-owned ones) and scoped footers, in visual order. */
+function flowItems(body: Element): FlowItem[] {
+  const rows = [...body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')].filter((r) => !r.matches(PINNED));
+  return measured(body.querySelectorAll<HTMLElement>(FOOTERS), true, measured(rows, false));
+}
 
 interface Snapshot {
   tops: Map<unknown, number>;
@@ -77,6 +108,7 @@ interface Snapshot {
 export class ToggleMotion {
   #snapshot?: Snapshot;
   #settle = new RevealAnimation();
+  #footers = new RevealAnimation();
   #ghost?: { layer: HTMLElement; timer: ReturnType<typeof setTimeout> };
 
   /** Record the pre-toggle layout. `keyOf` maps a row element to the anchor's key space. */
@@ -92,17 +124,16 @@ export class ToggleMotion {
     const tops = new Map<unknown, number>();
     const ghosts: HTMLElement[] = [];
     let anchorLevel = -1;
-    for (const row of body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')) {
-      if (row.matches(PINNED)) continue;
-      const rect = row.getBoundingClientRect();
-      // No layout (detached / display:none / test DOM): nothing to animate from.
-      if (rect.height === 0) continue;
-      tops.set(dataOf(row), rect.top);
-      const level = Number(row.getAttribute('aria-level'));
+    for (const { element: row, rect, footer } of flowItems(body)) {
+      tops.set(refOf(row), rect.top);
+      if (footer && isStuck(row)) continue;
+      const level = levelOf(row);
       if (anchorLevel < 0) {
-        if (collapsing && anchorKey !== undefined && keyOf(row) === anchorKey) anchorLevel = level || 0;
-      } else if (ghosts.length < GHOST_ROWS && level > anchorLevel) {
+        if (!footer && collapsing && anchorKey !== undefined && keyOf(row) === anchorKey) anchorLevel = level || 0;
+      } else if (ghosts.length < GHOST_ROWS && (level > anchorLevel || (footer && level === anchorLevel))) {
         ghosts.push(ghostCopy(row));
+        // The collapsing node's own footer closes its subtree.
+        if (footer && level === anchorLevel) anchorLevel = Infinity;
       } else {
         anchorLevel = Infinity;
       }
@@ -113,12 +144,14 @@ export class ToggleMotion {
   /**
    * Run the motion for the render that applied a toggle. Returns the inline
    * vars for each `revealed` row (DOM order) for {@link RevealAnimation.apply}.
+   * Scoped footers that the reveal creates get `classes` (slide / fade) themselves.
    */
   layout(
     host: HTMLElement | undefined,
     keyOf: (element: HTMLElement) => unknown,
     revealed: readonly HTMLElement[],
     resolveMode: () => ToggleMotionMode,
+    classes?: readonly [slide: string, fade: string],
   ): Array<Record<string, string>> {
     const snapshot = this.#snapshot;
     this.#snapshot = undefined;
@@ -127,8 +160,11 @@ export class ToggleMotion {
     if (!snapshot && revealed.length === 0) return [];
     this.#settle.clear();
     const body = host?.querySelector<HTMLElement>('.rows');
+    this.#footers.reconcile(body, refOf);
     const mode = body ? resolveMode() : false;
     if (!body || !mode) return revealed.map(() => ({}));
+    // Scoped footers may be laid out by a plugin that runs after this one: place them before measuring.
+    if (host && body.querySelector(FOOTERS)) getRowFlow(host)?.layout();
 
     const travel = mode === 'full';
     const distance = travel ? readDistance(host) : 0;
@@ -164,16 +200,28 @@ export class ToggleMotion {
         });
         return;
       }
-      if (!travel || !snapshot || i === anchorIndex) return;
-      const before = snapshot.tops.get(dataOf(row));
-      let from = 0;
-      if (before !== undefined) from = before - rects[i].top;
-      else if (snapshot.collapsing && anchorBottom !== undefined && rects[i].top >= anchorBottom) from = distance;
-      from = Math.max(-distance, Math.min(distance, from));
-      if (Math.abs(from) >= 0.5) {
-        this.#settle.apply(row, dataOf(row), 'tbw-row-settle', { '--tbw-settle-from': `${from}px` });
-      }
+      if (i !== anchorIndex) this.#settleFrom(row, rects[i], snapshot, travel, distance, anchorBottom);
     });
+
+    // Scoped footers created by this reveal join it right after their scope's last revealed row.
+    const revealClass = classes?.[mode === 'fade' ? 1 : 0];
+    const revealedTops = rows.flatMap((row, i) => (revealedSet.has(row) ? [rects[i].top] : []));
+    let reach = revealBottom;
+    for (const { element: footer, rect } of measured(body.querySelectorAll<HTMLElement>(FOOTERS), true)) {
+      const fresh = !!snapshot && !snapshot.tops.has(footer);
+      if (fresh && revealClass && rect.top >= revealTop - 0.5 && rect.top <= reach + 0.5) {
+        reach = Math.max(reach, rect.bottom);
+        const offset = rect.top - (anchorBottom ?? revealTop);
+        const after = revealedTops.filter((top) => top < rect.top).length;
+        this.#footers.apply(footer, footer, revealClass, {
+          '--tbw-reveal-travel': `${tail}px`,
+          '--tbw-reveal-clip': `${Math.max(0, tail - offset)}px`,
+          '--tbw-reveal-order': String(block ? 0 : staggerOrder(after)),
+        });
+      } else if (!isStuck(footer)) {
+        this.#settleFrom(footer, rect, snapshot, travel, distance, anchorBottom);
+      }
+    }
 
     if (travel && snapshot?.ghosts.length && anchorBottom !== undefined && viewport) {
       this.#showGhosts(body, snapshot.ghosts, anchorBottom, viewport);
@@ -184,13 +232,35 @@ export class ToggleMotion {
   /** Scroll frames: no layout reads — ghosts are tied to the toggle's geometry. */
   scroll(body: Element | null | undefined): void {
     this.#dropGhosts();
-    this.#settle.reconcile(body, dataOf);
+    this.#settle.reconcile(body, refOf);
+    this.#footers.reconcile(body, refOf);
   }
 
   clear(): void {
     this.#snapshot = undefined;
     this.#dropGhosts();
     this.#settle.clear();
+    this.#footers.clear();
+  }
+
+  /** Element already in its final slot: settle the last tail from where it was. */
+  #settleFrom(
+    element: HTMLElement,
+    rect: DOMRect,
+    snapshot: Snapshot | undefined,
+    travel: boolean,
+    distance: number,
+    anchorBottom: number | undefined,
+  ): void {
+    if (!travel || !snapshot) return;
+    const before = snapshot.tops.get(refOf(element));
+    let from = 0;
+    if (before !== undefined) from = before - rect.top;
+    else if (snapshot.collapsing && anchorBottom !== undefined && rect.top >= anchorBottom) from = distance;
+    from = Math.max(-distance, Math.min(distance, from));
+    if (Math.abs(from) >= 0.5) {
+      this.#settle.apply(element, refOf(element), 'tbw-row-settle', { '--tbw-settle-from': `${from}px` });
+    }
   }
 
   #showGhosts(body: HTMLElement, ghosts: HTMLElement[], anchorBottom: number, viewport: DOMRect): void {
@@ -228,6 +298,11 @@ function ghostCopy(row: HTMLElement): HTMLElement {
   const copy = row.cloneNode(true) as HTMLElement;
   stripRevealAnimation(copy);
   copy.classList.remove('cell-focus');
+  // Ghosts stack in flow: drop row footer gaps and a footer's absolute placement.
+  copy.style.removeProperty('margin-bottom');
+  copy.style.removeProperty('top');
+  if (copy.classList.contains('tbw-scoped-footer')) copy.style.position = 'relative';
+  delete copy.dataset['stuck'];
   for (const el of [copy, ...copy.querySelectorAll<HTMLElement>('[id], .cell-focus, [tabindex]')]) {
     el.removeAttribute('id');
     el.removeAttribute('tabindex');
@@ -283,7 +358,7 @@ export class ToggleReveal {
 
   /** End of `afterRender`: run the toggle motion and reveal `revealed` (DOM order, keyed by `keys`). */
   finish(revealed: readonly HTMLElement[], keys: readonly unknown[]): void {
-    const vars = this.#motion.layout(this.#host(), this.#keyOf, revealed, this.mode);
+    const vars = this.#motion.layout(this.#host(), this.#keyOf, revealed, this.mode, this.#classes);
     if (revealed.length === 0) return;
     const className = this.mode() === 'fade' ? this.#classes[1] : this.#classes[0];
     revealed.forEach((row, i) => this.#reveal.apply(row, keys[i], className, vars[i]));
