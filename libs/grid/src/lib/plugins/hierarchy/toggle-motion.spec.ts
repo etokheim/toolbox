@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setRowFlow, type RowFlow } from '../../core/internal/row-flow';
-import { resolveToggleMotion, staggerOrder, ToggleMotion } from './toggle-motion';
+import { resolveToggleMotion, revealOrder, staggerOrder, ToggleMotion } from './toggle-motion';
 
 const ROW_HEIGHT = 30;
 
@@ -47,14 +47,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('staggerOrder', () => {
-  it('winds down: increments shrink and the total is capped', () => {
-    const orders = Array.from({ length: 12 }, (_, i) => staggerOrder(i));
-    expect(orders[0]).toBe(0);
-    const steps = orders.slice(1, 9).map((value, i) => value - orders[i]);
+describe('revealOrder', () => {
+  it('enters everything before the last 4 at once; the last 4 wind down to the cap', () => {
+    const orders = Array.from({ length: 10 }, (_, i) => revealOrder(i, 10));
+    expect(orders.slice(0, 6)).toEqual([0, 0, 0, 0, 0, 0]);
+    const tail = orders.slice(5);
+    const steps = tail.slice(1).map((value, i) => value - tail[i]);
     for (let i = 1; i < steps.length; i++) expect(steps[i]).toBeLessThan(steps[i - 1]);
-    expect(Math.max(...orders)).toBe(1);
-    expect(orders[11]).toBe(1);
+    expect(orders[9]).toBe(1);
+  });
+
+  it('short reveals: the first item enters at once', () => {
+    expect([0, 1, 2].map((i) => revealOrder(i, 3))).toEqual([0, staggerOrder(1), staggerOrder(2)]);
   });
 });
 
@@ -95,6 +99,17 @@ describe('ToggleMotion', () => {
     expect(rows[0].classList.contains('tbw-row-settle')).toBe(false);
   });
 
+  it('expand: only the last 4 entering rows are staggered', () => {
+    const { host, body, setRows } = fixture([1]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    setRows([{ key: 'r0', level: 1 }, ...Array.from({ length: 8 }, (_, i) => ({ key: `c${i}`, level: 2 }))]);
+    const vars = motion.layout(host, keyOf, rowsOf(body).slice(1), full);
+    const orders = vars.map((v) => Number(v['--tbw-reveal-order']));
+    expect(orders.slice(0, 4)).toEqual([0, 0, 0, 0]);
+    expect(orders.slice(4)).toEqual([1, 2, 3, 4].map((i) => staggerOrder(i)));
+  });
+
   it('expand larger than the viewport animates as one block', () => {
     const { host, body, setRows } = fixture([1]);
     const motion = new ToggleMotion();
@@ -129,9 +144,27 @@ describe('ToggleMotion', () => {
       expect(ghosts.querySelector('.cell-focus, [tabindex]')).toBeNull();
     });
 
-    it('rows newly below the parent settle up from the distance', () => {
-      const { body } = collapse();
-      expect(rowsOf(body)[1].style.getPropertyValue('--tbw-settle-from')).toBe('32px');
+    it('ghosts show in a capped band; rows below start at its bottom edge (no overlap)', () => {
+      const { body, layer } = collapse();
+      // 3 ghosts × 30px = 90px, capped at 2 × distance.
+      expect(layer()!.style.height).toBe('64px');
+      expect(layer()!.style.getPropertyValue('--_tbw-ghost-band')).toBe('64px');
+      const below = rowsOf(body)[1];
+      const from = parseFloat(below.style.getPropertyValue('--tbw-settle-from'));
+      expect(below.getBoundingClientRect().top + from).toBe(30 + 64);
+    });
+
+    it('a small subtree uses its own height as the band', () => {
+      const { host, body, viewport, setRows } = fixture([1, 2, 1]);
+      const motion = new ToggleMotion();
+      motion.capture(host, keyOf, 'r0', true);
+      setRows([
+        { key: 'r0', level: 1 },
+        { key: 'r2', level: 1 },
+      ]);
+      motion.layout(host, keyOf, [], full);
+      expect(viewport.querySelector<HTMLElement>('.tbw-toggle-ghosts')!.style.height).toBe('30px');
+      expect(rowsOf(body)[1].style.getPropertyValue('--tbw-settle-from')).toBe('30px');
     });
 
     it('removes ghosts on animationend of the ghost move', () => {
@@ -335,8 +368,8 @@ describe('ToggleMotion: PinnedRows scoped footers', () => {
     expect(copies[0].style.position).toBe('relative');
     expect(copies[0].style.top).toBe('');
     expect(copies[0].dataset['stuck']).toBeUndefined();
-    // The ancestor footer moved up with the rows below: it settles.
+    // The ancestor footer moved up with the rows below: it settles from the ghost band's bottom (c1 + own = 60px).
     expect(outer.classList.contains('tbw-row-settle')).toBe(true);
-    expect(outer.style.getPropertyValue('--tbw-settle-from')).toBe('32px');
+    expect(outer.style.getPropertyValue('--tbw-settle-from')).toBe('60px');
   });
 });
