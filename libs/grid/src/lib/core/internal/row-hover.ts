@@ -2,7 +2,7 @@ import { GridClasses } from '../constants';
 
 // Share state across independently bundled core/plugin entries.
 const HOVER = Symbol.for('tbw.grid.row.hover');
-type HoverState = { row: HTMLElement | null; listeners: Set<() => void> };
+type HoverState = { row: HTMLElement | null; listeners: Set<() => void>; sync?: () => void };
 type HoverHost = HTMLElement & { [HOVER]?: HoverState };
 
 function stateFor(host: HoverHost): HoverState {
@@ -11,6 +11,15 @@ function stateFor(host: HoverHost): HoverState {
 
 export function getHoveredRow(host: HTMLElement): HTMLElement | null {
   return (host as HoverHost)[HOVER]?.row ?? null;
+}
+
+/**
+ * Re-hit-test a still pointer after content moved under it without a pointer, render or
+ * scroll event (e.g. hierarchy reveal motion finishing). rAF-coalesced; no-op without a
+ * mouse pointer over the grid or while scrolling.
+ */
+export function requestRowHoverSync(host: HTMLElement): void {
+  (host as HoverHost)[HOVER]?.sync?.();
 }
 
 export function observeRowHover(host: HTMLElement, listener: () => void, signal: AbortSignal): void {
@@ -115,6 +124,14 @@ export function setupRowHover(host: HTMLElement, signal: AbortSignal): () => voi
   // Includes outer-page and horizontal scrolling; the host may move under the pointer.
   doc.addEventListener('scroll', scroll, { capture: true, passive: true, signal });
   win.addEventListener('blur', clear, { signal });
-  signal.addEventListener('abort', clear, { once: true });
+  state.sync = schedule;
+  signal.addEventListener(
+    'abort',
+    () => {
+      clear();
+      if (state.sync === schedule) state.sync = undefined;
+    },
+    { once: true },
+  );
   return schedule;
 }

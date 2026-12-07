@@ -268,6 +268,97 @@ describe('ToggleMotion', () => {
   });
 });
 
+describe('ToggleMotion: hover refresh after motion', () => {
+  type Fake = Animation & { settle(): void };
+  function animation(name?: string): Fake {
+    let settle!: () => void;
+    const finished = new Promise<Animation>((resolve) => (settle = () => resolve(fake)));
+    const fake = { animationName: name, finished, settle } as unknown as Fake;
+    return fake;
+  }
+  function setup(levels: number[]) {
+    const f = fixture(levels);
+    const sync = vi.fn();
+    (f.host as unknown as Record<symbol, unknown>)[Symbol.for('tbw.grid.row.hover')] = {
+      row: null,
+      listeners: new Set(),
+      sync,
+    };
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => frames.push(cb));
+    let running: Animation[] = [];
+    f.viewport.getAnimations = () => running;
+    const frame = () => frames.splice(0).forEach((cb) => cb(0));
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+    return { ...f, sync, frame, flush, run: (a: Animation[]) => (running = a) };
+  }
+
+  it('expand: refreshes once after every move/settle animation ends, ignoring the tint and unrelated ones', async () => {
+    const { host, body, setRows, sync, frame, flush, run } = setup([1, 1]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    setRows([
+      { key: 'r0', level: 1 },
+      { key: 'c0', level: 2 },
+      { key: 'r1', level: 1 },
+    ]);
+    const move = animation('tbw-reveal-move');
+    const settle = animation('tbw-row-settle');
+    run([move, settle, animation('tbw-reveal-highlight'), animation('spinner')]);
+    motion.layout(host, keyOf, [rowsOf(body)[1]], full);
+    frame();
+    move.settle();
+    await flush();
+    expect(sync).not.toHaveBeenCalled();
+    settle.settle();
+    await flush();
+    expect(sync).toHaveBeenCalledTimes(1);
+  });
+
+  it('collapse: refreshes after the ghost drawer closes; a cancelled animation counts as ended', async () => {
+    const { host, setRows, sync, frame, flush, run } = setup([1, 2, 2, 1]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', true);
+    setRows([
+      { key: 'r0', level: 1 },
+      { key: 'r3', level: 1 },
+    ]);
+    const ghost = animation('tbw-ghost-move');
+    const cancelled = { animationName: 'tbw-row-settle', finished: Promise.reject(new Error('abort')) };
+    run([ghost, cancelled as unknown as Animation]);
+    motion.layout(host, keyOf, [], full);
+    frame();
+    await flush();
+    expect(sync).not.toHaveBeenCalled();
+    ghost.settle();
+    await flush();
+    expect(sync).toHaveBeenCalledTimes(1);
+  });
+
+  it('a superseded or cleared motion never refreshes; renders without a toggle arm nothing', async () => {
+    const { host, body, setRows, sync, frame, flush, run } = setup([1, 1]);
+    const motion = new ToggleMotion();
+    const first = animation('tbw-reveal-move');
+    run([first]);
+    motion.capture(host, keyOf, 'r0', false);
+    setRows([
+      { key: 'r0', level: 1 },
+      { key: 'c0', level: 2 },
+      { key: 'r1', level: 1 },
+    ]);
+    motion.layout(host, keyOf, [rowsOf(body)[1]], full);
+    frame();
+    motion.clear();
+    first.settle();
+    await flush();
+    expect(sync).not.toHaveBeenCalled();
+    motion.layout(host, keyOf, [], full);
+    frame();
+    await flush();
+    expect(sync).not.toHaveBeenCalled();
+  });
+});
+
 describe('ToggleMotion: PinnedRows scoped footers', () => {
   const CLASSES = ['slide', 'fade'] as const;
 
