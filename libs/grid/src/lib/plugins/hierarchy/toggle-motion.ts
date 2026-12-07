@@ -225,12 +225,12 @@ export class ToggleMotion {
     ].sort((a, b) => a.rect.top - b.rect.top);
 
     const vars = new Map<HTMLElement, Record<string, string>>();
-    sequence.forEach(({ element, rect }, i) => {
-      // Clip at the parent's bottom edge; without an anchor (API / lazy load) the block's top is that edge.
-      const offset = rect.top - (anchorBottom ?? revealTop);
+    sequence.forEach(({ element }, i) => {
+      // Clip by the full travel: clip and translate share one keyframe, so each item's visible top stays
+      // pinned at its final top and wipes in — it never paints over its predecessor or above the parent.
       vars.set(element, {
         '--tbw-reveal-travel': `${tail}px`,
-        '--tbw-reveal-clip': `${Math.max(0, tail - offset)}px`,
+        '--tbw-reveal-clip': `${tail}px`,
         '--tbw-reveal-order': String(block ? 0 : revealOrder(i, sequence.length)),
       });
     });

@@ -91,7 +91,8 @@ describe('ToggleMotion', () => {
     const rows = rowsOf(body);
     const vars = motion.layout(host, keyOf, [rows[1], rows[2]], full);
     expect(vars[0]).toEqual({ '--tbw-reveal-travel': '32px', '--tbw-reveal-clip': '32px', '--tbw-reveal-order': '0' });
-    expect(vars[1]['--tbw-reveal-clip']).toBe('2px');
+    // Every item clips by the full travel, so its visible top stays at its final top (no overlap with c0).
+    expect(vars[1]['--tbw-reveal-clip']).toBe('32px');
     expect(vars[1]['--tbw-reveal-order']).toBe(String(staggerOrder(1)));
     // r1 moved 60px down: it jumps and settles only the last 32px.
     expect(rows[3].classList.contains('tbw-row-settle')).toBe(true);
@@ -302,6 +303,8 @@ describe('ToggleMotion: PinnedRows scoped footers', () => {
     expect(own.classList.contains('slide')).toBe(true);
     expect(own.style.getPropertyValue('--tbw-reveal-order')).toBe(String(staggerOrder(2)));
     expect(own.style.getPropertyValue('--tbw-reveal-travel')).toBe('32px');
+    // 60px below the anchor, yet still clipped by the full travel so it never covers c2 while it waits.
+    expect(own.style.getPropertyValue('--tbw-reveal-clip')).toBe('32px');
     // Retained footer below the reveal settles like the rows around it; it is not revealed.
     expect(outer.classList.contains('slide')).toBe(false);
     expect(outer.classList.contains('tbw-row-settle')).toBe(true);

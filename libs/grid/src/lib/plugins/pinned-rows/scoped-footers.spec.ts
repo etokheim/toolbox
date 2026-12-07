@@ -163,6 +163,35 @@ describe('scoped non-data footers', () => {
     await vi.waitFor(() => expect(getRowFlow(grid)?.emptyHeight()).toBe(24));
   });
 
+  it('keeps the footer host when the callback returns a new render closure; re-renders into it', async () => {
+    const dispose = vi.fn();
+    const pinned = new PinnedRowsPlugin({
+      slots: [],
+      // Inline closure: a new render function on every callback invocation.
+      scopedFooters: () => ({
+        height: 40,
+        render: () => ({ element: document.createElement('button'), update: () => undefined, dispose }),
+      }),
+    });
+    const grid = document.createElement(DataGridElement.activeTag) as DataGridElement;
+    grid.gridConfig = { columns: [{ field: 'id' }], rowHeight: 24, plugins: [pinned] };
+    grid.rows = [{ id: 'a' }];
+    document.body.append(grid);
+    await grid.ready();
+    viewport(grid, 200);
+    getRowFlow(grid)?.layout();
+    const host = grid.querySelector<HTMLElement>('.tbw-scoped-footer')!;
+    const first = host.firstElementChild;
+    grid.__rowRenderEpoch++;
+    getRowFlow(grid)?.layout();
+    // Same host (motion/sticky identity), old view disposed, new output mounted.
+    expect(grid.querySelectorAll('.tbw-scoped-footer')).toHaveLength(1);
+    expect(grid.querySelector('.tbw-scoped-footer')).toBe(host);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(host.firstElementChild).toBeInstanceOf(HTMLButtonElement);
+    expect(host.firstElementChild).not.toBe(first);
+  });
+
   it('reports insufficient capacity, keeps natural extent and restores sticky occlusion', async () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const pinned = new PinnedRowsPlugin({
