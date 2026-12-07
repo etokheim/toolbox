@@ -256,7 +256,12 @@ export class ToggleMotion {
     const before = snapshot.tops.get(refOf(element));
     let from = 0;
     if (before !== undefined) from = before - rect.top;
-    else if (snapshot.collapsing && anchorBottom !== undefined && rect.top >= anchorBottom) from = distance;
+    // Unrendered before: anchored collapse rises from below the anchor; anchorless (collapseAll) from below.
+    else if (
+      snapshot.collapsing &&
+      (snapshot.anchorKey === undefined || (anchorBottom !== undefined && rect.top >= anchorBottom))
+    )
+      from = distance;
     from = Math.max(-distance, Math.min(distance, from));
     if (Math.abs(from) >= 0.5) {
       this.#settle.apply(element, refOf(element), 'tbw-row-settle', { '--tbw-settle-from': `${from}px` });

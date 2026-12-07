@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataGridElement } from '../../core/grid';
 import type { ControlView } from '../../core/types';
+import { ToggleReveal } from '../hierarchy/toggle-motion';
 import { GroupingRowsPlugin } from './grouping-rows-plugin';
 import { isRecursiveToggleEvent } from './index';
 import type { GroupingRowsDisclosureContext } from './types';
@@ -133,5 +134,18 @@ describe('grouping-rows recursive toggle with a custom disclosureRenderer', () =
     await vi.waitFor(() => expect(expanded(plugin)).toEqual(['Eng', 'Eng||Ops', 'Eng||Web']));
     button().dispatchEvent(key('ArrowLeft'));
     await vi.waitFor(() => expect(expanded(plugin)).toEqual([]));
+  });
+});
+
+describe('GroupingRows collapseAll motion', () => {
+  afterEach(() => document.body.replaceChildren());
+
+  it('captures an anchorless collapse so rows scrolling into view settle', async () => {
+    const { plugin } = await setup();
+    plugin.expandAll();
+    const capture = vi.spyOn(ToggleReveal.prototype, 'capture');
+    plugin.collapseAll();
+    expect(capture).toHaveBeenCalledWith(undefined, true);
+    capture.mockRestore();
   });
 });

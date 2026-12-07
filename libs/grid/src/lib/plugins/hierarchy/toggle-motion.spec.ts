@@ -167,6 +167,37 @@ describe('ToggleMotion', () => {
     });
   });
 
+  it('anchorless collapse (collapseAll): rows not rendered before settle up from the distance', () => {
+    const { host, body, setRows } = fixture([1, 2, 2, 2]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, undefined, true);
+    setRows([
+      { key: 'r0', level: 1 },
+      { key: 'n1', level: 1 },
+      { key: 'n2', level: 1 },
+    ]);
+    motion.layout(host, keyOf, [], full);
+    const rows = rowsOf(body);
+    expect(rows[0].classList.contains('tbw-row-settle')).toBe(false);
+    for (const row of rows.slice(1)) {
+      expect(row.classList.contains('tbw-row-settle')).toBe(true);
+      expect(row.style.getPropertyValue('--tbw-settle-from')).toBe('32px');
+    }
+    expect(host.querySelector('.tbw-toggle-ghosts')).toBeNull();
+  });
+
+  it('anchored collapse keeps unrendered rows above the anchor static', () => {
+    const { host, body, setRows } = fixture([1, 1, 2]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r1', true);
+    setRows([
+      { key: 'n0', level: 1 },
+      { key: 'r1', level: 1 },
+    ]);
+    motion.layout(host, keyOf, [], full);
+    expect(rowsOf(body)[0].classList.contains('tbw-row-settle')).toBe(false);
+  });
+
   it('reduced motion: no travel, no settle, no ghosts', () => {
     const { host, body, viewport, setRows } = fixture([1, 2, 2, 1]);
     const motion = new ToggleMotion();
