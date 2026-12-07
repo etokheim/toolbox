@@ -18,7 +18,8 @@
  * PinnedRows scoped footers created by a reveal (or moved by it) share these classes.
  *
  * Per-row inline vars written by ToggleMotion: --tbw-reveal-travel,
- * --tbw-reveal-clip, --tbw-reveal-order (0..1 of the stagger), --tbw-settle-from.
+ * --tbw-reveal-order (0..1 of the stagger), --tbw-settle-from. Entering items are
+ * clipped (WAAPI clip-path) only by what actually covers them over time; see reveal-clip.ts.
  */
 @layer tbw-plugins {
   tbw-grid {
@@ -52,8 +53,8 @@
     }
 
     /*
-     * Collapse ghosts: decorative copies of the first hidden children, shown in a band
-     * (--_tbw-ghost-band tall) below the parent. The band's bottom edge closes in lockstep
+     * Collapse ghosts: decorative copies of the subtree's trailing items (own footer last),
+     * bottom-aligned (--_tbw-ghost-offset) in a band (--_tbw-ghost-band tall) below the parent. The band's bottom edge closes in lockstep
      * with the rows below, which settle from exactly that edge: nothing ever overlaps.
      */
     .tbw-toggle-ghosts {
@@ -93,11 +94,9 @@
   @keyframes tbw-reveal-move {
     from {
       transform: translateY(calc(-1 * var(--tbw-reveal-travel, 0px)));
-      clip-path: inset(var(--tbw-reveal-clip, 0px) 0 0 0);
     }
     to {
       transform: none;
-      clip-path: inset(0);
     }
   }
 
@@ -125,8 +124,11 @@
   }
 
   @keyframes tbw-ghost-move {
+    from {
+      transform: translateY(calc(-1 * var(--_tbw-ghost-offset, 0px)));
+    }
     to {
-      transform: translateY(calc(-1 * var(--_tbw-ghost-band, 32px)));
+      transform: translateY(calc(-1 * (var(--_tbw-ghost-offset, 0px) + var(--_tbw-ghost-band, 32px))));
     }
   }
 

@@ -88,9 +88,7 @@ describe('ToggleMotion', () => {
     ]);
     const rows = rowsOf(body);
     const vars = motion.layout(host, keyOf, [rows[1], rows[2]], full);
-    expect(vars[0]).toEqual({ '--tbw-reveal-travel': '32px', '--tbw-reveal-clip': '32px', '--tbw-reveal-order': '0' });
-    // Every item clips by the full travel, so its visible top stays at its final top (no overlap with c0).
-    expect(vars[1]['--tbw-reveal-clip']).toBe('32px');
+    expect(vars[0]).toEqual({ '--tbw-reveal-travel': '32px', '--tbw-reveal-order': '0' });
     // c1 is 30px into a 60px reveal: (1/2)^3.
     expect(vars[1]['--tbw-reveal-order']).toBe('0.125');
     // r1 moved 60px down: it jumps and settles only the last 32px.
@@ -147,21 +145,23 @@ describe('ToggleMotion', () => {
       return { ...f, motion, layer: () => f.viewport.querySelector<HTMLElement>('.tbw-toggle-ghosts') };
     }
 
-    it('shows up to 3 inert, non-focusable copies below the parent', () => {
+    it("shows inert, non-focusable copies of the subtree's trailing items below the parent", () => {
       const { layer } = collapse();
       const ghosts = layer()!;
       expect(ghosts.style.top).toBe('30px');
       expect(ghosts.getAttribute('aria-hidden')).toBe('true');
       const copies = ghosts.querySelectorAll('.data-grid-row');
-      expect([...copies].map((c) => (c as HTMLElement).dataset['key'])).toEqual(['r1', 'r2', 'r3']);
+      // 4 children × 30px; the trailing ones covering the 64px band (r1 is never visible).
+      expect([...copies].map((c) => (c as HTMLElement).dataset['key'])).toEqual(['r2', 'r3', 'r4']);
       expect(ghosts.querySelector('.cell-focus, [tabindex]')).toBeNull();
     });
 
     it('ghosts show in a capped band; rows below start at its bottom edge (no overlap)', () => {
       const { body, layer } = collapse();
-      // 3 ghosts × 30px = 90px, capped at 2 × distance.
+      // 3 ghosts × 30px = 90px, capped at 2 × distance and bottom-aligned (offset 90 − 64).
       expect(layer()!.style.height).toBe('64px');
       expect(layer()!.style.getPropertyValue('--_tbw-ghost-band')).toBe('64px');
+      expect(layer()!.style.getPropertyValue('--_tbw-ghost-offset')).toBe('26px');
       const below = rowsOf(body)[1];
       const from = parseFloat(below.style.getPropertyValue('--tbw-settle-from'));
       expect(below.getBoundingClientRect().top + from).toBe(30 + 64);
@@ -315,8 +315,6 @@ describe('ToggleMotion: PinnedRows scoped footers', () => {
     expect(own.classList.contains('slide')).toBe(true);
     expect(own.style.getPropertyValue('--tbw-reveal-order')).toBe(String(revealOrder(60, 90)));
     expect(own.style.getPropertyValue('--tbw-reveal-travel')).toBe('32px');
-    // 60px below the anchor, yet still clipped by the full travel so it never covers c2 while it waits.
-    expect(own.style.getPropertyValue('--tbw-reveal-clip')).toBe('32px');
     // Retained footer below the reveal settles like the rows around it; it is not revealed.
     expect(outer.classList.contains('slide')).toBe(false);
     expect(outer.classList.contains('tbw-row-settle')).toBe(true);
@@ -383,8 +381,126 @@ describe('ToggleMotion: PinnedRows scoped footers', () => {
     expect(copies[0].style.position).toBe('relative');
     expect(copies[0].style.top).toBe('');
     expect(copies[0].dataset['stuck']).toBeUndefined();
+    // Bottom-aligned drawer: the footer is the last ghost and sits at the band's bottom (c1 + own = band).
+    expect(layer.style.getPropertyValue('--_tbw-ghost-offset')).toBe('0px');
+    const ghosts = layer.querySelectorAll('.data-grid-row, .tbw-scoped-footer');
+    expect(ghosts[ghosts.length - 1].classList.contains('tbw-scoped-footer')).toBe(true);
     // The ancestor footer moved up with the rows below: it settles from the ghost band's bottom (c1 + own = 60px).
     expect(outer.classList.contains('tbw-row-settle')).toBe(true);
     expect(outer.style.getPropertyValue('--tbw-settle-from')).toBe('60px');
+  });
+
+  it('collapse of a scope taller than the band keeps its footer in the ghost band (closing drawer)', () => {
+    const { host, body, viewport } = fixture([]);
+    const own = footer(1);
+    place(body, [row('r0', 1), row('c1', 2), row('c2', 2), row('c3', 2), own, row('r1', 1)]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', true);
+    place(body, [row('r0', 1), row('r1', 1)]);
+    motion.layout(host, keyOf, [], full, CLASSES);
+
+    const layer = viewport.querySelector<HTMLElement>('.tbw-toggle-ghosts')!;
+    const ghosts = [...layer.querySelectorAll<HTMLElement>('.data-grid-row, .tbw-scoped-footer')];
+    // Trailing items covering the 64px band: c2, c3 and the footer (90px), bottom-aligned by 90 − 64.
+    expect(ghosts.map((g) => g.dataset['key'] ?? 'footer')).toEqual(['c2', 'c3', 'footer']);
+    expect(layer.style.height).toBe('64px');
+    expect(layer.style.getPropertyValue('--_tbw-ghost-offset')).toBe('26px');
+  });
+});
+
+describe('ToggleMotion: overlap-only reveal clip', () => {
+  type Call = { el: HTMLElement; frames: Keyframe[]; options: KeyframeAnimationOptions; cancel: () => void };
+  let calls: Call[];
+  beforeEach(() => {
+    calls = [];
+    vi.spyOn(HTMLElement.prototype, 'animate').mockImplementation(function (
+      this: HTMLElement,
+      frames: Keyframe[] | PropertyIndexedKeyframes | null,
+      options?: number | KeyframeAnimationOptions,
+    ) {
+      const cancel = vi.fn();
+      calls.push({
+        el: this,
+        frames: frames as Keyframe[],
+        options: options as KeyframeAnimationOptions,
+        cancel,
+      });
+      return { cancel, onfinish: null } as unknown as Animation;
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const insets = (frames: Keyframe[]) => frames.map((f) => parseFloat(String(f.clipPath).slice(6)));
+
+  function expand(children: number) {
+    const f = fixture([1, 1]);
+    const motion = new ToggleMotion();
+    motion.capture(f.host, keyOf, 'r0', false);
+    f.setRows([
+      { key: 'r0', level: 1 },
+      ...Array.from({ length: children }, (_, i) => ({ key: `c${i}`, level: 2 })),
+      { key: 'r1', level: 1 },
+    ]);
+    const rows = rowsOf(f.body);
+    const vars = motion.layout(f.host, keyOf, rows.slice(1, 1 + children), full);
+    return { ...f, motion, rows, vars };
+  }
+
+  it('never clips at t=0 beyond the real overlap: the first child only under the parent', () => {
+    const { rows } = expand(4);
+    const first = calls.find((c) => c.el === rows[1])!;
+    // Starts 32px up, fully under the static parent; clip retracts to 0 as it settles.
+    expect(insets(first.frames)[0]).toBe(30);
+    expect(insets(first.frames).at(-1)).toBe(0);
+  });
+
+  it('a waiting staggered row is unclipped until its predecessor travels onto it', () => {
+    const { rows } = expand(4);
+    const last = calls.find((c) => c.el === rows[4]);
+    expect(last).toBeDefined();
+    const values = insets(last!.frames);
+    // At t=0 every row waits 32px up in lockstep: no overlap, nothing blacked out.
+    expect(values[0]).toBe(0);
+    expect(Math.max(...values)).toBeGreaterThan(0);
+    expect(values.at(-1)).toBe(0);
+    // Never more than the real offset to the predecessor (≤ travel).
+    expect(Math.max(...values)).toBeLessThanOrEqual(32);
+  });
+
+  it('block reveals clip only the rows passing under the parent', () => {
+    const { rows, vars } = expand(15);
+    expect(new Set(vars.map((v) => v['--tbw-reveal-order']))).toEqual(new Set(['0']));
+    const clipped = calls.map((c) => rows.indexOf(c.el));
+    // Row 1 (top at 30) and row 2 (top at 60, 32px up = 28 < parent bottom 30) only.
+    expect(clipped).toEqual([1, 2]);
+  });
+
+  it('cancels a clip when its row is recycled or leaves the body', () => {
+    const { host, body, motion, rows } = expand(4);
+    const tracked = calls.map((c) => c.el);
+    expect(tracked.length).toBeGreaterThan(0);
+    (rows[1] as unknown as { __rowDataRef: unknown }).__rowDataRef = 'other';
+    rows[2].remove();
+    motion.scroll(body);
+    const cancelled = calls.filter((c) => (c.cancel as ReturnType<typeof vi.fn>).mock.calls.length);
+    expect(cancelled.map((c) => c.el)).toEqual(
+      calls.filter((c) => c.el === rows[1] || c.el === rows[2]).map((c) => c.el),
+    );
+    motion.clear();
+    expect(calls.every((c) => (c.cancel as ReturnType<typeof vi.fn>).mock.calls.length)).toBe(true);
+    void host;
+  });
+
+  it('reduced motion adds no clip', () => {
+    const f = fixture([1, 1]);
+    const motion = new ToggleMotion();
+    motion.capture(f.host, keyOf, 'r0', false);
+    f.setRows([
+      { key: 'r0', level: 1 },
+      { key: 'c0', level: 2 },
+      { key: 'r1', level: 1 },
+    ]);
+    motion.layout(f.host, keyOf, [rowsOf(f.body)[1]], () => 'fade');
+    expect(calls).toHaveLength(0);
   });
 });
