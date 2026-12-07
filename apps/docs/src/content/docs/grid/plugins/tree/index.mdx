@@ -488,8 +488,9 @@ Animation respects the grid-level `animation.mode` setting.
 Expanding or collapsing uses *tail travel*: the layout jumps straight to its final
 position and only the last `--tbw-toggle-motion-distance` (32px) animates, using
 `transform` and `opacity` only. Revealed rows slide out of the parent and fade in
-from 60% opacity. They enter together, except the last four, which follow with a
-stagger that winds down along an ease-out curve. Rows below the group settle over the
+from 60% opacity, each clipped so it never covers the row above. Each row's delay follows one
+continuous ease-in curve over its position below the parent, `stagger × (y / revealHeight)^curve`:
+rows near the top start almost together and later rows spread out. Rows below the group settle over the
 same distance, with no overshoot. On collapse, the first few child rows remain as inert
 ghost copies in a band below the parent (at most `--tbw-toggle-collapse-window`). They
 slide up into the parent while they fade, and the rows below close the band from its
@@ -610,7 +611,8 @@ The tree plugin supports CSS custom properties for theming. Override these on `t
 | `--tbw-toggle-motion-easing` | `cubic-bezier(0.16, 1, 0.3, 1)` | Travel curve (ease-out, no overshoot) |
 | `--tbw-toggle-motion-distance` | `32px` | Distance of the animated tail; the rest of the move is instant |
 | `--tbw-toggle-fade-duration` | `180ms` | Linear opacity fade of revealed rows |
-| `--tbw-toggle-stagger` | `120ms` | Total ease-out stagger budget across the last four entering rows |
+| `--tbw-toggle-stagger` | `120ms` | Maximum reveal delay, reached at the bottom of the revealed area |
+| `--tbw-toggle-stagger-curve` | `3` | Exponent of the ease-in delay curve; `1` is linear |
 | `--tbw-toggle-enter-opacity` | `0.6` | Opacity entering rows start from |
 | `--tbw-toggle-collapse-window` | `2 × distance` (64px) | Maximum height of the collapse ghost band; rows below settle from its bottom edge |
 | `--tbw-reveal-highlight-color` | accent at 16% | Brief tint on newly revealed rows |
