@@ -1,4 +1,5 @@
 import { getRowFlow } from '../../core/internal/row-flow';
+import { requestRowHoverSync } from '../../core/internal/row-hover';
 import type { RowElementInternal } from '../../core/types';
 import { RevealAnimation, stripRevealAnimation } from './reveal-animation';
 import { clipKeyframes, parseEasing, parseTime, tail, type Easing, type Mover } from './reveal-clip';
@@ -15,6 +16,8 @@ const DEFAULT_DISTANCE = 32;
 const PINNED = '.tbw-ancestor-live, [data-stuck], .tbw-sticky-row';
 /** PinnedRows scoped footers: absolutely placed in `.rows`; `data-level` is the owner row's `aria-level`. */
 const FOOTERS = ':scope > .tbw-scoped-footer';
+/** Keyframes that move or uncover content; the new-row tint is excluded (nothing moves). */
+const MOVING = new Set(['tbw-reveal-move', 'tbw-reveal-fade', 'tbw-row-settle', 'tbw-ghost-move', 'tbw-ghost-band']);
 
 /**
  * Whether a disclosure activation should toggle the whole subtree: Cmd/Ctrl,
@@ -116,6 +119,8 @@ export class ToggleMotion {
   #ghost?: { layer: HTMLElement; timer: ReturnType<typeof setTimeout> };
   /** Running reveal clips (WAAPI), keyed by element and checked against its occurrence. */
   #clips = new Map<HTMLElement, { animation: Animation; ref: unknown }>();
+  /** Bumped per animated toggle and on clear: only the latest motion refreshes hover. */
+  #generation = 0;
 
   /** Record the pre-toggle layout. `keyOf` maps a row element to the anchor's key space. */
   capture(
@@ -257,7 +262,32 @@ export class ToggleMotion {
 
     if (band > 0 && viewport && snapshot && anchorBottom !== undefined)
       this.#showGhosts(body, snapshot.ghosts, snapshot.ghostHeight, anchorBottom, viewport, band);
+    if (host) this.#syncHoverWhenSettled(host, body);
     return revealed.map((row) => vars.get(row) ?? {});
+  }
+
+  /**
+   * Rows move under a still pointer without pointer, render or scroll events, so the
+   * core hover tracker re-hit-tests once this toggle's motion (expand or collapse) ends.
+   * Animations are collected a frame later, when reveal classes have started without a
+   * forced style flush; cancelled ones (recycled rows) count as ended.
+   */
+  #syncHoverWhenSettled(host: HTMLElement, body: HTMLElement): void {
+    const generation = ++this.#generation;
+    const scope = body.closest('.rows-viewport') ?? body;
+    const win = body.ownerDocument.defaultView;
+    const collect = () => {
+      if (generation !== this.#generation) return;
+      const clips = new Set([...this.#clips.values()].map(({ animation }) => animation));
+      const running = (scope.getAnimations?.({ subtree: true }) ?? []).filter(
+        (a) => clips.has(a) || MOVING.has((a as CSSAnimation).animationName),
+      );
+      void Promise.allSettled(running.map((a) => a.finished)).then(() => {
+        if (generation === this.#generation) requestRowHoverSync(host);
+      });
+    };
+    if (win) win.requestAnimationFrame(collect);
+    else collect();
   }
 
   /** Scroll frames: no layout reads — ghosts are tied to the toggle's geometry. */
@@ -269,6 +299,7 @@ export class ToggleMotion {
   }
 
   clear(): void {
+    this.#generation++;
     this.#snapshot = undefined;
     this.#dropGhosts();
     this.#reconcileClips(undefined);
@@ -335,6 +366,8 @@ export class ToggleMotion {
       const frames = clipKeyframes(item, above, span);
       if (!frames) continue;
       const animation = element.animate(frames, { duration: span, easing: 'linear' });
+      // Clips are cancelled on recycle/scroll/clear; that rejection is expected.
+      animation.finished?.catch(() => undefined);
       this.#clips.set(element, { animation, ref: refOf(element) });
       animation.onfinish = () => {
         if (this.#clips.get(element)?.animation === animation) this.#clips.delete(element);

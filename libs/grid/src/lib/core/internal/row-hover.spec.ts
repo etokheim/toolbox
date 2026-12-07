@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getHoveredRow, observeRowHover, ROW_HOVER_SCROLL_IDLE_MS, setupRowHover } from './row-hover';
+import {
+  getHoveredRow,
+  observeRowHover,
+  requestRowHoverSync,
+  ROW_HOVER_SCROLL_IDLE_MS,
+  setupRowHover,
+} from './row-hover';
 
 describe('row hover presentation', () => {
   let host: HTMLElement;
@@ -102,6 +108,24 @@ describe('row hover presentation', () => {
     expect(document.elementFromPoint).toHaveBeenCalledExactlyOnceWith(20, 30);
     expect(first.hasAttribute('data-tbw-hovered')).toBe(true);
     expect(frames.size).toBe(0);
+  });
+
+  it('requestRowHoverSync re-hit-tests a still pointer once rows moved under it; inert after abort', () => {
+    move(first);
+    frame();
+    expect(first.hasAttribute('data-tbw-hovered')).toBe(true);
+    hit = second;
+    requestRowHoverSync(host);
+    requestRowHoverSync(host);
+    frame();
+    expect(document.elementFromPoint).toHaveBeenCalledTimes(2);
+    expect(second.hasAttribute('data-tbw-hovered')).toBe(true);
+    expect(first.hasAttribute('data-tbw-hovered')).toBe(false);
+    controller.abort();
+    requestRowHoverSync(host);
+    requestRowHoverSync(document.createElement('div'));
+    frame();
+    expect(document.elementFromPoint).toHaveBeenCalledTimes(2);
   });
 
   it('retargets once after scrolling idles, ignoring per-tick scrollend, without a new pointer event', () => {
