@@ -439,17 +439,103 @@ function readMetrics(host: HTMLElement | undefined): Metrics {
   };
 }
 
+interface Submission {
+  revealed: readonly HTMLElement[];
+  keys: readonly unknown[];
+}
+
+/**
+ * One toggle-motion pass per grid. Composed hierarchy plugins (Tree + parent-scoped
+ * GroupingRows) reveal rows of the same toggle: their reveals join one round and run a
+ * single {@link ToggleMotion.layout} over the union, so stagger order and overlap clip
+ * see every entering item (section headers, tree rows, footers) in one visual order,
+ * measured once before any motion starts. Each element gets exactly one owner.
+ */
+class RevealRound {
+  readonly motion = new ToggleMotion();
+  readonly participants: ToggleReveal[] = [];
+  /** The participant whose capture() the next layout consumes: its key space finds the anchor. */
+  capturer?: ToggleReveal;
+  #pending = new Map<ToggleReveal, Submission>();
+  #scheduled = false;
+
+  join(participant: ToggleReveal): void {
+    if (!this.participants.includes(participant)) this.participants.push(participant);
+  }
+
+  leave(participant: ToggleReveal): void {
+    const index = this.participants.indexOf(participant);
+    if (index >= 0) this.participants.splice(index, 1);
+    this.#pending.delete(participant);
+    if (this.capturer === participant) this.capturer = undefined;
+    if (this.participants.length === 0) this.motion.clear();
+  }
+
+  /** Flush once every participant reported this render; a microtask covers one that skipped. */
+  submit(participant: ToggleReveal, submission: Submission, host: HTMLElement | undefined): void {
+    this.join(participant);
+    this.#pending.set(participant, submission);
+    if (this.participants.every((p) => this.#pending.has(p))) return this.flush(host);
+    if (this.#scheduled) return;
+    this.#scheduled = true;
+    queueMicrotask(() => {
+      this.#scheduled = false;
+      this.flush(host);
+    });
+  }
+
+  flush(host: HTMLElement | undefined): void {
+    if (this.#pending.size === 0) return;
+    const pending = new Map(this.#pending);
+    this.#pending.clear();
+    const owners = new Map<HTMLElement, { owner: ToggleReveal; key: unknown }>();
+    for (const participant of this.participants) {
+      const submission = pending.get(participant);
+      if (!submission?.revealed.length || participant.mode() === false) continue;
+      submission.revealed.forEach((element, i) => {
+        if (!owners.has(element)) owners.set(element, { owner: participant, key: submission.keys[i] });
+      });
+    }
+    const primary =
+      this.capturer ?? owners.values().next().value?.owner ?? this.participants.find((p) => pending.has(p));
+    this.capturer = undefined;
+    if (!primary) return;
+    const claims = [...owners];
+    const vars = this.motion.layout(
+      host,
+      primary.keyOf,
+      claims.map(([element]) => element),
+      primary.mode,
+      primary.classes,
+    );
+    claims.forEach(([element, { owner, key }], i) => {
+      for (const participant of this.participants) if (participant !== owner) participant.release(element);
+      owner.reveal(element, key, vars[i]);
+    });
+  }
+}
+
+/**
+ * Hierarchy helpers are inlined into every plugin bundle, so a module-level registry would
+ * split per plugin. The round lives on the grid host under a global symbol instead, and
+ * rounds/participants only talk through public members (structurally compatible copies).
+ */
+const ROUND = Symbol.for('tbw.hierarchy.revealRound');
+type RoundHost = HTMLElement & { [ROUND]?: RevealRound };
+
 /**
  * One hierarchy plugin's expand/collapse effects: the per-row reveal
- * ({@link RevealAnimation}) plus the toggle's {@link ToggleMotion}.
+ * ({@link RevealAnimation}) plus the grid's shared {@link ToggleMotion} round.
  */
 export class ToggleReveal {
   readonly #reveal = new RevealAnimation();
-  readonly #motion = new ToggleMotion();
+  #own?: RevealRound;
   readonly #host: () => HTMLElement | undefined;
-  readonly #keyOf: (element: HTMLElement) => unknown;
+  /** @internal */
+  readonly keyOf: (element: HTMLElement) => unknown;
   readonly #resolve: () => ToggleMotionMode;
-  readonly #classes: readonly [slide: string, fade: string];
+  /** @internal */
+  readonly classes: readonly [slide: string, fade: string];
   #mode?: ToggleMotionMode;
 
   constructor(
@@ -459,31 +545,39 @@ export class ToggleReveal {
     classes: readonly [slide: string, fade: string],
   ) {
     this.#host = host;
-    this.#keyOf = keyOf;
+    this.keyOf = keyOf;
     this.#resolve = resolve;
-    this.#classes = classes;
+    this.classes = classes;
   }
 
   /** Lazily resolved per render: the mode reads computed style and most renders animate nothing. */
   readonly mode = (): ToggleMotionMode => (this.#mode ??= this.#resolve());
 
+  #round(host = this.#host()): RevealRound {
+    if (!host) return (this.#own ??= new RevealRound());
+    return ((host as RoundHost)[ROUND] ??= new RevealRound());
+  }
+
   /** Call synchronously when a toggle is requested, before the render. */
   capture(anchorKey: unknown, collapsing: boolean): void {
-    this.#motion.capture(this.#host(), this.#keyOf, anchorKey, collapsing);
+    const host = this.#host();
+    const round = this.#round(host);
+    round.join(this);
+    round.capturer = this;
+    round.motion.capture(host, this.keyOf, anchorKey, collapsing);
   }
 
   /** Start of `afterRender`: drop reveals whose row was recycled or whose motion was disabled. */
   begin(body: Element | null | undefined, active = true): void {
     this.#mode = undefined;
-    this.#reveal.reconcile(body, this.#keyOf, () => active && this.mode() !== false);
+    this.#round().join(this);
+    this.#reveal.reconcile(body, this.keyOf, () => active && this.mode() !== false);
   }
 
   /** End of `afterRender`: run the toggle motion and reveal `revealed` (DOM order, keyed by `keys`). */
   finish(revealed: readonly HTMLElement[], keys: readonly unknown[]): void {
-    const vars = this.#motion.layout(this.#host(), this.#keyOf, revealed, this.mode, this.#classes);
-    if (revealed.length === 0) return;
-    const className = this.mode() === 'fade' ? this.#classes[1] : this.#classes[0];
-    revealed.forEach((row, i) => this.#reveal.apply(row, keys[i], className, vars[i]));
+    const host = this.#host();
+    this.#round(host).submit(this, { revealed, keys }, host);
   }
 
   /** {@link finish} with every rendered row in `body` whose key is in `keys`. */
@@ -492,7 +586,7 @@ export class ToggleReveal {
     const revealedKeys: unknown[] = [];
     if (body && keys.size > 0 && this.mode() !== false) {
       for (const row of body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')) {
-        const key = this.#keyOf(row);
+        const key = this.keyOf(row);
         if (key === undefined || !keys.has(key)) continue;
         revealed.push(row);
         revealedKeys.push(key);
@@ -501,13 +595,26 @@ export class ToggleReveal {
     this.finish(revealed, revealedKeys);
   }
 
+  /** @internal Round owner: reveal `element` with this plugin's class. */
+  reveal(element: HTMLElement, key: unknown, vars: Record<string, string>): void {
+    const className = this.mode() === 'fade' ? this.classes[1] : this.classes[0];
+    this.#reveal.apply(element, key, className, vars);
+  }
+
+  /** @internal Another participant owns `element` this round. */
+  release(element: HTMLElement): void {
+    this.#reveal.release(element);
+  }
+
   scroll(body: Element | null | undefined, active = true): void {
-    this.#reveal.reconcile(body, this.#keyOf, () => active);
-    this.#motion.scroll(body);
+    this.#reveal.reconcile(body, this.keyOf, () => active);
+    this.#round().motion.scroll(body);
   }
 
   clear(): void {
     this.#reveal.clear();
-    this.#motion.clear();
+    const round = this.#round();
+    round.leave(this);
+    if (round === this.#own) round.motion.clear();
   }
 }

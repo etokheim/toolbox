@@ -62,6 +62,11 @@ export class RevealAnimation {
     for (const element of this.#active.keys()) this.#release(element);
   }
 
+  /** Drop `element`'s reveal (another owner takes it over). */
+  release(element: HTMLElement): void {
+    this.#release(element);
+  }
+
   #release(element: HTMLElement): void {
     const state = this.#active.get(element);
     if (!state) return;
