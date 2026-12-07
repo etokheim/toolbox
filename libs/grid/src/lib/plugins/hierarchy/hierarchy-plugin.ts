@@ -10,6 +10,7 @@ import { RowMetadata } from '../../core/plugin/row-metadata';
 import type { RowElementInternal } from '../../core/types';
 import { buildHierarchyModel, type HierarchyModel } from './hierarchy';
 import type { HierarchyContributor, HierarchyRowMeta } from './types';
+import styles from './toggle-motion.css?inline';
 
 function isContributor(plugin: unknown): plugin is HierarchyContributor & BaseGridPlugin {
   return typeof (plugin as Partial<HierarchyContributor>).processSiblings === 'function';
@@ -61,6 +62,9 @@ export class HierarchyPlugin extends BaseGridPlugin {
 
   /** @internal */
   readonly name = 'hierarchy';
+
+  /** @internal Expand / collapse motion shared by every contributor. */
+  override readonly styles = styles;
 
   #model: HierarchyModel = { rows: [], positions: new WeakMap() };
   #metadata = new RowMetadata();

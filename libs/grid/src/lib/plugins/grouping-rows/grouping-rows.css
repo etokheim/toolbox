@@ -87,34 +87,4 @@
   .group-row {
     padding-left: calc(var(--tbw-group-depth, 0) * var(--tbw-group-indent-width, 1.25em));
   }
-
-  /* Slide animation for child rows appearing */
-  .data-grid-row.tbw-group-slide-in {
-    animation: tbw-group-slide-in var(--tbw-animation-duration, 200ms) var(--tbw-animation-easing, ease-out) forwards;
-  }
-
-  @keyframes tbw-group-slide-in {
-    from {
-      opacity: 0;
-      transform: translateX(-8px);
-    }
-    to {
-      opacity: 1;
-      transform: translateX(0);
-    }
-  }
-
-  /* Fade animation for child rows appearing */
-  .data-grid-row.tbw-group-fade-in {
-    animation: tbw-group-fade-in var(--tbw-animation-duration, 200ms) var(--tbw-animation-easing, ease-out) forwards;
-  }
-
-  @keyframes tbw-group-fade-in {
-    from {
-      opacity: 0;
-    }
-    to {
-      opacity: 1;
-    }
-  }
 } /* End @layer tbw-plugins */

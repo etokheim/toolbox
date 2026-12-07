@@ -45,12 +45,12 @@ import type {
   Subscribable,
   ViewportMappingQuery,
 } from '../server-side/datasource-types';
-import { collapseAll, expandAll, expandToKey, toggleExpand } from './tree-data';
+import { collapseAll, expandAll, expandToKey, subscribeOnce, toggleExpand } from './tree-data';
 import { isFormFieldKeyTarget } from '../shared/form-field-target';
 import { mapViewportToRoots } from './tree-datasource';
 import { detectTreeStructure, inferChildrenField } from './tree-detect';
 import styles from './tree.css?inline';
-import { RevealAnimation } from '../hierarchy/reveal-animation';
+import { hasRecursiveModifier, resolveToggleMotion, ToggleReveal } from '../hierarchy/toggle-motion';
 import type {
   ExpandCollapseAnimation,
   FlattenedTreeRow,
@@ -222,7 +222,13 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
   private rowKeyMap = new Map<string, FlattenedTreeRow>();
   private previousVisibleKeys = new Set<string>();
   private keysToAnimate = new Set<string>();
-  #reveal = new RevealAnimation();
+  readonly #fx = new ToggleReveal(
+    () => this.gridElement,
+    (element) => this.#rowMeta.get((element as RowElementInternal).__rowDataRef as object)?.key,
+    () =>
+      resolveToggleMotion(this.config.animation, this.isAnimationEnabled, this.grid?.effectiveConfig?.animation?.mode),
+    ['tbw-tree-slide-in', 'tbw-tree-fade-in'],
+  );
   /** Root-node ordinal per row of the FINAL row list — group rows interleave with tree rows when composed. */
   #rootOwners: number[] = [];
   #rootCount = 0;
@@ -329,7 +335,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
     this.rowKeyMap.clear();
     this.previousVisibleKeys.clear();
     this.keysToAnimate.clear();
-    this.#reveal.clear();
+    this.#fx.clear();
     this.sortState = null;
     this.#levelSort = null;
     this.#multiSort = undefined;
@@ -924,39 +930,8 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
       return;
     }
 
-    if (result && isSubscribable(result)) {
-      // Take-one semantics: `onSuccess`/`onError` are single-shot (guarded by
-      // `finish()`), so hold the subscription only until the first emission.
-      // Without this, a source that never completes (a subject-like stream)
-      // stays subscribed forever once its value has been consumed, because
-      // `finish()` has already removed the load whose controller `detach()` aborts.
-      let settled = false;
-      let active: { unsubscribe(): void } | null = null;
-      const release = (): void => {
-        settled = true;
-        active?.unsubscribe();
-        active = null;
-      };
-      const subscription = result.subscribe({
-        next: (rows) => {
-          onSuccess(rows);
-          release();
-        },
-        error: (error) => {
-          onError(error);
-          release();
-        },
-      });
-      // A synchronous emission ran `release()` before `subscription` was bound.
-      if (settled) {
-        subscription.unsubscribe();
-        return;
-      }
-      active = subscription;
-      controller.signal.addEventListener('abort', release, { once: true });
-      return;
-    }
-    Promise.resolve(result).then(onSuccess, onError);
+    if (result && isSubscribable(result)) subscribeOnce(result, onSuccess, onError, controller.signal);
+    else Promise.resolve(result).then(onSuccess, onError);
   }
 
   /**
@@ -1232,52 +1207,67 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
     const flatRow = this.rowKeyMap.get(key);
     if (!flatRow) return false;
 
-    this.expandedKeys = toggleExpand(this.expandedKeys, key);
-
-    // Request lazy children when expanding a node without embedded children
-    if (this.expandedKeys.has(key)) {
-      this.requestLazyChildren(flatRow);
-    }
-
-    this.broadcast<TreeExpandDetail>('tree-expand', {
-      key,
-      row: flatRow.data,
-      expanded: this.expandedKeys.has(key),
-      depth: flatRow.depth,
-      expandedKeys: [...this.expandedKeys],
-    });
+    const { originalEvent: e } = event;
+    this.#setExpanded(flatRow, !this.expandedKeys.has(key), hasRecursiveModifier(e));
     this.requestRender();
     return true;
   }
 
   /** @internal */
   override onKeyDown(event: KeyboardEvent): boolean | void {
-    // SPACE toggles expansion when on a row with children
-    if (event.key !== ' ') return;
+    // SPACE toggles one level; Shift+→ / Shift+← expand / collapse the whole subtree.
+    const recursive = event.shiftKey && (event.key === 'ArrowRight' || event.key === 'ArrowLeft');
+    if (event.key !== ' ' && !recursive) return;
     // An open editor (or any input in the row) owns Space — let it type (#546).
     if (isFormFieldKeyTarget(event)) return;
 
     const focusRow = this.grid._focusRow;
     const flatRow = this.#rowMeta.get(this.rows[focusRow] as object);
     if (!flatRow?.hasChildren) return;
+    // Shift+Arrow otherwise extends selection — claim it only on the disclosure cell.
+    if (recursive && !this.#focusedCellHasToggle()) return;
 
     event.preventDefault();
-    this.expandedKeys = toggleExpand(this.expandedKeys, flatRow.key);
+    const expand = recursive ? event.key === 'ArrowRight' : !this.expandedKeys.has(flatRow.key);
+    this.#setExpanded(flatRow, expand, recursive);
+    this.requestRenderWithFocus();
+    return true;
+  }
 
-    // Request lazy children when expanding a node without embedded children
-    if (this.expandedKeys.has(flatRow.key)) {
-      this.requestLazyChildren(flatRow);
+  #focusedCellHasToggle(): boolean {
+    return !!this.gridElement?.querySelector(`.cell-focus .${GridClasses.TREE_TOGGLE}`);
+  }
+
+  /**
+   * Expand or collapse `flatRow`; `recursive` applies the same state to every
+   * loaded descendant parent, so a later plain toggle opens exactly one level.
+   */
+  #setExpanded(flatRow: FlattenedTreeRow, expand: boolean, recursive: boolean): void {
+    const { key } = flatRow;
+    const keys = new Set(this.expandedKeys);
+    const subtree = recursive ? this.#subtreeKeys(flatRow) : [];
+    for (const k of [key, ...subtree]) {
+      if (expand) keys.add(k);
+      else keys.delete(k);
     }
-
+    this.expandedKeys = keys;
+    this.#fx.capture(key, !expand);
+    // Request lazy children when expanding a node without embedded children
+    if (expand) this.requestLazyChildren(flatRow);
     this.broadcast<TreeExpandDetail>('tree-expand', {
-      key: flatRow.key,
+      key,
       row: flatRow.data,
-      expanded: this.expandedKeys.has(flatRow.key),
+      expanded: expand,
       depth: flatRow.depth,
       expandedKeys: [...this.expandedKeys],
     });
-    this.requestRenderWithFocus();
-    return true;
+  }
+
+  /** Keys of every loaded parent below `flatRow` (embedded children only). */
+  #subtreeKeys(flatRow: FlattenedTreeRow): Set<string> {
+    const children = flatRow.data[this.getChildrenField()];
+    if (!Array.isArray(children)) return new Set();
+    return expandAll(children as TreeRow[], this.config, flatRow.key, flatRow.depth + 1, this.#resolveKey);
   }
 
   /** @internal */
@@ -1318,46 +1308,42 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
     this.#refreshDisclosures();
     const body = this.gridElement?.querySelector('.rows');
     this.#retireRowMetadata(body);
-    // Lazy: animationStyle reads computed style; most renders animate nothing.
-    let resolved: ExpandCollapseAnimation | undefined;
-    const animation = () => (resolved ??= this.animationStyle);
-    this.#reveal.reconcile(body, this.#revealKey, () => animation() !== false);
-    if (!body) return;
+    this.#fx.begin(body);
+    const revealed: HTMLElement[] = [];
+    const revealedKeys: string[] = [];
 
-    const style = this.keysToAnimate.size > 0 ? animation() : false;
-    const shouldAnimate = style !== false;
-    const animClass = style === 'fade' ? 'tbw-tree-fade-in' : 'tbw-tree-slide-in';
+    if (body) {
+      const reveal = this.keysToAnimate.size > 0 && this.#fx.mode() !== false;
+      for (const rowEl of body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')) {
+        // Look up by row identity: other hierarchy contributors (group rows)
+        // may be interleaved with tree rows in the rendered list.
+        const treeRow = this.#rowMeta.get((rowEl as RowElementInternal).__rowDataRef as object);
+        if (!treeRow) continue;
 
-    for (const rowEl of body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')) {
-      // Look up by row identity: other hierarchy contributors (group rows)
-      // may be interleaved with tree rows in the rendered list.
-      const treeRow = this.#rowMeta.get((rowEl as RowElementInternal).__rowDataRef as object);
-      if (!treeRow) continue;
+        this.#rowMetadata.set(rowEl, 'aria-expanded', treeRow.hasChildren ? String(treeRow.isExpanded) : null);
+        rowEl.classList.toggle(
+          'tbw-row-expanded',
+          (treeRow.hasChildren && treeRow.isExpanded) || rowEl.classList.contains('tbw-detail-expanded'),
+        );
 
-      this.#rowMetadata.set(rowEl, 'aria-expanded', treeRow.hasChildren ? String(treeRow.isExpanded) : null);
-      rowEl.classList.toggle(
-        'tbw-row-expanded',
-        (treeRow.hasChildren && treeRow.isExpanded) || rowEl.classList.contains('tbw-detail-expanded'),
-      );
+        if (!rowEl.classList.contains('tbw-row-loading'))
+          this.#rowMetadata.set(rowEl, 'aria-busy', this.#isLoading(treeRow) ? 'true' : null);
 
-      if (!rowEl.classList.contains('tbw-row-loading'))
-        this.#rowMetadata.set(rowEl, 'aria-busy', this.#isLoading(treeRow) ? 'true' : null);
-
-      if (shouldAnimate && treeRow.key && this.keysToAnimate.has(treeRow.key)) {
-        this.#reveal.apply(rowEl, treeRow.key, animClass);
+        if (reveal && treeRow.key && this.keysToAnimate.has(treeRow.key)) {
+          revealed.push(rowEl);
+          revealedKeys.push(treeRow.key);
+        }
       }
     }
     this.keysToAnimate.clear();
+
+    this.#fx.finish(revealed, revealedKeys);
   }
 
   /** @internal */
   override onScrollRender(): void {
-    const body = this.gridElement?.querySelector('.rows') ?? null;
-    this.#reveal.reconcile(body, this.#revealKey);
+    this.#fx.scroll(this.gridElement?.querySelector('.rows'));
   }
-
-  readonly #revealKey = (element: HTMLElement): string | undefined =>
-    this.#rowMeta.get((element as RowElementInternal).__rowDataRef as object)?.key;
 
   #retireRowMetadata(body?: Element | null): void {
     for (const element of this.#rowMetadata.elements) {
@@ -1387,6 +1373,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
    * ```
    */
   expand(key: string): void {
+    if (!this.expandedKeys.has(key)) this.#fx.capture(key, false);
     this.expandedKeys.add(key);
     const flatRow = this.rowKeyMap.get(key);
     if (flatRow) {
@@ -1410,6 +1397,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
    * ```
    */
   collapse(key: string): void {
+    if (this.expandedKeys.has(key)) this.#fx.capture(key, true);
     this.expandedKeys.delete(key);
     this.requestRender();
   }
@@ -1429,6 +1417,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
    * ```
    */
   toggle(key: string): void {
+    this.#fx.capture(key, this.expandedKeys.has(key));
     this.expandedKeys = toggleExpand(this.expandedKeys, key);
     const flatRow = this.rowKeyMap.get(key);
     if (flatRow) {
@@ -1462,6 +1451,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
    * ```
    */
   expandAll(): void {
+    this.#fx.capture(undefined, false);
     this.expandedKeys = expandAll(this.#rootRows ?? this.rows, this.config, null, 0, this.#resolveKey);
     this.emitPluginEvent('tree-expand', { expandedKeys: [...this.expandedKeys] });
     this.requestRender();
@@ -1480,6 +1470,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
    * ```
    */
   collapseAll(): void {
+    this.#fx.capture(undefined, true);
     this.expandedKeys = collapseAll();
     this.emitPluginEvent('tree-expand', { expandedKeys: [...this.expandedKeys] });
     this.requestRender();
