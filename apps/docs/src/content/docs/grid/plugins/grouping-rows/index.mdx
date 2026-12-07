@@ -571,10 +571,13 @@ Animation respects the grid-level `animation.mode` setting.
 
 Expanding or collapsing uses *tail travel*: the layout jumps straight to its final
 position and only the last `--tbw-toggle-motion-distance` (32px) animates, using
-`transform` and `opacity` only. Revealed rows slide out of the parent and fade in,
-with a stagger that winds down along an ease-out curve. Rows below the group settle
-over the same distance, with no overshoot. On collapse, the first few child rows
-remain as inert ghost copies that slide up into the parent while they fade. The
+`transform` and `opacity` only. Revealed rows slide out of the parent and fade in
+from 60% opacity. They enter together, except the last four, which follow with a
+stagger that winds down along an ease-out curve. Rows below the group settle over the
+same distance, with no overshoot. On collapse, the first few child rows remain as inert
+ghost copies in a band below the parent (at most `--tbw-toggle-collapse-window`). They
+slide up into the parent while they fade, and the rows below close the band from its
+bottom edge, so nothing overlaps. The
 ghosts are removed when the motion ends, or sooner on scroll, a re-render or another
 toggle. Expands taller than the viewport animate as one block, and the clicked row
 stays anchored. Newly revealed rows get a short tint that fades out. Under
@@ -756,7 +759,9 @@ The row grouping plugin supports CSS custom properties for theming. Override the
 | `--tbw-toggle-motion-easing` | `cubic-bezier(0.16, 1, 0.3, 1)` | Travel curve (ease-out, no overshoot) |
 | `--tbw-toggle-motion-distance` | `32px` | Distance of the animated tail; the rest of the move is instant |
 | `--tbw-toggle-fade-duration` | `180ms` | Linear opacity fade of revealed rows |
-| `--tbw-toggle-stagger` | `120ms` | Total ease-out stagger budget across revealed rows |
+| `--tbw-toggle-stagger` | `120ms` | Total ease-out stagger budget across the last four entering rows |
+| `--tbw-toggle-enter-opacity` | `0.6` | Opacity entering rows start from |
+| `--tbw-toggle-collapse-window` | `2 × distance` (64px) | Maximum height of the collapse ghost band; rows below settle from its bottom edge |
 | `--tbw-reveal-highlight-color` | accent at 16% | Brief tint on newly revealed rows |
 | `--tbw-reveal-highlight-duration` | `600ms` | Fade-out of the tint (kept under reduced motion) |
 

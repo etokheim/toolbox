@@ -8,7 +8,9 @@
  *   --tbw-toggle-motion-easing     spatial easing            (cubic-bezier(0.16, 1, 0.3, 1))
  *   --tbw-toggle-motion-distance   travelled tail            (32px)
  *   --tbw-toggle-fade-duration     linear opacity duration   (180ms)
- *   --tbw-toggle-stagger           max total reveal stagger  (120ms)
+ *   --tbw-toggle-stagger           max total reveal stagger  (120ms; last 4 entering items)
+ *   --tbw-toggle-enter-opacity     entering rows' start opacity (0.6)
+ *   --tbw-toggle-collapse-window   max visible ghost band on collapse (2 × distance)
  *   --tbw-reveal-highlight-color   new-row tint              (accent at 16%)
  *   --tbw-reveal-highlight-duration tint fade-out            (600ms)
  *
@@ -48,12 +50,18 @@
         var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) backwards;
     }
 
-    /* Collapse ghosts: decorative copies of the first hidden children. */
+    /*
+     * Collapse ghosts: decorative copies of the first hidden children, shown in a band
+     * (--_tbw-ghost-band tall) below the parent. The band's bottom edge closes in lockstep
+     * with the rows below, which settle from exactly that edge: nothing ever overlaps.
+     */
     .tbw-toggle-ghosts {
       position: absolute;
       z-index: 1;
       overflow: clip;
       pointer-events: none;
+      animation: tbw-ghost-band var(--tbw-toggle-motion-duration, 240ms)
+        var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) forwards;
 
       > div {
         animation:
@@ -92,9 +100,10 @@
     }
   }
 
+  /* Entering rows start partly visible so the opened area is never empty for a frame. */
   @keyframes tbw-reveal-fade {
     from {
-      opacity: 0;
+      opacity: var(--tbw-toggle-enter-opacity, 0.6);
     }
   }
 
@@ -116,7 +125,16 @@
 
   @keyframes tbw-ghost-move {
     to {
-      transform: translateY(calc(-1 * var(--tbw-toggle-motion-distance, 32px)));
+      transform: translateY(calc(-1 * var(--_tbw-ghost-band, 32px)));
+    }
+  }
+
+  @keyframes tbw-ghost-band {
+    from {
+      clip-path: inset(0 0 0 0);
+    }
+    to {
+      clip-path: inset(0 0 100% 0);
     }
   }
 

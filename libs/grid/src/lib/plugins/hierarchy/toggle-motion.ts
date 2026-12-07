@@ -5,8 +5,8 @@ import { RevealAnimation, stripRevealAnimation } from './reveal-animation';
 /** Resolved motion for one render: travel + settle + ghosts, fade + tint only, or nothing. */
 export type ToggleMotionMode = 'full' | 'fade' | false;
 
-/** Max rows that receive an increasing stagger delay; later rows share the cap. */
-const STAGGER_ROWS = 8;
+/** Only the last entering items are staggered; the ones before them enter together at once. */
+const STAGGER_ROWS = 4;
 /** Collapsed children kept on screen as decorative ghosts. */
 const GHOST_ROWS = 3;
 /** Ghost cleanup when no `animationend` arrives (animations disabled by a consumer, hidden tab). */
@@ -35,6 +35,14 @@ export function isRecursiveToggleEvent(event: MouseEvent | KeyboardEvent): boole
 export function staggerOrder(index: number): number {
   const t = Math.min(index, STAGGER_ROWS) / STAGGER_ROWS;
   return Math.round((1 - (1 - t) ** 3) * 1000) / 1000;
+}
+
+/**
+ * Stagger position of entering item `index` of `count`: everything before the
+ * last {@link STAGGER_ROWS} enters at once, the tail winds down.
+ */
+export function revealOrder(index: number, count: number): number {
+  return staggerOrder(Math.max(0, index - Math.max(0, count - STAGGER_ROWS - 1)));
 }
 
 /**
@@ -92,6 +100,8 @@ interface Snapshot {
   anchorKey: unknown;
   collapsing: boolean;
   ghosts: HTMLElement[];
+  /** Stacked height of `ghosts`. */
+  ghostHeight: number;
 }
 
 /**
@@ -123,6 +133,7 @@ export class ToggleMotion {
     if (!body) return;
     const tops = new Map<unknown, number>();
     const ghosts: HTMLElement[] = [];
+    let ghostHeight = 0;
     let anchorLevel = -1;
     for (const { element: row, rect, footer } of flowItems(body)) {
       tops.set(refOf(row), rect.top);
@@ -132,13 +143,14 @@ export class ToggleMotion {
         if (!footer && collapsing && anchorKey !== undefined && keyOf(row) === anchorKey) anchorLevel = level || 0;
       } else if (ghosts.length < GHOST_ROWS && (level > anchorLevel || (footer && level === anchorLevel))) {
         ghosts.push(ghostCopy(row));
+        ghostHeight += rect.height;
         // The collapsing node's own footer closes its subtree.
         if (footer && level === anchorLevel) anchorLevel = Infinity;
       } else {
         anchorLevel = Infinity;
       }
     }
-    this.#snapshot = { tops, anchorKey, collapsing, ghosts };
+    this.#snapshot = { tops, anchorKey, collapsing, ghosts, ghostHeight };
   }
 
   /**
@@ -167,12 +179,19 @@ export class ToggleMotion {
     if (host && body.querySelector(FOOTERS)) getRowFlow(host)?.layout();
 
     const travel = mode === 'full';
-    const distance = travel ? readDistance(host) : 0;
+    const metrics = travel ? readMetrics(host) : { distance: 0, band: 0 };
+    const distance = metrics.distance;
     const rows = [...body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')].filter((r) => !r.matches(PINNED));
     const rects = rows.map((row) => row.getBoundingClientRect());
     const anchorIndex =
       snapshot?.anchorKey !== undefined ? rows.findIndex((row) => keyOf(row) === snapshot.anchorKey) : -1;
     const anchorBottom = anchorIndex >= 0 ? rects[anchorIndex].bottom : undefined;
+    // Collapse window: the ghosts' visible band below the anchor, capped so travel stays short.
+    // Rows below start exactly at its bottom edge, which closes in lockstep with their settle.
+    const band =
+      travel && snapshot?.collapsing && snapshot.ghosts.length && anchorBottom !== undefined
+        ? Math.min(snapshot.ghostHeight, metrics.band)
+        : 0;
 
     const revealedSet = new Set(revealed);
     let revealTop = Infinity;
@@ -187,45 +206,45 @@ export class ToggleMotion {
     // More revealed than fits: move as one block, no per-row cascade.
     const block = !!viewport && viewport.height > 0 && revealBottom > viewport.bottom;
 
-    const vars = new Map<HTMLElement, Record<string, string>>();
-    let order = 0;
-    rows.forEach((row, i) => {
-      if (revealedSet.has(row)) {
-        // Clip at the parent's bottom edge; without an anchor (API / lazy load) the block's top is that edge.
-        const offset = rects[i].top - (anchorBottom ?? revealTop);
-        vars.set(row, {
-          '--tbw-reveal-travel': `${tail}px`,
-          '--tbw-reveal-clip': `${Math.max(0, tail - offset)}px`,
-          '--tbw-reveal-order': String(block ? 0 : staggerOrder(order++)),
-        });
-        return;
-      }
-      if (i !== anchorIndex) this.#settleFrom(row, rects[i], snapshot, travel, distance, anchorBottom);
-    });
-
-    // Scoped footers created by this reveal join it right after their scope's last revealed row.
+    // Scoped footers created by this reveal enter with it, right after their scope's last revealed row.
     const revealClass = classes?.[mode === 'fade' ? 1 : 0];
-    const revealedTops = rows.flatMap((row, i) => (revealedSet.has(row) ? [rects[i].top] : []));
+    const footers = measured(body.querySelectorAll<HTMLElement>(FOOTERS), true);
+    const entering = new Set<HTMLElement>();
     let reach = revealBottom;
-    for (const { element: footer, rect } of measured(body.querySelectorAll<HTMLElement>(FOOTERS), true)) {
+    for (const { element: footer, rect } of footers) {
       const fresh = !!snapshot && !snapshot.tops.has(footer);
       if (fresh && revealClass && rect.top >= revealTop - 0.5 && rect.top <= reach + 0.5) {
         reach = Math.max(reach, rect.bottom);
-        const offset = rect.top - (anchorBottom ?? revealTop);
-        const after = revealedTops.filter((top) => top < rect.top).length;
-        this.#footers.apply(footer, footer, revealClass, {
-          '--tbw-reveal-travel': `${tail}px`,
-          '--tbw-reveal-clip': `${Math.max(0, tail - offset)}px`,
-          '--tbw-reveal-order': String(block ? 0 : staggerOrder(after)),
-        });
-      } else if (!isStuck(footer)) {
-        this.#settleFrom(footer, rect, snapshot, travel, distance, anchorBottom);
+        entering.add(footer);
       }
     }
+    // Entering items (rows + footers) in visual order share one stagger sequence.
+    const sequence = [
+      ...rows.flatMap((row, i) => (revealedSet.has(row) ? [{ element: row, rect: rects[i] }] : [])),
+      ...footers.filter((item) => entering.has(item.element)),
+    ].sort((a, b) => a.rect.top - b.rect.top);
 
-    if (travel && snapshot?.ghosts.length && anchorBottom !== undefined && viewport) {
-      this.#showGhosts(body, snapshot.ghosts, anchorBottom, viewport);
+    const vars = new Map<HTMLElement, Record<string, string>>();
+    sequence.forEach(({ element, rect }, i) => {
+      // Clip at the parent's bottom edge; without an anchor (API / lazy load) the block's top is that edge.
+      const offset = rect.top - (anchorBottom ?? revealTop);
+      vars.set(element, {
+        '--tbw-reveal-travel': `${tail}px`,
+        '--tbw-reveal-clip': `${Math.max(0, tail - offset)}px`,
+        '--tbw-reveal-order': String(block ? 0 : revealOrder(i, sequence.length)),
+      });
+    });
+    rows.forEach((row, i) => {
+      if (!revealedSet.has(row) && i !== anchorIndex)
+        this.#settleFrom(row, rects[i], snapshot, distance, anchorBottom, band);
+    });
+    for (const { element: footer, rect } of footers) {
+      if (revealClass && entering.has(footer)) this.#footers.apply(footer, footer, revealClass, vars.get(footer));
+      else if (!isStuck(footer)) this.#settleFrom(footer, rect, snapshot, distance, anchorBottom, band);
     }
+
+    if (band > 0 && viewport && snapshot && anchorBottom !== undefined)
+      this.#showGhosts(body, snapshot.ghosts, anchorBottom, viewport, band);
     return revealed.map((row) => vars.get(row) ?? {});
   }
 
@@ -248,27 +267,28 @@ export class ToggleMotion {
     element: HTMLElement,
     rect: DOMRect,
     snapshot: Snapshot | undefined,
-    travel: boolean,
     distance: number,
     anchorBottom: number | undefined,
+    band: number,
   ): void {
-    if (!travel || !snapshot) return;
+    if (!distance || !snapshot) return;
     const before = snapshot.tops.get(refOf(element));
     let from = 0;
-    if (before !== undefined) from = before - rect.top;
+    // Below a collapse window: start at its bottom edge so nothing paints over the ghosts.
+    if (band > 0 && anchorBottom !== undefined && rect.top >= anchorBottom - 0.5) from = band;
+    else if (before !== undefined) from = Math.max(-distance, Math.min(distance, before - rect.top));
     // Unrendered before: anchored collapse rises from below the anchor; anchorless (collapseAll) from below.
     else if (
       snapshot.collapsing &&
       (snapshot.anchorKey === undefined || (anchorBottom !== undefined && rect.top >= anchorBottom))
     )
       from = distance;
-    from = Math.max(-distance, Math.min(distance, from));
     if (Math.abs(from) >= 0.5) {
       this.#settle.apply(element, refOf(element), 'tbw-row-settle', { '--tbw-settle-from': `${from}px` });
     }
   }
 
-  #showGhosts(body: HTMLElement, ghosts: HTMLElement[], anchorBottom: number, viewport: DOMRect): void {
+  #showGhosts(body: HTMLElement, ghosts: HTMLElement[], anchorBottom: number, viewport: DOMRect, band: number): void {
     const container = body.closest('.rows-viewport') ?? body.parentElement;
     if (!container) return;
     const bodyRect = body.getBoundingClientRect();
@@ -279,6 +299,8 @@ export class ToggleMotion {
     layer.style.top = `${anchorBottom - viewport.top}px`;
     layer.style.left = `${bodyRect.left - viewport.left}px`;
     layer.style.width = `${bodyRect.width}px`;
+    layer.style.height = `${band}px`;
+    layer.style.setProperty('--_tbw-ghost-band', `${band}px`);
     const inner = document.createElement('div');
     inner.append(...ghosts);
     layer.append(inner);
@@ -316,10 +338,15 @@ function ghostCopy(row: HTMLElement): HTMLElement {
   return copy;
 }
 
-function readDistance(host: HTMLElement | undefined): number {
-  if (!host) return DEFAULT_DISTANCE;
-  const value = parseFloat(getComputedStyle(host).getPropertyValue('--tbw-toggle-motion-distance'));
-  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_DISTANCE;
+/** Tail distance and collapse-band cap (default: twice the distance), in px. */
+function readMetrics(host: HTMLElement | undefined): { distance: number; band: number } {
+  const style = host ? getComputedStyle(host) : undefined;
+  const read = (name: string) => parseFloat(style?.getPropertyValue(name) ?? '');
+  const valid = (value: number) => Number.isFinite(value) && value >= 0;
+  const d = read('--tbw-toggle-motion-distance');
+  const distance = valid(d) ? d : DEFAULT_DISTANCE;
+  const w = read('--tbw-toggle-collapse-window');
+  return { distance, band: valid(w) ? w : 2 * distance };
 }
 
 /**
