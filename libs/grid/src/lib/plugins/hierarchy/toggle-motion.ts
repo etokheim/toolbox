@@ -5,8 +5,8 @@ import { RevealAnimation, stripRevealAnimation } from './reveal-animation';
 /** Resolved motion for one render: travel + settle + ghosts, fade + tint only, or nothing. */
 export type ToggleMotionMode = 'full' | 'fade' | false;
 
-/** Only the last entering items are staggered; the ones before them enter together at once. */
-const STAGGER_ROWS = 4;
+/** Default exponent of the ease-in stagger curve (`--tbw-toggle-stagger-curve`). */
+const DEFAULT_STAGGER_CURVE = 3;
 /** Collapsed children kept on screen as decorative ghosts. */
 const GHOST_ROWS = 3;
 /** Ghost cleanup when no `animationend` arrives (animations disabled by a consumer, hidden tab). */
@@ -28,21 +28,16 @@ export function isRecursiveToggleEvent(event: MouseEvent | KeyboardEvent): boole
 }
 
 /**
- * Stagger position (0..1 of `--tbw-toggle-stagger`) of the `index`-th revealed row.
- * Ease-out: each increment is smaller than the last, so the cascade winds down
- * and the total delay stays capped however many rows are revealed.
+ * Stagger position (0..1 of `--tbw-toggle-stagger`) of an entering item whose top
+ * sits `offset` px below the reveal origin, in a reveal `height` px tall:
+ * `(offset / height) ^ curve`. Ease-in over position: items near the top start almost
+ * together and later ones spread out, one continuous cascade with no step; keyed on
+ * position (not index) so mixed heights, headers and footers keep the rhythm.
  */
-export function staggerOrder(index: number): number {
-  const t = Math.min(index, STAGGER_ROWS) / STAGGER_ROWS;
-  return Math.round((1 - (1 - t) ** 3) * 1000) / 1000;
-}
-
-/**
- * Stagger position of entering item `index` of `count`: everything before the
- * last {@link STAGGER_ROWS} enters at once, the tail winds down.
- */
-export function revealOrder(index: number, count: number): number {
-  return staggerOrder(Math.max(0, index - Math.max(0, count - STAGGER_ROWS - 1)));
+export function revealOrder(offset: number, height: number, curve = DEFAULT_STAGGER_CURVE): number {
+  if (!(height > 0)) return 0;
+  const t = Math.min(1, Math.max(0, offset / height));
+  return Math.round(t ** curve * 1000) / 1000;
 }
 
 /**
@@ -179,8 +174,8 @@ export class ToggleMotion {
     if (host && body.querySelector(FOOTERS)) getRowFlow(host)?.layout();
 
     const travel = mode === 'full';
-    const metrics = travel ? readMetrics(host) : { distance: 0, band: 0 };
-    const distance = metrics.distance;
+    const metrics = readMetrics(host);
+    const distance = travel ? metrics.distance : 0;
     const rows = [...body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')].filter((r) => !r.matches(PINNED));
     const rects = rows.map((row) => row.getBoundingClientRect());
     const anchorIndex =
@@ -224,14 +219,16 @@ export class ToggleMotion {
       ...footers.filter((item) => entering.has(item.element)),
     ].sort((a, b) => a.rect.top - b.rect.top);
 
+    // Stagger by position below the anchor (or the reveal's top) over the whole revealed height.
+    const origin = anchorBottom ?? revealTop;
     const vars = new Map<HTMLElement, Record<string, string>>();
-    sequence.forEach(({ element }, i) => {
+    sequence.forEach(({ element, rect }) => {
       // Clip by the full travel: clip and translate share one keyframe, so each item's visible top stays
       // pinned at its final top and wipes in — it never paints over its predecessor or above the parent.
       vars.set(element, {
         '--tbw-reveal-travel': `${tail}px`,
         '--tbw-reveal-clip': `${tail}px`,
-        '--tbw-reveal-order': String(block ? 0 : revealOrder(i, sequence.length)),
+        '--tbw-reveal-order': String(block ? 0 : revealOrder(rect.top - origin, reach - origin, metrics.curve)),
       });
     });
     rows.forEach((row, i) => {
@@ -339,14 +336,15 @@ function ghostCopy(row: HTMLElement): HTMLElement {
 }
 
 /** Tail distance and collapse-band cap (default: twice the distance), in px. */
-function readMetrics(host: HTMLElement | undefined): { distance: number; band: number } {
+function readMetrics(host: HTMLElement | undefined): { distance: number; band: number; curve: number } {
   const style = host ? getComputedStyle(host) : undefined;
   const read = (name: string) => parseFloat(style?.getPropertyValue(name) ?? '');
   const valid = (value: number) => Number.isFinite(value) && value >= 0;
   const d = read('--tbw-toggle-motion-distance');
   const distance = valid(d) ? d : DEFAULT_DISTANCE;
   const w = read('--tbw-toggle-collapse-window');
-  return { distance, band: valid(w) ? w : 2 * distance };
+  const c = read('--tbw-toggle-stagger-curve');
+  return { distance, band: valid(w) ? w : 2 * distance, curve: valid(c) && c > 0 ? c : DEFAULT_STAGGER_CURVE };
 }
 
 /**

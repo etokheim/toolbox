@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setRowFlow, type RowFlow } from '../../core/internal/row-flow';
-import { resolveToggleMotion, revealOrder, staggerOrder, ToggleMotion } from './toggle-motion';
+import { resolveToggleMotion, revealOrder, ToggleMotion } from './toggle-motion';
 
 const ROW_HEIGHT = 30;
 
@@ -48,17 +48,15 @@ afterEach(() => {
 });
 
 describe('revealOrder', () => {
-  it('enters everything before the last 4 at once; the last 4 wind down to the cap', () => {
-    const orders = Array.from({ length: 10 }, (_, i) => revealOrder(i, 10));
-    expect(orders.slice(0, 6)).toEqual([0, 0, 0, 0, 0, 0]);
-    const tail = orders.slice(5);
-    const steps = tail.slice(1).map((value, i) => value - tail[i]);
-    for (let i = 1; i < steps.length; i++) expect(steps[i]).toBeLessThan(steps[i - 1]);
-    expect(orders[9]).toBe(1);
-  });
-
-  it('short reveals: the first item enters at once', () => {
-    expect([0, 1, 2].map((i) => revealOrder(i, 3))).toEqual([0, staggerOrder(1), staggerOrder(2)]);
+  it('is an ease-in curve over position: (offset / height) ^ curve', () => {
+    expect(revealOrder(0, 100)).toBe(0);
+    expect(revealOrder(50, 100)).toBe(0.125);
+    expect(revealOrder(100, 100)).toBe(1);
+    expect(revealOrder(50, 100, 2)).toBe(0.25);
+    // Clamped, and degenerate heights enter at once.
+    expect(revealOrder(150, 100)).toBe(1);
+    expect(revealOrder(-10, 100)).toBe(0);
+    expect(revealOrder(10, 0)).toBe(0);
   });
 });
 
@@ -93,22 +91,36 @@ describe('ToggleMotion', () => {
     expect(vars[0]).toEqual({ '--tbw-reveal-travel': '32px', '--tbw-reveal-clip': '32px', '--tbw-reveal-order': '0' });
     // Every item clips by the full travel, so its visible top stays at its final top (no overlap with c0).
     expect(vars[1]['--tbw-reveal-clip']).toBe('32px');
-    expect(vars[1]['--tbw-reveal-order']).toBe(String(staggerOrder(1)));
+    // c1 is 30px into a 60px reveal: (1/2)^3.
+    expect(vars[1]['--tbw-reveal-order']).toBe('0.125');
     // r1 moved 60px down: it jumps and settles only the last 32px.
     expect(rows[3].classList.contains('tbw-row-settle')).toBe(true);
     expect(rows[3].style.getPropertyValue('--tbw-settle-from')).toBe('-32px');
     expect(rows[0].classList.contains('tbw-row-settle')).toBe(false);
   });
 
-  it('expand: only the last 4 entering rows are staggered', () => {
+  it('expand: one continuous ease-in cascade by position; gaps widen, never a step', () => {
     const { host, body, setRows } = fixture([1]);
     const motion = new ToggleMotion();
     motion.capture(host, keyOf, 'r0', false);
     setRows([{ key: 'r0', level: 1 }, ...Array.from({ length: 8 }, (_, i) => ({ key: `c${i}`, level: 2 }))]);
     const vars = motion.layout(host, keyOf, rowsOf(body).slice(1), full);
     const orders = vars.map((v) => Number(v['--tbw-reveal-order']));
-    expect(orders.slice(0, 4)).toEqual([0, 0, 0, 0]);
-    expect(orders.slice(4)).toEqual([1, 2, 3, 4].map((i) => staggerOrder(i)));
+    expect(orders).toEqual(Array.from({ length: 8 }, (_, i) => revealOrder(i * ROW_HEIGHT, 8 * ROW_HEIGHT)));
+    const steps = orders.slice(1).map((value, i) => value - orders[i]);
+    for (let i = 1; i < steps.length; i++) expect(steps[i]).toBeGreaterThan(steps[i - 1]);
+    expect(orders[0]).toBe(0);
+    expect(orders[7]).toBeLessThan(1);
+  });
+
+  it('expand: --tbw-toggle-stagger-curve sets the exponent', () => {
+    const { host, body, setRows } = fixture([1]);
+    host.style.setProperty('--tbw-toggle-stagger-curve', '1');
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    setRows([{ key: 'r0', level: 1 }, ...Array.from({ length: 4 }, (_, i) => ({ key: `c${i}`, level: 2 }))]);
+    const vars = motion.layout(host, keyOf, rowsOf(body).slice(1), full);
+    expect(vars.map((v) => v['--tbw-reveal-order'])).toEqual(['0', '0.25', '0.5', '0.75']);
   });
 
   it('expand larger than the viewport animates as one block', () => {
@@ -301,7 +313,7 @@ describe('ToggleMotion: PinnedRows scoped footers', () => {
     motion.layout(host, keyOf, children, full, CLASSES);
 
     expect(own.classList.contains('slide')).toBe(true);
-    expect(own.style.getPropertyValue('--tbw-reveal-order')).toBe(String(staggerOrder(2)));
+    expect(own.style.getPropertyValue('--tbw-reveal-order')).toBe(String(revealOrder(60, 90)));
     expect(own.style.getPropertyValue('--tbw-reveal-travel')).toBe('32px');
     // 60px below the anchor, yet still clipped by the full travel so it never covers c2 while it waits.
     expect(own.style.getPropertyValue('--tbw-reveal-clip')).toBe('32px');
