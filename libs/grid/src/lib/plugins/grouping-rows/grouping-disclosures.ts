@@ -13,7 +13,7 @@ interface Owner {
   grid(): PublicGrid & HTMLElement;
   config(): GroupingRowsConfig;
   state(rowIndex: number): State | undefined;
-  toggle(key: string): void;
+  toggle(key: string, recursive: boolean, expanded: boolean): void;
   nativeButton(key: string): HTMLElement;
 }
 interface Record {
@@ -98,7 +98,8 @@ export class GroupingDisclosures {
     slot.update({
       ...state,
       host: slot.host,
-      setExpanded: (next) => {
+      setExpanded: (next, options) => {
+        const recursive = !!options?.recursive;
         const current = this.owner.state(record.rowIndex);
         if (
           !slot.active ||
@@ -111,10 +112,10 @@ export class GroupingDisclosures {
           !current ||
           current.key !== record.key ||
           current.depth !== record.depth ||
-          current.expanded === next
+          (current.expanded === next && !recursive)
         )
           return;
-        this.owner.toggle(record.key);
+        this.owner.toggle(record.key, recursive, next);
       },
     });
   }

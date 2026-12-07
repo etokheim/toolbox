@@ -588,6 +588,16 @@ row's toggle cell, <kbd>Shift</kbd>+<kbd>→</kbd> expands the subtree and
 <kbd>Shift</kbd>+<kbd>←</kbd> collapses it. A recursive collapse also closes every
 descendant, so a later plain click reopens only one level.
 
+A custom `disclosureRenderer` opts in by forwarding the activation's modifiers;
+<kbd>Shift</kbd>+<kbd>←</kbd>/<kbd>→</kbd> on the focused control works automatically:
+
+```ts
+import { isRecursiveToggleEvent } from '@toolbox-web/grid/plugins/grouping-rows';
+
+button.onclick = (event) =>
+  context.setExpanded(!context.expanded, { recursive: isRecursiveToggleEvent(event) });
+```
+
 ### Accordion Mode
 
 In accordion mode, only one group can be expanded at a time. Expanding a group automatically collapses all sibling groups at the same depth level.

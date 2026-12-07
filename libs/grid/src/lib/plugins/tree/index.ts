@@ -5,6 +5,7 @@
  * @module Plugins/Tree
  */
 export { TreePlugin } from './tree-plugin';
+export { isRecursiveToggleEvent } from '../hierarchy/toggle-motion';
 export type {
   FlattenedTreeRow,
   TreeConfig,

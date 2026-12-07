@@ -6,6 +6,7 @@
 
 import { GridClasses } from '../../core/constants';
 import {
+  disclosureNavigationCell,
   markDisclosureBoundary,
   registerControlCleanup,
   releaseCell,
@@ -50,7 +51,7 @@ import { isFormFieldKeyTarget } from '../shared/form-field-target';
 import { mapViewportToRoots } from './tree-datasource';
 import { detectTreeStructure, inferChildrenField } from './tree-detect';
 import styles from './tree.css?inline';
-import { hasRecursiveModifier, resolveToggleMotion, ToggleReveal } from '../hierarchy/toggle-motion';
+import { isRecursiveToggleEvent, resolveToggleMotion, ToggleReveal } from '../hierarchy/toggle-motion';
 import type {
   ExpandCollapseAnimation,
   FlattenedTreeRow,
@@ -1127,8 +1128,9 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
       expanded: this.expandedKeys.has(meta.key),
       loading: this.#isLoading(meta),
       disabled: this.#isLoading(meta),
-      setExpanded: (expanded) => {
+      setExpanded: (expanded, options) => {
         const current = this.#rowMeta.get(record.row);
+        const recursive = !!options?.recursive;
         if (
           !slot.active ||
           record.slot !== slot ||
@@ -1143,10 +1145,12 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
           !current?.hasChildren ||
           current.key !== record.key ||
           this.#isLoading(current) ||
-          this.expandedKeys.has(current.key) === expanded
+          // A recursive request still normalises the subtree when the row itself is unchanged.
+          (this.expandedKeys.has(current.key) === expanded && !recursive)
         )
           return;
-        this.toggle(current.key);
+        this.#setExpanded(current, expanded, recursive);
+        this.requestRender();
       },
     });
   }
@@ -1208,7 +1212,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
     if (!flatRow) return false;
 
     const { originalEvent: e } = event;
-    this.#setExpanded(flatRow, !this.expandedKeys.has(key), hasRecursiveModifier(e));
+    this.#setExpanded(flatRow, !this.expandedKeys.has(key), isRecursiveToggleEvent(e));
     this.requestRender();
     return true;
   }
@@ -1225,7 +1229,7 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
     const flatRow = this.#rowMeta.get(this.rows[focusRow] as object);
     if (!flatRow?.hasChildren) return;
     // Shift+Arrow otherwise extends selection — claim it only on the disclosure cell.
-    if (recursive && !this.#focusedCellHasToggle()) return;
+    if (recursive && !this.#focusedCellHasToggle(event)) return;
 
     event.preventDefault();
     const expand = recursive ? event.key === 'ArrowRight' : !this.expandedKeys.has(flatRow.key);
@@ -1234,8 +1238,11 @@ export class TreePlugin<TRow = unknown> extends BaseGridPlugin<TreeConfig<TRow>>
     return true;
   }
 
-  #focusedCellHasToggle(): boolean {
-    return !!this.gridElement?.querySelector(`.cell-focus .${GridClasses.TREE_TOGGLE}`);
+  #focusedCellHasToggle(event: KeyboardEvent): boolean {
+    const grid = this.gridElement;
+    // A focused custom disclosure host, or the focused cell's native toggle / custom host.
+    const cell = grid && (disclosureNavigationCell(event, grid) ?? grid.querySelector<HTMLElement>('.cell-focus'));
+    return !!cell && (!!cell.querySelector(`.${GridClasses.TREE_TOGGLE}`) || !!this.#cells.get(cell)?.slot);
   }
 
   /**

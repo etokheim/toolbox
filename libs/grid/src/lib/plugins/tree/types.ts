@@ -144,7 +144,11 @@ export interface TreeDisclosureContext<T = unknown> {
   expanded: boolean;
   loading: boolean;
   disabled: boolean;
-  setExpanded(expanded: boolean): void;
+  /**
+   * `recursive` applies the same state to every loaded descendant (see `isRecursiveToggleEvent`).
+   * @since 3.11.0 `options`
+   */
+  setExpanded(expanded: boolean, options?: { recursive?: boolean }): void;
 }
 
 /** Internal state managed by the tree plugin */
