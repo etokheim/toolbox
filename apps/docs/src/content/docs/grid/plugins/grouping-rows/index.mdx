@@ -572,13 +572,14 @@ Animation respects the grid-level `animation.mode` setting.
 Expanding or collapsing uses *tail travel*: the layout jumps straight to its final
 position and only the last `--tbw-toggle-motion-distance` (32px) animates, using
 `transform` and `opacity` only. Revealed rows slide out of the parent and fade in
-from 60% opacity, each clipped so it never covers the row above. Each row's delay follows one
+from 60% opacity. A row is clipped only where another row actually covers it, so it never
+paints over the row above and is never blanked out while it waits for its turn. Each row's delay follows one
 continuous ease-in curve over its position below the parent, `stagger × (y / revealHeight)^curve`:
 rows near the top start almost together and later rows spread out. Rows below the group settle over the
-same distance, with no overshoot. On collapse, the first few child rows remain as inert
-ghost copies in a band below the parent (at most `--tbw-toggle-collapse-window`). They
-slide up into the parent while they fade, and the rows below close the band from its
-bottom edge, so nothing overlaps. The
+same distance, with no overshoot. On collapse, the last child rows (including the group's own footer) remain as inert
+ghost copies in a band below the parent (at most `--tbw-toggle-collapse-window`). Like a
+closing drawer, they retract up into the parent while they fade, and the rows below close
+the band from its bottom edge, so nothing overlaps. The
 ghosts are removed when the motion ends, or sooner on scroll, a re-render or another
 toggle. Expands taller than the viewport animate as one block, and the clicked row
 stays anchored. Newly revealed rows get a short tint that fades out. Under

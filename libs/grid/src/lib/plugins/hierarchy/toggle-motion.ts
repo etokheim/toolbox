@@ -1,14 +1,13 @@
 import { getRowFlow } from '../../core/internal/row-flow';
 import type { RowElementInternal } from '../../core/types';
 import { RevealAnimation, stripRevealAnimation } from './reveal-animation';
+import { clipKeyframes, parseEasing, parseTime, tail, type Easing, type Mover } from './reveal-clip';
 
 /** Resolved motion for one render: travel + settle + ghosts, fade + tint only, or nothing. */
 export type ToggleMotionMode = 'full' | 'fade' | false;
 
 /** Default exponent of the ease-in stagger curve (`--tbw-toggle-stagger-curve`). */
 const DEFAULT_STAGGER_CURVE = 3;
-/** Collapsed children kept on screen as decorative ghosts. */
-const GHOST_ROWS = 3;
 /** Ghost cleanup when no `animationend` arrives (animations disabled by a consumer, hidden tab). */
 const GHOST_TIMEOUT = 1000;
 const DEFAULT_DISTANCE = 32;
@@ -95,7 +94,7 @@ interface Snapshot {
   anchorKey: unknown;
   collapsing: boolean;
   ghosts: HTMLElement[];
-  /** Stacked height of `ghosts`. */
+  /** Stacked height of `ghosts` (trailing subtree items covering at least the collapse window). */
   ghostHeight: number;
 }
 
@@ -115,6 +114,8 @@ export class ToggleMotion {
   #settle = new RevealAnimation();
   #footers = new RevealAnimation();
   #ghost?: { layer: HTMLElement; timer: ReturnType<typeof setTimeout> };
+  /** Running reveal clips (WAAPI), keyed by element and checked against its occurrence. */
+  #clips = new Map<HTMLElement, { animation: Animation; ref: unknown }>();
 
   /** Record the pre-toggle layout. `keyOf` maps a row element to the anchor's key space. */
   capture(
@@ -127,8 +128,7 @@ export class ToggleMotion {
     const body = host?.querySelector('.rows');
     if (!body) return;
     const tops = new Map<unknown, number>();
-    const ghosts: HTMLElement[] = [];
-    let ghostHeight = 0;
+    const subtree: FlowItem[] = [];
     let anchorLevel = -1;
     for (const { element: row, rect, footer } of flowItems(body)) {
       tops.set(refOf(row), rect.top);
@@ -136,14 +136,22 @@ export class ToggleMotion {
       const level = levelOf(row);
       if (anchorLevel < 0) {
         if (!footer && collapsing && anchorKey !== undefined && keyOf(row) === anchorKey) anchorLevel = level || 0;
-      } else if (ghosts.length < GHOST_ROWS && (level > anchorLevel || (footer && level === anchorLevel))) {
-        ghosts.push(ghostCopy(row));
-        ghostHeight += rect.height;
+      } else if (level > anchorLevel || (footer && level === anchorLevel)) {
+        subtree.push({ element: row, rect, footer });
         // The collapsing node's own footer closes its subtree.
         if (footer && level === anchorLevel) anchorLevel = Infinity;
       } else {
         anchorLevel = Infinity;
       }
+    }
+    // Ghosts are the subtree's trailing items that fill the collapse band (own footer included): the
+    // band shows the content bottom-aligned and it retracts into the parent like a closing drawer.
+    const window = subtree.length ? readMetrics(host).band : 0;
+    const ghosts: HTMLElement[] = [];
+    let ghostHeight = 0;
+    for (let i = subtree.length - 1; i >= 0 && ghostHeight < window; i--) {
+      ghosts.unshift(ghostCopy(subtree[i].element));
+      ghostHeight += subtree[i].rect.height;
     }
     this.#snapshot = { tops, anchorKey, collapsing, ghosts, ghostHeight };
   }
@@ -168,6 +176,7 @@ export class ToggleMotion {
     this.#settle.clear();
     const body = host?.querySelector<HTMLElement>('.rows');
     this.#footers.reconcile(body, refOf);
+    this.#reconcileClips(body);
     const mode = body ? resolveMode() : false;
     if (!body || !mode) return revealed.map(() => ({}));
     // Scoped footers may be laid out by a plugin that runs after this one: place them before measuring.
@@ -196,7 +205,7 @@ export class ToggleMotion {
       revealTop = Math.min(revealTop, rects[i].top);
       revealBottom = Math.max(revealBottom, rects[i].bottom);
     });
-    const tail = Math.max(0, Math.min(distance, revealBottom - revealTop));
+    const travelled = Math.max(0, Math.min(distance, revealBottom - revealTop));
     const viewport = (body.closest('.rows-viewport') ?? body.parentElement)?.getBoundingClientRect();
     // More revealed than fits: move as one block, no per-row cascade.
     const block = !!viewport && viewport.height > 0 && revealBottom > viewport.bottom;
@@ -222,32 +231,39 @@ export class ToggleMotion {
     // Stagger by position below the anchor (or the reveal's top) over the whole revealed height.
     const origin = anchorBottom ?? revealTop;
     const vars = new Map<HTMLElement, Record<string, string>>();
+    const orders = new Map<HTMLElement, number>();
     sequence.forEach(({ element, rect }) => {
-      // Clip by the full travel: clip and translate share one keyframe, so each item's visible top stays
-      // pinned at its final top and wipes in — it never paints over its predecessor or above the parent.
-      vars.set(element, {
-        '--tbw-reveal-travel': `${tail}px`,
-        '--tbw-reveal-clip': `${tail}px`,
-        '--tbw-reveal-order': String(block ? 0 : revealOrder(rect.top - origin, reach - origin, metrics.curve)),
-      });
+      const order = block ? 0 : revealOrder(rect.top - origin, reach - origin, metrics.curve);
+      orders.set(element, order);
+      vars.set(element, { '--tbw-reveal-travel': `${travelled}px`, '--tbw-reveal-order': String(order) });
     });
+    const settled = new Map<HTMLElement, number>();
     rows.forEach((row, i) => {
       if (!revealedSet.has(row) && i !== anchorIndex)
-        this.#settleFrom(row, rects[i], snapshot, distance, anchorBottom, band);
+        settled.set(row, this.#settleFrom(row, rects[i], snapshot, distance, anchorBottom, band));
     });
     for (const { element: footer, rect } of footers) {
       if (revealClass && entering.has(footer)) this.#footers.apply(footer, footer, revealClass, vars.get(footer));
-      else if (!isStuck(footer)) this.#settleFrom(footer, rect, snapshot, distance, anchorBottom, band);
+      else if (!isStuck(footer))
+        settled.set(footer, this.#settleFrom(footer, rect, snapshot, distance, anchorBottom, band));
+    }
+    if (travel && travelled > 0) {
+      const flow = [
+        ...rows.map((element, i) => ({ element, rect: rects[i] })),
+        ...footers.filter(({ element }) => !isStuck(element)),
+      ];
+      this.#clipReveals(sequence, orders, settled, flow, metrics, travelled, Math.max(distance, band));
     }
 
     if (band > 0 && viewport && snapshot && anchorBottom !== undefined)
-      this.#showGhosts(body, snapshot.ghosts, anchorBottom, viewport, band);
+      this.#showGhosts(body, snapshot.ghosts, snapshot.ghostHeight, anchorBottom, viewport, band);
     return revealed.map((row) => vars.get(row) ?? {});
   }
 
   /** Scroll frames: no layout reads — ghosts are tied to the toggle's geometry. */
   scroll(body: Element | null | undefined): void {
     this.#dropGhosts();
+    this.#reconcileClips(body);
     this.#settle.reconcile(body, refOf);
     this.#footers.reconcile(body, refOf);
   }
@@ -255,6 +271,7 @@ export class ToggleMotion {
   clear(): void {
     this.#snapshot = undefined;
     this.#dropGhosts();
+    this.#reconcileClips(undefined);
     this.#settle.clear();
     this.#footers.clear();
   }
@@ -267,8 +284,8 @@ export class ToggleMotion {
     distance: number,
     anchorBottom: number | undefined,
     band: number,
-  ): void {
-    if (!distance || !snapshot) return;
+  ): number {
+    if (!distance || !snapshot) return 0;
     const before = snapshot.tops.get(refOf(element));
     let from = 0;
     // Below a collapse window: start at its bottom edge so nothing paints over the ghosts.
@@ -280,12 +297,68 @@ export class ToggleMotion {
       (snapshot.anchorKey === undefined || (anchorBottom !== undefined && rect.top >= anchorBottom))
     )
       from = distance;
-    if (Math.abs(from) >= 0.5) {
-      this.#settle.apply(element, refOf(element), 'tbw-row-settle', { '--tbw-settle-from': `${from}px` });
+    if (Math.abs(from) < 0.5) return 0;
+    this.#settle.apply(element, refOf(element), 'tbw-row-settle', { '--tbw-settle-from': `${from}px` });
+    return from;
+  }
+
+  /**
+   * Clip each entering item by exactly what covers it over time: the static parent, a
+   * predecessor already travelling down onto it, or a settling row. Lockstep items never
+   * overlap each other, so block reveals clip only where they pass under the parent.
+   */
+  #clipReveals(
+    sequence: ReadonlyArray<{ element: HTMLElement; rect: DOMRect }>,
+    orders: ReadonlyMap<HTMLElement, number>,
+    settled: ReadonlyMap<HTMLElement, number>,
+    flow: ReadonlyArray<{ element: HTMLElement; rect: DOMRect }>,
+    metrics: Metrics,
+    travelled: number,
+    reachAbove: number,
+  ): void {
+    const { duration, stagger, ease } = metrics;
+    let span = duration;
+    const movers = flow.map(({ element, rect }): Mover => {
+      const order = orders.get(element);
+      const delay = order === undefined ? 0 : stagger * order;
+      span = Math.max(span, delay + duration);
+      const from = order === undefined ? (settled.get(element) ?? 0) : -travelled;
+      return { top: rect.top, bottom: rect.bottom, offset: tail(from, delay, duration, ease) };
+    });
+    for (const { element } of sequence) {
+      const index = flow.findIndex((item) => item.element === element);
+      if (index < 0 || typeof element.animate !== 'function') continue;
+      const item = movers[index];
+      const above = movers.filter(
+        (mover, i) => i !== index && mover.top < item.top - 0.5 && mover.bottom > item.top - 2 * reachAbove,
+      );
+      const frames = clipKeyframes(item, above, span);
+      if (!frames) continue;
+      const animation = element.animate(frames, { duration: span, easing: 'linear' });
+      this.#clips.set(element, { animation, ref: refOf(element) });
+      animation.onfinish = () => {
+        if (this.#clips.get(element)?.animation === animation) this.#clips.delete(element);
+      };
     }
   }
 
-  #showGhosts(body: HTMLElement, ghosts: HTMLElement[], anchorBottom: number, viewport: DOMRect, band: number): void {
+  /** Cancel clips whose element left `body` or now renders another occurrence. */
+  #reconcileClips(body: Element | null | undefined): void {
+    for (const [element, { animation, ref }] of this.#clips) {
+      if (body && element.parentElement === body && refOf(element) === ref) continue;
+      animation.cancel();
+      this.#clips.delete(element);
+    }
+  }
+
+  #showGhosts(
+    body: HTMLElement,
+    ghosts: HTMLElement[],
+    ghostHeight: number,
+    anchorBottom: number,
+    viewport: DOMRect,
+    band: number,
+  ): void {
     const container = body.closest('.rows-viewport') ?? body.parentElement;
     if (!container) return;
     const bodyRect = body.getBoundingClientRect();
@@ -298,6 +371,8 @@ export class ToggleMotion {
     layer.style.width = `${bodyRect.width}px`;
     layer.style.height = `${band}px`;
     layer.style.setProperty('--_tbw-ghost-band', `${band}px`);
+    // Bottom-aligned: the trailing ghosts (own footer last) fill the band and retract into the parent.
+    layer.style.setProperty('--_tbw-ghost-offset', `${Math.max(0, ghostHeight - band)}px`);
     const inner = document.createElement('div');
     inner.append(...ghosts);
     layer.append(inner);
@@ -335,16 +410,33 @@ function ghostCopy(row: HTMLElement): HTMLElement {
   return copy;
 }
 
-/** Tail distance and collapse-band cap (default: twice the distance), in px. */
-function readMetrics(host: HTMLElement | undefined): { distance: number; band: number; curve: number } {
+interface Metrics {
+  distance: number;
+  band: number;
+  curve: number;
+  duration: number;
+  stagger: number;
+  ease: Easing;
+}
+
+/** Tail distance and collapse-band cap (default: twice the distance) in px, plus the timing the CSS runs. */
+function readMetrics(host: HTMLElement | undefined): Metrics {
   const style = host ? getComputedStyle(host) : undefined;
+  const raw = (name: string) => style?.getPropertyValue(name);
   const read = (name: string) => parseFloat(style?.getPropertyValue(name) ?? '');
   const valid = (value: number) => Number.isFinite(value) && value >= 0;
   const d = read('--tbw-toggle-motion-distance');
   const distance = valid(d) ? d : DEFAULT_DISTANCE;
   const w = read('--tbw-toggle-collapse-window');
   const c = read('--tbw-toggle-stagger-curve');
-  return { distance, band: valid(w) ? w : 2 * distance, curve: valid(c) && c > 0 ? c : DEFAULT_STAGGER_CURVE };
+  return {
+    distance,
+    band: valid(w) ? w : 2 * distance,
+    curve: valid(c) && c > 0 ? c : DEFAULT_STAGGER_CURVE,
+    duration: parseTime(raw('--tbw-toggle-motion-duration'), 240),
+    stagger: parseTime(raw('--tbw-toggle-stagger'), 120),
+    ease: parseEasing(raw('--tbw-toggle-motion-easing')),
+  };
 }
 
 /**
