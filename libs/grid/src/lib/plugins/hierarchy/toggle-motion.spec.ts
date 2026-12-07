@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setRowFlow, type RowFlow } from '../../core/internal/row-flow';
-import { resolveToggleMotion, revealOrder, ToggleMotion } from './toggle-motion';
+import { resolveToggleMotion, revealOrder, ToggleMotion, ToggleReveal } from './toggle-motion';
 
 const ROW_HEIGHT = 30;
 
@@ -489,6 +489,88 @@ describe('ToggleMotion: overlap-only reveal clip', () => {
     motion.clear();
     expect(calls.every((c) => (c.cancel as ReturnType<typeof vi.fn>).mock.calls.length)).toBe(true);
     void host;
+  });
+
+  it('composed owners (tree + grouping) share one round: one owner, one clip, one visual order', () => {
+    const f = fixture([1, 1]);
+    const tree = new ToggleReveal(() => f.host, keyOf, full, ['tbw-tree-slide-in', 'tbw-tree-fade-in']);
+    const group = new ToggleReveal(() => f.host, keyOf, full, ['tbw-group-slide-in', 'tbw-group-fade-in']);
+    tree.capture('r0', false);
+    f.setRows([
+      { key: 'r0', level: 1 },
+      { key: 't0', level: 2 },
+      { key: 'h', level: 2 },
+      { key: 'c0', level: 3 },
+      { key: 'c1', level: 3 },
+      { key: 'r1', level: 1 },
+    ]);
+    const rows = rowsOf(f.body);
+    tree.begin(f.body);
+    group.begin(f.body);
+    tree.finish([rows[1], rows[3], rows[4]], ['t0', 'c0', 'c1']);
+    expect(calls).toHaveLength(0); // waits for the grouping owner of the same render
+    group.finish([rows[2], rows[3]], ['h', 'c0']);
+
+    // Exactly one reveal class and at most one clip per element.
+    for (const row of rows.slice(1, 5)) {
+      const owned = [...row.classList].filter((c) => c.endsWith('-slide-in'));
+      expect(owned).toHaveLength(1);
+      expect(calls.filter((c) => c.el === row).length, row.dataset['key']).toBeLessThanOrEqual(1);
+    }
+    expect(rows[2].classList.contains('tbw-group-slide-in')).toBe(true);
+    expect(rows[3].classList.contains('tbw-tree-slide-in')).toBe(true);
+    // One visual order across both owners: the header leads its cargo row.
+    const order = (row: HTMLElement) => parseFloat(row.style.getPropertyValue('--tbw-reveal-order'));
+    expect(order(rows[1])).toBeLessThan(order(rows[2]));
+    expect(order(rows[2])).toBeLessThan(order(rows[3]));
+    // The cargo row moves in near-lockstep with the header above it: ≤1px clip at the start.
+    const cargo = calls.find((c) => c.el === rows[3]);
+    expect(cargo ? insets(cargo.frames)[0] : 0).toBeLessThanOrEqual(1);
+    tree.clear();
+    group.clear();
+  });
+
+  it('owners from separately bundled module copies still share the round', async () => {
+    vi.resetModules();
+    const copy = (await import('./toggle-motion?bundle-copy')) as typeof import('./toggle-motion');
+    expect(copy.ToggleReveal).not.toBe(ToggleReveal);
+    const f = fixture([1, 1]);
+    const tree = new ToggleReveal(() => f.host, keyOf, full, ['tbw-tree-slide-in', 'tbw-tree-fade-in']);
+    const group = new copy.ToggleReveal(() => f.host, keyOf, full, ['tbw-group-slide-in', 'tbw-group-fade-in']);
+    tree.capture('r0', false);
+    f.setRows([
+      { key: 'r0', level: 1 },
+      { key: 'c0', level: 2 },
+      { key: 'r1', level: 1 },
+    ]);
+    const row = rowsOf(f.body)[1];
+    tree.begin(f.body);
+    group.begin(f.body);
+    tree.finish([row], ['c0']);
+    group.finish([row], ['c0']);
+    expect([...row.classList].filter((c) => c.endsWith('-slide-in'))).toEqual(['tbw-tree-slide-in']);
+    expect(calls.filter((c) => c.el === row)).toHaveLength(1);
+    tree.clear();
+    group.clear();
+  });
+
+  it('a lone owner still flushes when a composed owner skips its render', async () => {
+    const f = fixture([1, 1]);
+    const tree = new ToggleReveal(() => f.host, keyOf, full, ['tbw-tree-slide-in', 'tbw-tree-fade-in']);
+    const group = new ToggleReveal(() => f.host, keyOf, full, ['tbw-group-slide-in', 'tbw-group-fade-in']);
+    group.begin(f.body);
+    tree.capture('r0', false);
+    f.setRows([
+      { key: 'r0', level: 1 },
+      { key: 'c0', level: 2 },
+      { key: 'r1', level: 1 },
+    ]);
+    tree.begin(f.body);
+    tree.finish([rowsOf(f.body)[1]], ['c0']);
+    await Promise.resolve();
+    expect(rowsOf(f.body)[1].classList.contains('tbw-tree-slide-in')).toBe(true);
+    tree.clear();
+    group.clear();
   });
 
   it('reduced motion adds no clip', () => {

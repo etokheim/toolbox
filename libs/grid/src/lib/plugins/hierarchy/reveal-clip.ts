@@ -63,7 +63,7 @@ export function tail(from: number, delay: number, duration: number, ease: Easing
   return (time) => (time <= delay ? from : time >= delay + duration ? 0 : from * (1 - ease((time - delay) / duration)));
 }
 
-const STEP = 8;
+const STEP = 2;
 const round = (value: number) => Math.round(value * 100) / 100;
 
 /**
