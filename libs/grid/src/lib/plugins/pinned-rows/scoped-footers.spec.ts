@@ -248,6 +248,15 @@ describe('scoped non-data footers', () => {
     expect(grid.querySelectorAll('.tbw-scoped-footer[data-stuck="true"]')).toHaveLength(1);
     expect(grid.querySelector('.tbw-scoped-footer[data-stuck="true"]')!.textContent).toBe('group');
     expect(grid.querySelector<HTMLElement>('.group-row')!.style.getPropertyValue('--tbw-row-height')).toBe('');
+    // data-level mirrors the owner row's aria-level (grid = -1) for hierarchy toggle motion.
+    const levels: Record<string, string | null> = {
+      grid: '-1',
+      group: grid.querySelector('.group-row')!.getAttribute('aria-level'),
+      row: grid.querySelector('.data-grid-row')!.getAttribute('aria-level'),
+    };
+    const footers = grid.querySelectorAll<HTMLElement>('.tbw-scoped-footer');
+    expect(footers.length).toBeGreaterThan(0);
+    for (const footer of footers) expect(footer.dataset.level).toBe(levels[footer.textContent!]);
   });
 
   it('keeps distinct repeated parents and refreshes immutable occurrence contexts without remounting', async () => {

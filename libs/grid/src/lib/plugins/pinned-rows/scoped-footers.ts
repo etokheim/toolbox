@@ -315,6 +315,8 @@ export class ScopedFooters<TRow = unknown> implements RowFlow {
       host.style.top = `${y - origin}px`;
       host.style.height = `${footer.definition.height}px`;
       host.dataset.stuck = String(y < natural);
+      // Owner row's aria-level: lets hierarchy toggle motion tell which subtree a footer closes.
+      host.dataset.level = String(footer.depth);
       footer.slot.update({ scope: footer.scope, grid, depth: footer.ownerDepth, collapsible: footer.collapsible });
     }
   }

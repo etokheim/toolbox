@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setRowFlow, type RowFlow } from '../../core/internal/row-flow';
 import { resolveToggleMotion, staggerOrder, ToggleMotion } from './toggle-motion';
 
 const ROW_HEIGHT = 30;
@@ -187,5 +188,124 @@ describe('ToggleMotion', () => {
     const vars = motion.layout(host, keyOf, [rowsOf(body)[1]], () => 'fade');
     expect(vars[0]['--tbw-reveal-travel']).toBe('0px');
     expect(body.querySelector('.tbw-row-settle')).toBeNull();
+  });
+});
+
+describe('ToggleMotion: PinnedRows scoped footers', () => {
+  const CLASSES = ['slide', 'fade'] as const;
+
+  /** A scoped footer host owned by a row at `level` (its `aria-level`). */
+  function footer(level: number): HTMLElement {
+    const el = document.createElement('div');
+    el.className = 'tbw-scoped-footer';
+    el.dataset['level'] = String(level);
+    el.dataset['stuck'] = 'false';
+    return el;
+  }
+
+  /** Rows and footers in visual order; every item is ROW_HEIGHT tall at its DOM index. */
+  function place(body: HTMLElement, items: Array<{ key: string; level: number } | HTMLElement>): void {
+    body.replaceChildren(
+      ...items.map((item) => {
+        let el: HTMLElement;
+        if (item instanceof HTMLElement) el = item;
+        else {
+          el = document.createElement('div');
+          el.className = 'data-grid-row';
+          el.setAttribute('aria-level', String(item.level));
+          el.dataset['key'] = item.key;
+          (el as unknown as { __rowDataRef: unknown }).__rowDataRef = item.key;
+        }
+        el.getBoundingClientRect = () => rect([...body.children].indexOf(el) * ROW_HEIGHT);
+        return el;
+      }),
+    );
+  }
+
+  const row = (key: string, level: number) => ({ key, level });
+
+  it("expand: the new scope footer reveals right after the scope's last revealed row", () => {
+    const { host, body } = fixture([]);
+    const outer = footer(0);
+    place(body, [row('r0', 1), row('r1', 1), outer]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    const own = footer(1);
+    place(body, [row('r0', 1), row('c1', 2), row('c2', 2), own, row('r1', 1), outer]);
+    const children = rowsOf(body).slice(1, 3);
+    motion.layout(host, keyOf, children, full, CLASSES);
+
+    expect(own.classList.contains('slide')).toBe(true);
+    expect(own.style.getPropertyValue('--tbw-reveal-order')).toBe(String(staggerOrder(2)));
+    expect(own.style.getPropertyValue('--tbw-reveal-travel')).toBe('32px');
+    // Retained footer below the reveal settles like the rows around it; it is not revealed.
+    expect(outer.classList.contains('slide')).toBe(false);
+    expect(outer.classList.contains('tbw-row-settle')).toBe(true);
+    expect(outer.style.getPropertyValue('--tbw-settle-from')).toBe('-32px');
+  });
+
+  it('a footer that only scrolls in or is recreated outside the reveal stays static', () => {
+    const { host, body } = fixture([]);
+    place(body, [row('r0', 1), row('r1', 1)]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    const late = footer(1);
+    place(body, [row('r0', 1), row('c1', 2), row('r1', 1), row('r2', 1), late]);
+    motion.layout(host, keyOf, [rowsOf(body)[1]], full, CLASSES);
+    expect(late.className).toBe('tbw-scoped-footer');
+
+    // A plain render (no toggle) never reveals a new footer.
+    const recycled = footer(1);
+    place(body, [row('r0', 1), recycled]);
+    motion.layout(host, keyOf, [], full, CLASSES);
+    expect(recycled.className).toBe('tbw-scoped-footer');
+  });
+
+  it('reduced motion: the footer gets the fade reveal', () => {
+    const { host, body } = fixture([]);
+    place(body, [row('r0', 1)]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    const own = footer(1);
+    place(body, [row('r0', 1), row('c1', 2), own]);
+    motion.layout(host, keyOf, [rowsOf(body)[1]], () => 'fade', CLASSES);
+    expect(own.classList.contains('fade')).toBe(true);
+    expect(own.style.getPropertyValue('--tbw-reveal-travel')).toBe('0px');
+  });
+
+  it('places footers through the row flow before measuring', () => {
+    const { host, body } = fixture([]);
+    const own = footer(1);
+    place(body, [row('r0', 1)]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', false);
+    place(body, [row('r0', 1), row('c1', 2), own]);
+    const layout = vi.fn();
+    setRowFlow(host, { layout } as unknown as RowFlow);
+    motion.layout(host, keyOf, [rowsOf(body)[1]], full, CLASSES);
+    expect(layout).toHaveBeenCalledTimes(1);
+  });
+
+  it("collapse: the collapsing scope's footer joins the ghosts; an ancestor footer does not", () => {
+    const { host, body, viewport } = fixture([]);
+    const own = footer(1);
+    const outer = footer(0);
+    own.style.top = '60px';
+    place(body, [row('r0', 1), row('c1', 2), own, outer, row('r1', 1)]);
+    const motion = new ToggleMotion();
+    motion.capture(host, keyOf, 'r0', true);
+    place(body, [row('r0', 1), outer, row('r1', 1)]);
+    motion.layout(host, keyOf, [], full, CLASSES);
+
+    const layer = viewport.querySelector<HTMLElement>('.tbw-toggle-ghosts')!;
+    const copies = layer.querySelectorAll<HTMLElement>('.tbw-scoped-footer');
+    expect(copies).toHaveLength(1);
+    expect(copies[0].dataset['level']).toBe('1');
+    expect(copies[0].style.position).toBe('relative');
+    expect(copies[0].style.top).toBe('');
+    expect(copies[0].dataset['stuck']).toBeUndefined();
+    // The ancestor footer moved up with the rows below: it settles.
+    expect(outer.classList.contains('tbw-row-settle')).toBe(true);
+    expect(outer.style.getPropertyValue('--tbw-settle-from')).toBe('32px');
   });
 });
