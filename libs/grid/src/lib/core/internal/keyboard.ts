@@ -371,8 +371,8 @@ export function scrollRowIntoView(grid: GridHost, rowIndex: number, options?: Sc
   const offsets = grid._pluginManager?.getVerticalScrollOffsets(idx) ?? { top: 0, bottom: 0 };
   if (offsets.skipScroll) return;
   // A malformed or oversized report must never invert the visible band.
-  const obscuredTop = Math.max(0, offsets.top);
-  if (viewportH - obscuredTop <= 0) return;
+  // A stack taller than the viewport still lets the row land at the bottom edge instead of being unreachable.
+  const obscuredTop = Math.min(Math.max(0, offsets.top), Math.max(0, viewportH - rowH));
   // A bottom overlay (scoped footer) can leave less than a row; still land the row just below the top overlay.
   const usableH = Math.max(rowH, viewportH - obscuredTop - Math.max(0, offsets.bottom));
 

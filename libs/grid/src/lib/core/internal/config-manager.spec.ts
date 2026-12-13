@@ -89,6 +89,21 @@ describe('ConfigManager', () => {
       expect(configManager.effective.fitMode).toBe('fit');
     });
 
+    it('rebuilds effective columns after the light DOM cache is cleared', () => {
+      configManager.setGridConfig({ columns: [{ field: 'id', header: 'ID' }] });
+      configManager.lightDomColumnsCache = [
+        { field: 'name', header: 'Name' } as ColumnInternal<{ id: number; name: string }>,
+      ];
+      configManager.merge();
+      expect(configManager.effective.columns!.map((c) => c.field)).toContain('name');
+
+      configManager.clearLightDomCache();
+      configManager.lightDomColumnsCache = [];
+      configManager.merge();
+
+      expect(configManager.effective.columns!.map((c) => c.field)).not.toContain('name');
+    });
+
     it('should apply individual prop overrides over gridConfig', () => {
       configManager.setGridConfig({
         fitMode: 'fit',
