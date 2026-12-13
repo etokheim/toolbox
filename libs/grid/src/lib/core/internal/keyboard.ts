@@ -372,8 +372,9 @@ export function scrollRowIntoView(grid: GridHost, rowIndex: number, options?: Sc
   if (offsets.skipScroll) return;
   // A malformed or oversized report must never invert the visible band.
   const obscuredTop = Math.max(0, offsets.top);
-  const usableH = viewportH - obscuredTop - Math.max(0, offsets.bottom);
-  if (usableH <= 0) return;
+  if (viewportH - obscuredTop <= 0) return;
+  // A bottom overlay (scoped footer) can leave less than a row; still land the row just below the top overlay.
+  const usableH = Math.max(rowH, viewportH - obscuredTop - Math.max(0, offsets.bottom));
 
   const viewTop = toVirtualScrollTop(scrollEl.scrollTop, virt.scrollMapping) + obscuredTop;
   const rowBottom = rowTop + rowH;

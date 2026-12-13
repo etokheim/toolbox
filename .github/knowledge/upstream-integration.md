@@ -144,3 +144,4 @@ Read order for reproducing this integration: identities → decisions → checks
 - INVARIANT: `renderHeader` focus restore by tag+index only applies when the descendant count is unchanged; otherwise it waits (microtask + ≤3 rAF) and never focuses a different control.
 - INVARIANT: sticky-rows `#contextHeight` sums the whole ancestor stack (no capacity break), so scroll-into-view offsets clear every stuck ancestor.
 - DECIDED: core raw bundle budget raised 176→178 KiB (180224→182272 B); core raw was 180302 B before the change.
+- INVARIANT: `scrollRowIntoView` never skips scrolling because a bottom overlay (scoped footer) leaves < 1 row; it lands the row just below the top overlay (usable height floors at row height). With a tall enough viewport, centring a deep leaf scrolls to 0 and un-sticks ancestors — correct, nothing obscures it.
