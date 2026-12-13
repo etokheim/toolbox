@@ -142,13 +142,13 @@ describe('editor-injection', () => {
       expect(cell.classList.contains('editing')).toBe(true);
     });
 
-    it('should track cell in editingCells set', () => {
+    it('should track cell in editingCells set by field, not rendered index (#640)', () => {
       const deps = createDeps();
       const { cell } = createCellInRow();
 
       injectEditor(deps, { id: '1', name: 'Alice' }, 2, col('name'), 3, cell, true);
 
-      expect(deps.editingCells.has('2:3')).toBe(true);
+      expect(deps.editingCells.has('2:name')).toBe(true);
     });
 
     it('should set data-has-editing on parent row', () => {
@@ -664,7 +664,7 @@ describe('editor-injection', () => {
         const { cell } = createCellInRow();
         injectEditor(deps, { id: '1', amount: 1234 }, 0, col('amount', { editor }), 0, cell, true);
         const input = cell.querySelector('input') as HTMLInputElement;
-        input.value = '1,234.00'; // formatted draft owned by the wrapper editor
+          input.value = '42'; // plain input draft
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         return { deps, cell };
       };
@@ -751,6 +751,31 @@ describe('editor-injection', () => {
       expect(input).not.toBeNull();
       expect(input.value).toBe('Alice');
     });
+
+    it.each(['template', 'HTML-string factory'] as const)(
+      'preserves string date type after an external clear in a %s editor',
+      (kind) => {
+        const row: { id: string; due: unknown } = { id: '1', due: '2026-11-30' };
+        const deps = createDeps();
+        const { cell } = createCellInRow();
+        const column =
+          kind === 'template'
+            ? templateColumn('due', '<input type="date" />')
+            : col('due', { editor: () => '<input type="date" />' });
+        column.type = 'date';
+        column.nullable = true;
+
+        injectEditor(deps, row, 0, column, 0, cell, true);
+
+        row.due = null;
+        deps.editorValueCallbacks.get('0:due')!(null);
+        const input = cell.querySelector('input') as HTMLInputElement;
+        input.value = '2026-12-01';
+        input.dispatchEvent(new Event('blur'));
+
+        expect(deps.commitCellValue).toHaveBeenCalledWith(0, expect.anything(), '2026-12-01', expect.anything());
+      },
+    );
 
     it('strips a javascript: URL interpolated into an attribute, keeping the control (security)', () => {
       const { cell } = injectTemplate(
@@ -942,7 +967,7 @@ describe('editor-injection', () => {
     it('should apply a Date to a date-input template editor, but not to a text input (#555)', () => {
       const push = (html: string) => {
         const { deps, cell } = injectTemplate(html, { id: '1', due: '2024-06-15' }, 'due');
-        deps.editorValueCallbacks.get('0:due')!(new Date(Date.UTC(2026, 9, 23)));
+        deps.editorValueCallbacks.get('0:due')!(new Date(2026, 9, 23));
         return (cell.querySelector('input') as HTMLInputElement).value;
       };
 
@@ -957,11 +982,7 @@ describe('editor-injection', () => {
     });
 
     it('should seed a date-input template from a Date value (#555 seed)', () => {
-      const { cell } = injectTemplate(
-        '<input type="date" />',
-        { id: '1', due: new Date(Date.UTC(2026, 9, 23)) },
-        'due',
-      );
+      const { cell } = injectTemplate('<input type="date" />', { id: '1', due: new Date(2026, 9, 23) }, 'due');
       expect((cell.querySelector('input') as HTMLInputElement).value).toBe('2026-10-23');
     });
 
@@ -1183,6 +1204,94 @@ describe('editor-injection', () => {
 
       expect(document.activeElement).toBe(input);
       expect(labelAtFocus).toBe('Full name');
+    });
+
+    describe('editor that mounts after the post-mount microtask (#950)', () => {
+      /** Void factory whose `<input>` is mounted later by `mountInto`, like a Vue teleport or async component. */
+      const lateColumn = () => col('name', { header: 'Full name', editor: (() => undefined) as any });
+      const mountInto = (cell: HTMLElement) =>
+        cell.querySelector('.tbw-editor-host')!.appendChild(document.createElement('input'));
+
+      it('names and focuses the control once it mounts', async () => {
+        const { cell } = createCellInRow();
+
+        injectEditor(createDeps(), { id: '1', name: 'Alice' }, 0, lateColumn(), 0, cell, false);
+        await flush();
+        const input = mountInto(cell);
+        await flush();
+
+        expect(input.getAttribute('aria-label')).toBe('Full name');
+        expect(document.activeElement).toBe(input);
+      });
+
+      it('does not steal focus that moved elsewhere before the control mounted', async () => {
+        const { cell } = createCellInRow();
+        const elsewhere = document.createElement('button');
+        document.body.appendChild(elsewhere);
+
+        injectEditor(createDeps(), { id: '1', name: 'Alice' }, 0, lateColumn(), 0, cell, false);
+        await flush();
+        elsewhere.focus();
+        const input = mountInto(cell);
+        await flush();
+
+        expect(input.getAttribute('aria-label')).toBe('Full name');
+        expect(document.activeElement).toBe(elsewhere);
+      });
+
+      it('does not steal focus moved within the same shadow root', async () => {
+        const shadowHost = document.createElement('div');
+        document.body.appendChild(shadowHost);
+        const root = shadowHost.attachShadow({ mode: 'open' });
+        const row = document.createElement('div');
+        const cell = document.createElement('div');
+        cell.className = 'cell';
+        row.appendChild(cell);
+        const before = document.createElement('button');
+        const elsewhere = document.createElement('button');
+        root.append(before, row, elsewhere);
+        before.focus();
+
+        injectEditor(createDeps(), { id: '1', name: 'Alice' }, 0, lateColumn(), 0, cell, false);
+        await flush();
+        elsewhere.focus();
+        const input = mountInto(cell);
+        await flush();
+
+        expect(input.getAttribute('aria-label')).toBe('Full name');
+        expect(root.activeElement).toBe(elsewhere);
+      });
+
+      it('focuses only the most recently requested editor when several mount late', async () => {
+        const deps = createDeps();
+        const first = createCellInRow().cell;
+        const second = createCellInRow().cell;
+
+        injectEditor(deps, { id: '1', name: 'Alice' }, 0, lateColumn(), 0, first, false);
+        injectEditor(deps, { id: '2', name: 'Bob' }, 1, lateColumn(), 0, second, false);
+        await flush();
+        const firstInput = mountInto(first);
+        await flush();
+        const secondInput = mountInto(second);
+        await flush();
+
+        expect(firstInput.getAttribute('aria-label')).toBe('Full name');
+        expect(secondInput.getAttribute('aria-label')).toBe('Full name');
+        expect(document.activeElement).toBe(secondInput);
+      });
+
+      it('stops watching once the edit closes before anything mounted', async () => {
+        const { cell, row } = createCellInRow();
+
+        injectEditor(createDeps(), { id: '1', name: 'Alice' }, 0, lateColumn(), 0, cell, false);
+        await flush();
+        row.remove();
+        const input = mountInto(cell);
+        await flush();
+
+        expect(input.hasAttribute('aria-label')).toBe(false);
+        expect(document.activeElement).not.toBe(input);
+      });
     });
   });
 

@@ -16,7 +16,8 @@ import {
   formatDiagnostic,
   gridPrefix,
 } from '../internal/diagnostics';
-import { setSanitizedHTML } from '../internal/sanitize';
+import { setIconContent } from '../internal/sanitize';
+import { isOwnTarget } from '../internal/utils';
 import type {
   ColumnConfig,
   ColumnState,
@@ -74,13 +75,6 @@ export interface GridElement extends GridElementRef {
   getPluginByName<K extends string>(
     name: K,
   ): (K extends keyof PluginNameMap ? PluginNameMap[K] : BaseGridPlugin) | undefined;
-  /**
-   * Get a plugin's state by plugin name.
-   * This is a loose-coupling method for plugins to access other plugins' state
-   * without importing the plugin class directly.
-   * @internal Plugin API
-   */
-  getPluginState?(name: string): unknown;
 
   // Focus Management
   /** Register an external DOM element as a logical focus container. @internal Plugin API */
@@ -336,7 +330,9 @@ export interface PluginConfigRule<TConfig = unknown> {
  * @category Plugin Development
  */
 export type HookName =
+  | 'orderColumns'
   | 'processColumns'
+  | 'windowColumns'
   | 'processConfig'
   | 'processRows'
   | 'afterStructuralRender'
@@ -538,8 +534,13 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
   /** Plugin configuration - merged with defaults in attach() */
   protected config!: TConfig;
 
-  /** User-provided configuration from constructor */
-  protected readonly userConfig: Partial<TConfig>;
+  /**
+   * User-provided configuration from constructor. Initially the consumer's own
+   * object (by reference); never written through. Config refreshes/merges
+   * rebind this field to a fresh object instead, so frozen or shared consumer
+   * configs are never mutated (#744).
+   */
+  protected userConfig: Partial<TConfig>;
 
   /**
    * Plugin-level AbortController for event listener cleanup.
@@ -627,12 +628,9 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
         throw new Error(code);
       }
     }
-    // Mutate userConfig in place so re-attach picks it up via attach().
-    // `userConfig` is declared `readonly` to prevent reassigning the binding,
-    // but the object's own properties are intentionally mutable for this
-    // alias-collapse pre-pass. A single cast to a record is enough — no
-    // `as unknown as` double-cast needed.
-    Object.assign(this.userConfig as Record<string, unknown>, merged);
+    // Rebind rather than mutate: `userConfig` may be the consumer's (possibly
+    // frozen or shared) object. attach() reads the new binding. (#744)
+    this.userConfig = merged as Partial<TConfig>;
   }
 
   /**
@@ -651,18 +649,12 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
    * @internal Plugin infrastructure (used by the grid feature gate).
    */
   refreshUserConfigFrom(other: BaseGridPlugin<TConfig>): void {
-    const target = this.userConfig as Record<string, unknown>;
-    // Snapshot the source BEFORE clearing `target`. A feature factory may
-    // store the consumer's config object by reference (e.g. `new
-    // ContextMenuPlugin(config)`), and a consumer that passes the *same* config
-    // object across re-resolutions (common when `gridConfig` is a recomputed
-    // Angular `computed()`) makes `this.userConfig === other.userConfig`.
-    // Without this snapshot, the `delete` loop below would empty that shared
-    // object first, then `Object.assign` would copy back nothing — silently
-    // wiping the config and falling back to plugin defaults. (#contextMenu)
-    const source = { ...(other.userConfig as Record<string, unknown>) };
-    for (const key of Object.keys(target)) delete target[key];
-    Object.assign(target, source);
+    // Rebind to a snapshot; never write through `this.userConfig`. A feature
+    // factory stores the consumer's config object by reference (e.g. `new
+    // SelectionPlugin(config)`), so clearing/assigning in place would wipe a
+    // config shared with `other` (#contextMenu), throw on a frozen config, or
+    // overwrite a consumer constant with another feature value (#744).
+    this.userConfig = { ...other.userConfig };
   }
 
   /**
@@ -927,6 +919,16 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
   }
 
   /**
+   * Request a re-window of the rendered columns: the plugin's `windowColumns` result changed
+   * (e.g. a scroll moved the window) while the processed columns did not. Rebuilds the template,
+   * header and row cells without re-running `processRows` / `processColumns`.
+   * @internal
+   */
+  protected requestColumnWindowRender(): void {
+    (this.grid as { requestColumnWindowRender?: () => void })?.requestColumnWindowRender?.();
+  }
+
+  /**
    * Request a re-render and restore focus styling afterward.
    * Use this when a plugin action (like expand/collapse) triggers a render
    * but needs to maintain keyboard navigation focus.
@@ -968,15 +970,17 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
   }
 
   /**
-   * Get the current columns from the grid.
+   * Get the current columns from the grid — the full post-plugin list, hidden included.
+   * Never narrowed by column windowing; use {@link visibleColumns} to match rendered cells.
    */
   protected get columns(): ColumnConfig[] {
     return this.grid?.columns ?? [];
   }
 
   /**
-   * Get only visible columns from the grid (excludes hidden).
-   * Use this for rendering that needs to match the grid template.
+   * Get the RENDERED columns: visible (excludes hidden), narrowed to the scroll window
+   * when column virtualization is active. Use this for rendering that needs to match the
+   * grid template / DOM cell indices.
    */
   protected get visibleColumns(): ColumnConfig[] {
     return this.grid?._visibleColumns ?? [];
@@ -994,6 +998,36 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
    */
   protected get gridElement(): HTMLElement {
     return this.grid?._hostElement;
+  }
+
+  /**
+   * Whether an event — or an element such as an `elementFromPoint` result —
+   * belongs to this grid rather than to a grid nested inside it.
+   *
+   * The grid renders in light DOM, so a `<tbw-grid>` returned from a
+   * master-detail `detailRenderer` or a cell renderer lives inside this grid's
+   * subtree and its events bubble through listeners bound on `gridElement` or
+   * `.tbw-grid-root`. Call this first in any such delegated handler before
+   * resolving the element with `closest()`; otherwise the child's
+   * `data-row`/`data-col` are read as if they indexed this grid's rows.
+   *
+   * Pass the **event** whenever you have one: ownership is then read from its
+   * `composedPath()` (the path at dispatch time), which still resolves when a
+   * listener earlier in the bubble detached the target and which crosses
+   * shadow roots. Pass an element only when there is no event.
+   *
+   * @example
+   * ```ts
+   * this.gridElement.addEventListener('contextmenu', (e) => {
+   *   if (!this.isOwnTarget(e)) return;
+   *   const cell = (e.target as Element).closest('[data-row][data-col]');
+   *   // …
+   * });
+   * ```
+   * @since 3.10.4
+   */
+  protected isOwnTarget(subject: EventTarget | Event | null | undefined): boolean {
+    return isOwnTarget(this.gridElement, subject);
   }
 
   /**
@@ -1037,15 +1071,19 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
    *
    * @param key - Namespaced message id, e.g. `'filter.apply'`.
    * @param fallback - English text used when the key is not overridden.
+   * @param params - Values for `{name}` tokens in the resolved text (since 3.13.0).
+   *   Tokens without a matching entry are left as-is.
    * @since 3.5.0
    *
    * @example
    * ```ts
    * applyBtn.textContent = this.t('filter.apply', 'Apply');
+   * item.label = this.t('filter.showOnly', 'Show only "{value}"', { value: 'Acme' });
    * ```
    */
-  protected t(key: string, fallback: string): string {
-    return this.grid?.effectiveConfig?.locale?.[key] ?? fallback;
+  protected t(key: string, fallback: string, params?: Record<string, string>): string {
+    const text = this.grid?.effectiveConfig?.locale?.[key] ?? fallback;
+    return params ? text.replace(/\{(\w+)\}/g, (token, name: string) => params[name] ?? token) : text;
   }
 
   /**
@@ -1054,7 +1092,7 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
    * @since 3.5.0
    */
   protected get translate(): Translate {
-    return (key, fallback) => this.t(key, fallback);
+    return (key, fallback, params) => this.t(key, fallback, params);
   }
 
   // #region Animation Helpers
@@ -1146,11 +1184,7 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
 
     if (jsIcon !== undefined) {
       // JS override: inject content (suppresses CSS ::before via :empty)
-      if (typeof jsIcon === 'string') {
-        setSanitizedHTML(element, jsIcon);
-      } else if (jsIcon instanceof HTMLElement) {
-        element.replaceChildren(jsIcon.cloneNode(true));
-      }
+      setIconContent(element, jsIcon);
     } else {
       // CSS path: ensure element is empty so ::before renders
       element.innerHTML = '';
@@ -1318,7 +1352,8 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
 
   /**
    * Reorder the FULL column list — hidden columns included — before `processColumns` runs.
-   * Must return a permutation of `columns` (same objects, no additions or removals).
+   * Must return a permutation of `columns` (same objects, no additions or removals). Sole
+   * exception: a column-REPLACING plugin swapping its own stale output for its cached source list.
    *
    * A plugin that moves columns (e.g. pinning to an edge) must do it here rather than in
    * `processColumns`, which only ever sees visible columns: core cannot tell from a
@@ -1329,6 +1364,22 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
    * @internal
    */
   orderColumns?(columns: readonly ColumnConfig[]): ColumnConfig[];
+
+  /**
+   * Narrow the visible columns down to the subset that is actually RENDERED (e.g. a
+   * horizontal scroll window). Runs after every `processColumns` hook, whenever core
+   * recomputes `_visibleColumns`; the result feeds only the header/body DOM and the
+   * grid template.
+   *
+   * Core never stores the result back into `grid.columns` or feeds it into the next
+   * `processColumns` pass, so column APIs, data operations and upstream plugins always
+   * see the full list. Must return a subset of `columns` in the same relative order.
+   *
+   * @param columns - Every visible column, after all `processColumns` hooks
+   * @returns The columns to render
+   * @internal
+   */
+  windowColumns?(columns: readonly ColumnConfig[]): readonly ColumnConfig[];
 
   /**
    * Called before each render cycle begins.
@@ -1770,6 +1821,13 @@ export abstract class BaseGridPlugin<TConfig = unknown> implements GridPlugin {
   // #endregion
 
   // #region Column State Hooks
+
+  /**
+   * Called once per plugin after column state has been applied (after all of this
+   * plugin's `applyColumnState()` calls for the state).
+   * @internal
+   */
+  onColumnStateOrderApplied?(): void;
 
   /**
    * Contribute plugin-specific state for a column.

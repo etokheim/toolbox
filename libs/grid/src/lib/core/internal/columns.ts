@@ -1,18 +1,33 @@
-import type { ColumnConfig, ColumnInternal, ElementWithPart, GridHost } from '../types';
+import type { ColumnConfig, ColumnInternal, GridHost } from '../types';
 import { FitModeEnum } from '../types';
 import { parseColumnShorthand } from './column-shorthand';
 import { INVALID_COLUMN_WIDTH, warnDiagnostic } from './diagnostics';
 
 // #region Light DOM Parsing
 /** Global DataGridElement class (may or may not be registered) */
+interface FrameworkAdapterStub {
+  canHandle: (el: HTMLElement) => boolean;
+  createRenderer: (el: HTMLElement) => ((ctx: unknown) => Node | string | void) | undefined;
+  createEditor: (el: HTMLElement) => ((ctx: unknown) => HTMLElement | string) | undefined;
+  createHeaderRenderer?: (el: HTMLElement) => ((ctx: unknown) => Node | string | void | null) | undefined;
+  createHeaderLabelRenderer?: (el: HTMLElement) => ((ctx: unknown) => Node | string | void | null) | undefined;
+}
+
 interface DataGridElementClass {
-  getAdapters?: () => readonly {
-    canHandle: (el: HTMLElement) => boolean;
-    createRenderer: (el: HTMLElement) => ((ctx: unknown) => Node | string | void) | undefined;
-    createEditor: (el: HTMLElement) => ((ctx: unknown) => HTMLElement | string) | undefined;
-    createHeaderRenderer?: (el: HTMLElement) => ((ctx: unknown) => Node | string | void | null) | undefined;
-    createHeaderLabelRenderer?: (el: HTMLElement) => ((ctx: unknown) => Node | string | void | null) | undefined;
-  }[];
+  getAdapters?: () => readonly FrameworkAdapterStub[];
+}
+
+function getOrderedAdapters(
+  element: HTMLElement,
+  adapters: readonly FrameworkAdapterStub[],
+): readonly FrameworkAdapterStub[] {
+  const gridEl = element.closest('tbw-grid, [data-tbw-grid]') as
+    | (HTMLElement & {
+        __frameworkAdapter?: FrameworkAdapterStub;
+      })
+    | null;
+  const instanceAdapter = gridEl?.__frameworkAdapter;
+  return instanceAdapter ? [instanceAdapter, ...adapters.filter((adapter) => adapter !== instanceAdapter)] : adapters;
 }
 
 /**
@@ -43,7 +58,7 @@ export function parseLightDomColumns(host: HTMLElement): ColumnInternal[] {
       // so a Vue template `:sortable="false"` reaches the DOM as
       // `sortable="false"`. Without this guard `hasAttribute('sortable')`
       // would return true and force the column to be sortable.
-      const sortable = el.hasAttribute('sortable') && el.getAttribute('sortable') !== 'false';
+      const sortable = el.hasAttribute('sortable') ? el.getAttribute('sortable') !== 'false' : undefined;
       // `__element` exposes the originating light-DOM element so plugins can
       // read their own attributes in `processColumns` (issue #272). Core no
       // longer parses plugin-owned attributes such as `editable` (editing),
@@ -107,10 +122,11 @@ export function parseLightDomColumns(host: HTMLElement): ColumnInternal[] {
       // React adapter registers on the column element, Angular uses inner template wrappers
       const DataGridElementClassRef = (globalThis as { DataGridElement?: DataGridElementClass }).DataGridElement;
       const adapters = DataGridElementClassRef?.getAdapters?.() ?? [];
+      const orderedAdapters = getOrderedAdapters(el, adapters);
 
       // First check inner view template, then column element itself
       const viewTarget = (viewTpl ?? el) as HTMLElement;
-      const viewAdapter = adapters.find((a) => a.canHandle(viewTarget));
+      const viewAdapter = orderedAdapters.find((a) => a.canHandle(viewTarget));
       if (viewAdapter) {
         // Only assign if adapter returns a truthy renderer
         // Adapters return undefined when only an editor is registered (no view template)
@@ -122,7 +138,7 @@ export function parseLightDomColumns(host: HTMLElement): ColumnInternal[] {
 
       // First check inner editor template, then column element itself
       const editorTarget = (editorTpl ?? el) as HTMLElement;
-      const editorAdapter = adapters.find((a) => a.canHandle(editorTarget));
+      const editorAdapter = orderedAdapters.find((a) => a.canHandle(editorTarget));
       if (editorAdapter) {
         // Only assign if adapter returns a truthy editor
         const editor = editorAdapter.createEditor(editorTarget);
@@ -137,7 +153,7 @@ export function parseLightDomColumns(host: HTMLElement): ColumnInternal[] {
       // adapter exposing a template/slot surface for header customization
       // can opt in. Pulls from the column element itself; no inner
       // template wrapper is involved (slot/template lives in the SFC).
-      const headerAdapter = adapters.find(
+      const headerAdapter = orderedAdapters.find(
         (a) => a.canHandle(el) && (a.createHeaderRenderer || a.createHeaderLabelRenderer),
       );
       if (headerAdapter) {
@@ -189,7 +205,7 @@ export function parseLightDomTypeDefaults(host: HTMLElement): Array<{
       // Match the column light-DOM path: adapters can source renderer
       // from wrapper elements OR directly from the host element.
       const viewTarget = (viewTemplate ?? el) as HTMLElement;
-      const viewAdapter = adapters.find((a) => a.canHandle(viewTarget));
+      const viewAdapter = getOrderedAdapters(viewTarget, adapters).find((a) => a.canHandle(viewTarget));
       const viewRenderer = viewAdapter?.createRenderer(viewTarget);
 
       const params: Record<string, unknown> = {};
@@ -222,6 +238,10 @@ export function parseLightDomTypeDefaults(host: HTMLElement): Array<{
  * stay in their relative order, then columns with `order` are inserted (ascending by order value)
  * at their target indices in the final result.
  *
+ * A column whose `__placedOrder` equals its `order` is a runtime column fed back as a source
+ * (e.g. `setPinPosition` assigning `grid.columns`): it already sits where `order` put it, and the
+ * list may since have been pinned or reordered, so it keeps its position like an unordered one (#629).
+ *
  * @param columns - Column array to reorder (mutated in-place)
  * @returns The mutated columns array (same reference)
  *
@@ -235,7 +255,12 @@ export function applyInitialOrder<T>(columns: ColumnInternal<T>[]): ColumnIntern
   const unordered: ColumnInternal<T>[] = [];
 
   for (const col of columns) {
-    if (typeof col.order === 'number' && Number.isFinite(col.order) && col.order >= 0) {
+    if (
+      typeof col.order === 'number' &&
+      Number.isFinite(col.order) &&
+      col.order >= 0 &&
+      col.__placedOrder !== col.order
+    ) {
       ordered.push({ col, order: Math.floor(col.order) });
     } else {
       unordered.push(col);
@@ -246,12 +271,14 @@ export function applyInitialOrder<T>(columns: ColumnInternal<T>[]): ColumnIntern
     return columns; // No reordering needed
   }
 
-  // Sort ordered columns by their order value (stable sort, so duplicates preserve declaration order)
+  // Sort ordered columns by their order value (stable sort, so duplicates keep declaration order)
   ordered.sort((a, b) => a.order - b.order);
 
   // Build result: fill indices with unordered columns, then splice ordered at their positions
   const result: ColumnInternal<T>[] = [];
   let unorderedIndex = 0;
+  let prevOrder = -1;
+  let prevPos = -1;
 
   // Process each ordered column and insert it at its target index
   for (const { col, order } of ordered) {
@@ -260,9 +287,12 @@ export function applyInitialOrder<T>(columns: ColumnInternal<T>[]): ColumnIntern
       result.push(unordered[unorderedIndex++]);
     }
 
-    // Insert the ordered column at its target index (clamp to result.length if beyond bounds)
-    const insertPos = Math.min(order, result.length);
+    // Insert at the target index (clamped to result.length). A tie goes right after the previous
+    // column of the same order, keeping declaration order and making a re-run a no-op (PR #639).
+    const insertPos = order === prevOrder ? prevPos + 1 : Math.min(order, result.length);
     result.splice(insertPos, 0, col);
+    prevOrder = order;
+    prevPos = insertPos;
   }
 
   // Append remaining unordered columns
@@ -366,6 +396,33 @@ export function interleaveHiddenColumns<C extends ColumnConfig>(
 // #endregion
 
 // #region Column Merging
+/** Keys a merge source fills only when the target's value is falsy and the source's truthy. */
+const FILL_TRUTHY = ['header', 'type', '__element', 'editor'] as const;
+/** Duplicate DOM columns for one field also pool header renderers (the programmatic merge keeps them exclusive). */
+const DOM_DUPLICATE_FILL = [...FILL_TRUTHY, 'headerRenderer', 'headerLabelRenderer'] as const;
+
+/**
+ * Supplement `target` from `source` without overwriting what `target` defines:
+ * `truthyKeys` fill when falsy, `width`/`minWidth` when nullish, view/header templates
+ * always win, and a renderer (`renderer` alias or `viewRenderer`) fills when `target` has none.
+ */
+function fillMissing<K extends keyof ColumnInternal>(
+  target: ColumnInternal,
+  source: ColumnInternal,
+  truthyKeys: readonly K[],
+): void {
+  for (const k of truthyKeys) if (source[k] && !target[k]) target[k] = source[k];
+  if (source.width != null && target.width == null) target.width = source.width;
+  if (source.minWidth != null && target.minWidth == null) target.minWidth = source.minWidth;
+  if (source.__viewTemplate) target.__viewTemplate = source.__viewTemplate;
+  if (source.__headerTemplate) target.__headerTemplate = source.__headerTemplate;
+  const renderer = source.renderer || source.viewRenderer;
+  if (renderer && !(target.renderer || target.viewRenderer)) {
+    target.viewRenderer = renderer;
+    if (source.renderer) target.renderer = renderer;
+  }
+}
+
 /**
  * Merge programmatic columns with light DOM columns by field name, allowing DOM-provided
  * attributes / templates to supplement (not overwrite) programmatic definitions.
@@ -390,25 +447,9 @@ export function mergeColumns(
     const existing = domMap[c.field];
     if (existing) {
       // Merge this column's properties into the existing one
-      if (c.header && !existing.header) existing.header = c.header;
-      if (c.type && !existing.type) existing.type = c.type;
-      if (c.sortable) existing.sortable = true;
-      if (c.resizable) existing.resizable = true;
-      if (c.width != null && existing.width == null) existing.width = c.width;
-      if (c.minWidth != null && existing.minWidth == null) existing.minWidth = c.minWidth;
-      if (c.__viewTemplate) existing.__viewTemplate = c.__viewTemplate;
-      if (c.__headerTemplate) existing.__headerTemplate = c.__headerTemplate;
-      if (c.__element && !existing.__element) existing.__element = c.__element;
-      // Support both 'renderer' alias and 'viewRenderer'
-      const cRenderer = c.renderer || c.viewRenderer;
-      const existingRenderer = existing.renderer || existing.viewRenderer;
-      if (cRenderer && !existingRenderer) {
-        existing.viewRenderer = cRenderer;
-        if (c.renderer) existing.renderer = cRenderer;
-      }
-      if (c.editor && !existing.editor) existing.editor = c.editor;
-      if (c.headerRenderer && !existing.headerRenderer) existing.headerRenderer = c.headerRenderer;
-      if (c.headerLabelRenderer && !existing.headerLabelRenderer) existing.headerLabelRenderer = c.headerLabelRenderer;
+      fillMissing(existing, c, DOM_DUPLICATE_FILL);
+      if (existing.sortable == null || c.sortable === true) existing.sortable = c.sortable;
+      if (existing.resizable == null || c.resizable === true) existing.resizable = c.resizable;
     } else {
       domMap[c.field] = { ...c };
     }
@@ -418,24 +459,9 @@ export function mergeColumns(
     const d = domMap[c.field];
     if (!d) return c;
     const m: ColumnInternal = { ...c };
-    if (d.header && !m.header) m.header = d.header;
-    if (d.type && !m.type) m.type = d.type;
-    m.sortable = c.sortable || d.sortable;
-    if (c.resizable === true || d.resizable === true) m.resizable = true;
-    // Merge width/minWidth from DOM if not set programmatically
-    if (d.width != null && m.width == null) m.width = d.width;
-    if (d.minWidth != null && m.minWidth == null) m.minWidth = d.minWidth;
-    if (d.__viewTemplate) m.__viewTemplate = d.__viewTemplate;
-    if (d.__headerTemplate) m.__headerTemplate = d.__headerTemplate;
-    if (d.__element && !m.__element) m.__element = d.__element;
-    // Merge framework adapter renderers/editors from DOM (support both 'renderer' alias and 'viewRenderer')
-    const dRenderer = d.renderer || d.viewRenderer;
-    const mRenderer = m.renderer || m.viewRenderer;
-    if (dRenderer && !mRenderer) {
-      m.viewRenderer = dRenderer;
-      if (d.renderer) m.renderer = dRenderer;
-    }
-    if (d.editor && !m.editor) m.editor = d.editor;
+    fillMissing(m, d, FILL_TRUTHY);
+    m.sortable = c.sortable ?? d.sortable;
+    m.resizable = c.resizable ?? d.resizable;
     // Header renderers are mutually exclusive: `headerRenderer` (full control) has precedence
     // over `headerLabelRenderer` in `renderHeader`. Only fill from DOM when the programmatic
     // column has neither — otherwise a DOM `headerRenderer` would shadow a programmatic
@@ -450,23 +476,6 @@ export function mergeColumns(
   const remainingFields = Object.keys(domMap);
   for (let i = 0; i < remainingFields.length; i++) merged.push(domMap[remainingFields[i]]);
   return merged;
-}
-// #endregion
-
-// #region Part Helpers
-/**
- * Safely add a token to an element's `part` attribute (supporting the CSS ::part API)
- * without duplicating values. Falls back to string manipulation if `el.part` API isn't present.
- */
-export function addPart(el: HTMLElement, token: string): void {
-  try {
-    (el as ElementWithPart).part?.add?.(token);
-  } catch {
-    /* empty */
-  }
-  const existing = el.getAttribute('part');
-  if (!existing) el.setAttribute('part', token);
-  else if (!existing.split(/\s+/).includes(token)) el.setAttribute('part', existing + ' ' + token);
 }
 // #endregion
 

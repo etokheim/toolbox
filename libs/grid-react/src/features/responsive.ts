@@ -32,7 +32,7 @@ import type { ReactNode } from 'react';
 import type { ResponsivePluginConfig as ReactResponsiveConfig } from '../lib/feature-props';
 import { registerFeature } from '../lib/feature-registry';
 import { getResponsiveCardRenderer, type ResponsiveCardContext } from '../lib/grid-responsive-card';
-import { removeFromContainer, renderToContainer } from '../lib/portal-bridge';
+import { createGridResolver, removeFromContainer, renderToContainer } from '../lib/portal-bridge';
 import { registerPostMountRefresh } from '../lib/post-mount-refresh-hooks';
 import { registerResponsiveCardRendererBridge } from '../lib/react-grid-adapter';
 
@@ -40,10 +40,11 @@ import { registerResponsiveCardRendererBridge } from '../lib/react-grid-adapter'
 // Augments the adapter so responsive-specific bridging lives with the
 // responsive feature, not in the central adapter file.
 registerResponsiveCardRendererBridge((gridElement, { trackPortal }) => {
-  const renderFn = getResponsiveCardRenderer(gridElement);
-  if (!renderFn) return undefined;
+  if (!getResponsiveCardRenderer(gridElement)) return undefined;
 
   return (row, rowIndex) => {
+    const renderFn = getResponsiveCardRenderer(gridElement);
+    if (!renderFn) return document.createElement('div');
     const container = document.createElement('div');
     container.className = 'react-responsive-card';
 
@@ -114,10 +115,10 @@ registerFeature(
   (rawConfig) => {
     const options = rawConfig == null || typeof rawConfig === 'boolean' ? {} : (rawConfig as ReactResponsiveConfig);
     const userRenderer = options.cardRenderer as
-      | ((row: unknown, rowIndex: number, column?: unknown) => ReactNode | HTMLElement)
-      | undefined;
+      ((row: unknown, rowIndex: number, column?: unknown) => ReactNode | HTMLElement) | undefined;
+    const owner = createGridResolver();
     if (typeof userRenderer !== 'function') {
-      return new ResponsivePlugin(options as ResponsivePluginConfig);
+      return owner.track(new ResponsivePlugin(options as ResponsivePluginConfig));
     }
 
     const portalKeys = new Set<string>();
@@ -127,14 +128,13 @@ registerFeature(
       const host = document.createElement('div');
       host.className = 'react-responsive-card';
       if (result == null || result === false) return host;
-      const key = renderToContainer(host, result as ReactNode);
+      const key = renderToContainer(host, result as ReactNode, undefined, owner.resolve());
       portalKeys.add(key);
       return host;
     };
 
-    return new ResponsivePluginWithCleanup(
-      { ...(options as ResponsivePluginConfig), cardRenderer: bridged },
-      portalKeys,
+    return owner.track(
+      new ResponsivePluginWithCleanup({ ...(options as ResponsivePluginConfig), cardRenderer: bridged }, portalKeys),
     );
   },
   { override: true },

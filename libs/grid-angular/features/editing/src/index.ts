@@ -21,6 +21,7 @@
 
 import type { ColumnEditorContext, ColumnEditorSpec } from '@toolbox-web/grid';
 import {
+  createEditorWiring,
   type GridAdapter,
   makeFlushFocusedInput,
   registerEditorMountHook,
@@ -28,7 +29,7 @@ import {
 } from '@toolbox-web/grid-angular';
 import '@toolbox-web/grid/features/editing';
 import { getEditorTemplate, type GridEditorContext } from './grid-column-editor.directive';
-import { getFormArrayContext } from './grid-form-array.directive';
+import { getFormArrayContext, getFormArrayControlForRow } from './grid-form-array.directive';
 import { getLazyFormContext } from './grid-lazy-form.directive';
 import { getStructuralEditorTemplate } from './structural-editor.directive';
 
@@ -72,8 +73,7 @@ registerEditorSpecBridge(
     // uses `any` type defaults, which preserves assignability with the generic
     // `GridEditorContext<TValue, TRow>` at the `createEditorTemplateView` call.
     const template = (getStructuralEditorTemplate(element) ?? getEditorTemplate(element)) as
-      | ReturnType<typeof getStructuralEditorTemplate>
-      | undefined;
+      ReturnType<typeof getStructuralEditorTemplate> | undefined;
 
     if (!template) {
       // No template registered — let the grid use its built-in editors. This
@@ -86,8 +86,13 @@ registerEditorSpecBridge(
     const gridElement = element.closest('tbw-grid, [data-tbw-grid]') as HTMLElement | null;
 
     return (ctx: ColumnEditorContext<TRow, TValue>) => {
-      const onCommit = (value: TValue) => ctx.commit(value);
-      const onCancel = () => ctx.cancel();
+      // `onCommit`/`onCancel` suppress the auto-wiring event `BaseGridEditor` dispatches
+      // in the same turn, so an explicit `(commit)="onCommit($event)"` binding commits once (#817).
+      const wiring = createEditorWiring<TValue>(
+        (value) => ctx.commit(value),
+        () => ctx.cancel(),
+      );
+      const { onCommit, onCancel } = wiring;
 
       // Resolve the FormControl from the FormArrayContext, if available.
       // Both GridFormArray and GridLazyForm expose a FormArrayContext, but each
@@ -96,11 +101,14 @@ registerEditorSpecBridge(
       // FormControl whether the grid uses `[formArray]` or `[lazyForm]`.
       let control: GridEditorContext<TValue, TRow>['control'];
       if (gridElement) {
-        const formContext = getFormArrayContext(gridElement) ?? getLazyFormContext(gridElement);
+        const formArrayContext = getFormArrayContext(gridElement);
+        const formContext = formArrayContext ?? getLazyFormContext(gridElement);
         if (formContext?.hasFormGroups) {
-          const gridRows = (gridElement as { rows?: TRow[] }).rows;
-          if (gridRows) {
-            const rowIndex = gridRows.indexOf(ctx.row);
+          if (formArrayContext) {
+            control = getFormArrayControlForRow(gridElement, ctx.row, ctx.field as string);
+          } else {
+            const gridRows = (gridElement as { rows?: TRow[] }).rows;
+            const rowIndex = gridRows?.indexOf(ctx.row) ?? -1;
             if (rowIndex >= 0) {
               control = formContext.getControl(rowIndex, ctx.field as string);
             }
@@ -127,15 +135,9 @@ registerEditorSpecBridge(
       // stable `display:contents` span, and runs editor-mount hooks).
       const { container, viewRef } = adapter.createEditorTemplateView(template, context);
 
-      // Auto-wire: listen for commit/cancel events on the rendered component so
-      // components can just emit `(commit)` / `(cancel)` without explicit
-      // template bindings.
-      container.addEventListener('commit', (e: Event) => {
-        ctx.commit((e as CustomEvent<TValue>).detail);
-      });
-      container.addEventListener('cancel', () => {
-        ctx.cancel();
-      });
+      // Auto-wire: `BaseGridEditor` subclasses commit/cancel without explicit
+      // template bindings via the DOM events this listens for.
+      wiring.listen(container);
 
       // Auto-update the editor when the value changes externally (e.g. updateRow
       // cascade or Escape-revert). Angular's own bindings/control flow handle the

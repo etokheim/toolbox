@@ -552,6 +552,9 @@ export class GridAdapter implements FrameworkAdapter {
    */
   private editorBeforeCloseUnsubs: Map<HTMLElement, () => void> = new Map();
   private typeDefaults: TypeDefaultsMap | null = null;
+  // One shared adapter serves every TbwGrid, so each grid's provider map is kept
+  // separately; sibling grids under different providers must not overwrite each other (#957).
+  private typeDefaultsByGrid = new WeakMap<HTMLElement, TypeDefaultsMap | null>();
 
   // #region Config Processing
 
@@ -587,7 +590,7 @@ export class GridAdapter implements FrameworkAdapter {
    * FrameworkAdapter.processConfig implementation.
    * Called automatically by the grid's `set gridConfig` setter.
    */
-  processConfig<TRow = unknown>(config: BaseGridConfig<TRow>): BaseGridConfig<TRow> {
+  processConfig<TRow = unknown>(config: BaseGridConfig<TRow>, gridEl?: HTMLElement): BaseGridConfig<TRow> {
     // Cast to Vue's extended GridConfig since the config may contain
     // Vue component classes or VNode-returning functions at runtime
     const vueConfig = config as unknown as GridConfig<TRow>;
@@ -600,10 +603,10 @@ export class GridAdapter implements FrameworkAdapter {
 
     // Process typeDefaults
     if (vueConfig.typeDefaults) {
-      result.typeDefaults = this.processTypeDefaults(vueConfig.typeDefaults as Record<string, TypeDefault>) as Record<
-        string,
-        BaseTypeDefault<TRow>
-      >;
+      result.typeDefaults = this.processTypeDefaults(
+        vueConfig.typeDefaults as Record<string, TypeDefault>,
+        gridEl,
+      ) as Record<string, BaseTypeDefault<TRow>>;
     }
 
     // Process loadingRenderer - convert Vue component/VNode to DOM-returning function
@@ -643,10 +646,12 @@ export class GridAdapter implements FrameworkAdapter {
    * to DOM-returning functions.
    *
    * @param typeDefaults - Vue type defaults with possible component references
+   * @param gridEl - Owning grid, so filter panels (attached to `document.body`) keep its app context
    * @returns Processed TypeDefault record
    */
   processTypeDefaults<TRow = unknown>(
     typeDefaults: Record<string, TypeDefault<TRow>>,
+    gridEl?: HTMLElement,
   ): Record<string, BaseTypeDefault<TRow>> {
     const processed: Record<string, BaseTypeDefault<TRow>> = {};
 
@@ -680,7 +685,7 @@ export class GridAdapter implements FrameworkAdapter {
       if (config.filterPanelRenderer && filterPanelTypeDefaultBridge) {
         processedConfig.filterPanelRenderer = filterPanelTypeDefaultBridge(
           config.filterPanelRenderer,
-          undefined,
+          gridEl,
           this.bridgeContext,
         );
       }
@@ -1088,12 +1093,17 @@ export class GridAdapter implements FrameworkAdapter {
 
   /**
    * Sets the type defaults map for this adapter.
-   * Called by TbwGrid when it receives type defaults from context.
+   * Called by TbwGrid with its nearest `GridTypeProvider` map and its grid element.
+   * Without `gridEl`, sets the fallback map used by grids that never registered one.
    *
    * @internal
    */
-  setTypeDefaults(defaults: TypeDefaultsMap | null): void {
-    this.typeDefaults = defaults;
+  setTypeDefaults(defaults: TypeDefaultsMap | null, gridEl?: HTMLElement): void {
+    if (gridEl) {
+      this.typeDefaultsByGrid.set(gridEl, defaults);
+    } else {
+      this.typeDefaults = defaults;
+    }
   }
 
   /**
@@ -1139,6 +1149,7 @@ export class GridAdapter implements FrameworkAdapter {
 
     // Cell cache for this field - maps cell element to its teleport key
     const cellCache = new WeakMap<HTMLElement, CellTeleportCache>();
+    const gridEl = resolveOwningGrid(element);
 
     return (ctx: CellRenderContext<TRow, TValue>) => {
       const cellEl = (ctx as any).cellEl as HTMLElement | undefined;
@@ -1158,7 +1169,7 @@ export class GridAdapter implements FrameworkAdapter {
         // Create reactive context that can be updated
         let currentCtx = ctx as CellRenderContext<unknown, unknown>;
 
-        const teleportKey = renderToContainer(container, renderFn(currentCtx));
+        const teleportKey = renderToContainer(container, renderFn(currentCtx), undefined, gridEl);
 
         // Store in cache with update function
         cellCache.set(cellEl, {
@@ -1176,7 +1187,12 @@ export class GridAdapter implements FrameworkAdapter {
       // Fallback: create container without caching
       const container = createTeleportContainer('vue-cell-renderer');
 
-      const teleportKey = renderToContainer(container, renderFn(ctx as CellRenderContext<unknown, unknown>));
+      const teleportKey = renderToContainer(
+        container,
+        renderFn(ctx as CellRenderContext<unknown, unknown>),
+        undefined,
+        gridEl,
+      );
       this.teleportKeys.push(teleportKey);
 
       return container;
@@ -1200,13 +1216,18 @@ export class GridAdapter implements FrameworkAdapter {
     // attached). This lets us install the `before-edit-close` listener
     // eagerly so synchronous dispatches (e.g. from tests or programmatic
     // row-exit calls during the same task) are captured.
-    const gridEl = (element.closest('tbw-grid, [data-tbw-grid]') as HTMLElement | null) ?? undefined;
+    const gridEl = resolveOwningGrid(element);
 
     // Return a function that creates the editor element
     return (ctx: ColumnEditorContext<TRow, TValue>): HTMLElement => {
       const container = createTeleportContainer('vue-cell-editor');
 
-      const teleportKey = renderToContainer(container, editorFn(ctx as ColumnEditorContext<unknown, unknown>));
+      const teleportKey = renderToContainer(
+        container,
+        editorFn(ctx as ColumnEditorContext<unknown, unknown>),
+        undefined,
+        gridEl,
+      );
       // Track for per-cell cleanup via releaseCell
       this.editorTeleportKeys.set(container, teleportKey);
 
@@ -1360,28 +1381,31 @@ export class GridAdapter implements FrameworkAdapter {
    * </template>
    * ```
    */
-  getTypeDefault<TRow = unknown>(type: string, _gridEl?: HTMLElement): BaseTypeDefault<TRow> | undefined {
-    if (!this.typeDefaults) {
+  getTypeDefault<TRow = unknown>(type: string, gridEl?: HTMLElement): BaseTypeDefault<TRow> | undefined {
+    const defaults =
+      gridEl && this.typeDefaultsByGrid.has(gridEl) ? this.typeDefaultsByGrid.get(gridEl) : this.typeDefaults;
+    if (!defaults) {
       return undefined;
     }
 
-    const vueDefault = this.typeDefaults[type] as TypeDefault<TRow> | undefined;
+    const vueDefault = defaults[type] as TypeDefault<TRow> | undefined;
     if (!vueDefault) {
       return undefined;
     }
 
-    const typeDefault: BaseTypeDefault<TRow> = {
-      editorParams: vueDefault.editorParams,
-    };
+    // Carry every other BaseTypeDefault property (format, width, cellClass, …)
+    // through unchanged; only the framework-specific renderers need bridging.
+    const { renderer, editor, filterPanelRenderer, ...rest } = vueDefault;
+    const typeDefault: BaseTypeDefault<TRow> = { ...rest };
 
     // Create renderer function that renders Vue component
-    if (vueDefault.renderer) {
-      typeDefault.renderer = this.createTypeRenderer<TRow>(vueDefault.renderer);
+    if (renderer) {
+      typeDefault.renderer = this.createTypeRenderer<TRow>(renderer);
     }
 
     // Create editor function that renders Vue component
-    if (vueDefault.editor) {
-      typeDefault.editor = this.createTypeEditor<TRow>(vueDefault.editor) as BaseTypeDefault<TRow>['editor'];
+    if (editor) {
+      typeDefault.editor = this.createTypeEditor<TRow>(editor) as BaseTypeDefault<TRow>['editor'];
     }
 
     // Create filterPanelRenderer function that renders Vue component.
@@ -1389,12 +1413,8 @@ export class GridAdapter implements FrameworkAdapter {
     // via {@link registerFilterPanelTypeDefaultBridge}. Without that import,
     // type-default filter panels are dropped silently (filtering itself also
     // requires the feature import, so this is not a new precondition).
-    if (vueDefault.filterPanelRenderer && filterPanelTypeDefaultBridge) {
-      typeDefault.filterPanelRenderer = filterPanelTypeDefaultBridge(
-        vueDefault.filterPanelRenderer,
-        _gridEl,
-        this.bridgeContext,
-      );
+    if (filterPanelRenderer && filterPanelTypeDefaultBridge) {
+      typeDefault.filterPanelRenderer = filterPanelTypeDefaultBridge(filterPanelRenderer, gridEl, this.bridgeContext);
     }
 
     return typeDefault;

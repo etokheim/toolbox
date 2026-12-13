@@ -47,3 +47,40 @@ export function rafDebounce<T extends (...args: unknown[]) => void>(fn: T) {
   };
   return wrapped as T & { cancel: () => void };
 }
+
+/**
+ * Give `event` a spec-accurate `composedPath()`: the path from `target` up to
+ * `window`, snapshotted NOW (before dispatch) and frozen for the event's life.
+ *
+ * happy-dom rebuilds `composedPath()` from the target's CURRENT ancestry on
+ * every call, so a listener that detaches the target mid-bubble makes later
+ * listeners see a one-node path — real browsers return the path as it was when
+ * dispatch began (and `[]` once dispatch is over). Use this whenever a test
+ * relies on the path surviving DOM mutation during dispatch.
+ */
+export function withDispatchPath<E extends Event>(event: E, target: EventTarget): E {
+  const path: EventTarget[] = [];
+  let node: Node | null = target as Node;
+  while (node) {
+    path.push(node);
+    node = node.parentNode ?? ('host' in node ? (node as ShadowRoot).host : null);
+  }
+  if (typeof window !== 'undefined') path.push(window);
+  Object.defineProperty(event, 'composedPath', { value: () => path.slice(), configurable: true });
+  return event;
+}
+
+/**
+ * Sticky state of pinned-column cells whose `data-field` equals `field`, in DOM order:
+ * `L<left>`, `R<right>`, both (`L…R…`, a defect), or `-`. Matched by attribute, not selector,
+ * so data-derived fields holding quotes or backslashes work.
+ */
+export function stickySides(root: ParentNode, selector: string, field: string): string[] {
+  return [...root.querySelectorAll<HTMLElement>(`${selector}[data-field]`)]
+    .filter((c) => c.getAttribute('data-field') === field)
+    .map((c) => {
+      const left = c.classList.contains('sticky-left') ? `L${c.style.left}` : '';
+      const right = c.classList.contains('sticky-right') ? `R${c.style.right}` : '';
+      return left + right || '-';
+    });
+}

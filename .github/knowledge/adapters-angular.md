@@ -9,13 +9,15 @@ related: [adapters, adapters-react, adapters-vue, grid-core, grid-features, buil
 
 ## vitest transform (vite 8 = rolldown/oxc)
 
-- DECIDED (Jul 2026, #439): `libs/grid-angular/vitest.config.mts` MUST set `oxc: { decorator: { legacy: true } }`. WHY: vite 8 (`rolldown-vite`) transforms TS with OXC, not esbuild, and OXC ignores `experimentalDecorators` — `@Directive`/`@Component` stay INLINE in the SSR module output and vite's import rewrite mangles them into `@(0,__vite_ssr_import_0__.Directive)(...)` → `SyntaxError: Invalid or unexpected token` at load (28 suites, 0 tests). Guard: the whole suite fails to load if removed.
+- DECIDED (Jul 2026, #439): `libs/grid-angular/vitest.config.mts` MUST set `oxc: { decorator: { legacy: true } }`. WHY: vite 8 transforms TS with OXC, which ignores `experimentalDecorators` → decorators stay inline and vite's SSR import rewrite mangles them → `SyntaxError` at load (whole suite fails, so removal is self-guarding).
 - RULED OUT: `experimentalDecorators` in tsconfig (OXC ignores it; grid-angular `tsconfig.json` has `include: []`); `esbuild.tsconfigRaw` (vite 8's `convertEsbuildConfigToOxcConfig` maps only jsx/define/banner/footer).
 
 ## angular-grid-adapter
 
 - OWNS: `viewRefs`, `componentRefs`, per-cell editor tracking. KEY FILES: `angular-grid-adapter.ts`, `angular-column-config.ts`, `inject-grid.ts`, `directives/grid.directive.ts`.
+- INVARIANT (#812): each `Grid` owns one `GridAdapter` on `tbw-grid.__frameworkAdapter`; `ngOnInit` never calls `GridElement.registerAdapter()` and `ngOnDestroy` destroys it + removes the property. Shared core adapter lookup prefers this instance before the module registry.
 - INVARIANT (#518): `createComponentLoadingRenderer()` stores loader refs in `componentRefs`, not the editor-specific pools swept by `releaseCell()`. Core must call `unmount(overlay)` before removing a custom loading overlay; Angular's `unmount destroys component refs inside the container` spec covers the lifecycle.
+- INVARIANT (#813): renderer refs are indexed by owning container (`viewRefsByContainer`/`componentRefsByContainer` WeakMaps — NO strong container set). Inside a batch, `releaseCell`/`unmount` queue renderer refs (`pending*` Map ref→container); outermost `endBatch(gridEl)` destroys + evicts the index entry only if the DOM is no longer live (`isConnected` or inside `gridEl`), so a cached Responsive card host moved to a surviving row on shift+shrink keeps its state. Editor pools are always destroyed immediately. Core `releasePooledRow` calls `releaseCell` UNCONDITIONALLY (no child guard): a custom-row wrapper/host may hold only text, an `@if` comment anchor, or nothing (empty-template component); hot-path cell guards keep `firstElementChild` (data-cell content is always element-wrapped). Tests: `angular-grid-adapter.spec.ts` "batched releaseCell keeps…", "evicts container index entries…".
 - BRIDGE: `createEmbeddedView(template, ctx)` + `syncRootNodes(viewRef, container)` — compares `viewRef.rootNodes` vs `container.childNodes`, replaces all if different (handles `@if`/`@for`).
 - TENSION: two renderer syntaxes (`*tbwRenderer` structural directive vs nested `tbw-grid-column-view`); registration requires manual DI setup (not auto like React/Vue).
 - DECIDED (#256): `mountComponentRenderer<TCtx>(componentClass, mapInputs, pool)` is the canonical primitive for mounting a standalone component into a cell/header/panel → `{ hostElement, componentRef }`. All `createComponent*Renderer` methods are thin wrappers; the cell cache (WeakMap pool reuse) and editor wiring stay AROUND it.
@@ -24,6 +26,7 @@ related: [adapters, adapters-react, adapters-vue, grid-core, grid-features, buil
 - INVARIANT (#402): in `features/editing/src/index.ts` the cast target MUST be `ReturnType<typeof getStructuralEditorTemplate>` — its `StructuralEditorContext` has `any` defaults, so a generic `GridEditorContext<TValue, TRow>` stays bivariantly assignable at `createEditorTemplateView(template, context)` under `strictFunctionTypes`. RULED OUT: `ReturnType<typeof getEditorTemplate>` → `GridEditorContext<unknown, unknown>`, where `onCommit: (value: TValue) => void` is not assignable to `(value: unknown) => void` (TS2345, broke CI on #402).
 - DECIDED (Jun 2026, filtering): secondary-entry filter-panel APIs MUST derive the params type from the adapter surface (`ReturnType<FilterPanel['params']>`), not by importing `FilterPanelParams` from `@toolbox-web/grid/plugins/filtering`. WHY: ng-packagr/CI can resolve `@toolbox-web/grid` symbols from mixed physical roots → structurally-equal generics go brand-incompatible → TS2416/TS2345 on `BaseFilterPanel.params`.
 - DECIDED (#427): the template-editor bridge in `features/editing/src/index.ts` MUST resolve the `FormControl` via `getFormArrayContext(gridEl) ?? getLazyFormContext(gridEl)`. WHY: `GridFormArray` and `GridLazyForm` each store their `FormArrayContext` under a SEPARATE module-local `Symbol('formArrayContext')` (NOT shared, despite the comment) → checking only `getFormArrayContext` silently returns `undefined` for a `[lazyForm]` grid and a control-based editor shows its fallback value.
+- INVARIANT (GridFormArray): FormArray indices are source-order; `grid.rows` and event/editor indices are processed display-order. Keep row→control and row→ID WeakMaps across snapshots; resolve by current control identity, then unique stable row ID for replaced controls. Rebuild control→index and ID→control maps each snapshot so removed/ambiguous rows do not resolve. Collect IDs only when a callback or `id`/`_id` fallback exists; configured callback errors propagate. `cell-commit.detail.row` is authoritative for filtered rows (`rowIndex: -1`); `row-commit.detail.row` is authoritative while a reordered snapshot is pending. Tests: `grid-form-array.directive.spec.ts`.
 - INVARIANT (#427): creating the lazy FormGroup (via `getControl`) on editor mount ALSO activates `GridLazyForm.#handleRowCommit`; an invalid FormGroup calls `event.preventDefault()`, core REVERTS the whole row and skips the FormGroup delete (stale cached group). An over-strict validator in the consumer's `lazyForm` factory therefore blocks EVERY commit for that row, not just the offending field.
 - INVARIANT (`gridConfig.features` renderer bridging): `processConfig` (the `set gridConfig` interceptor) MUST run `getFeatureConfigPreprocessor(name)` over every `gridConfig.features.<name>` object, exactly as it bridges `columns`/`typeDefaults`/`loadingRenderer`/`emptyRenderer` — else those component-class renderers reach the core plugin factory raw → `TypeError: Class constructor … cannot be invoked without 'new'` at afterRender. The directive-input path bridges these in `createFeaturePlugins`. Idempotent; booleans/non-objects skipped. Test: `angular-grid-adapter.spec.ts` "bridges a component-class groupHeaderRenderer inside gridConfig.features.groupingColumns".
 
@@ -68,6 +71,11 @@ Class is `Grid<Name>Directive`; selector input is `[<name>]` — EXCEPT `export`
 - NOTE: `baselines-captured` is surfaced as `(baselinesCaptured)` on `GridEditingDirective` (React `onBaselinesCaptured`, Vue `@baselines-captured`).
 - NOTE: `CellCommitEvent`/`RowCommitEvent` interfaces are still DEFINED and exported from `grid.directive.ts` (public API consumed by `GridEditingDirective`, which owns the `(cellCommit)`/`(rowCommit)` outputs).
 
+## editor commit/cancel wiring (`editor-wiring.ts`)
+
+- DECIDED (#817): `BaseGridEditor.commitValue()`/`cancelEdit()` emit the output AND dispatch private `tbw-editor-commit`/`tbw-editor-cancel` (`EDITOR_*_EVENT`), NEVER `commit`/`cancel`. WHY: Angular `(commit)` on a component host ALSO adds a native DOM listener (same as #815) → handler got the raw `CustomEvent`, committed as the cell value (3 commits, 3 undo entries).
+- INVARIANT: both bridges (component `wireEditorCallbacks`, template `features/editing` bridge) use `createEditorWiring`. Per synchronous turn (reset by microtask): an explicit `onCommit`/output call suppresses EVERY DOM commit event (explicit value wins); a DOM event suppresses later events whose target is INSIDE its target (composed `BaseGridEditor` forwarding an inner one dispatches one event per level, outermost first; correlate structurally, NOT by value — a transforming wrapper changes it). Plain `commit`/`cancel` DOM events stay as the third-party fallback; all are `stopPropagation`'d at the host/container. RULED OUT: outer editor stopping inner events — breaks wrappers that don't forward.
+
 ## overlay editors (`BaseOverlayEditor`)
 
 - OWNS: the panel element (moved to `document.body` to escape grid overflow clipping) and `_abortCtrl: AbortController` for all listeners.
@@ -79,7 +87,7 @@ Class is `Grid<Name>Directive`; selector input is `[<name>]` — EXCEPT `export`
 ## CVA editors (`BaseGridEditorCVA`)
 
 - INVARIANT: `displayValue` precedence = `_committed` → `currentValue()` → `cvaValue()`. `commitBoth()` sets `_committed = { value }` (wrapped so a committed `null` stays distinguishable); `onExternalValueChange()` (grid) and `writeValue()` (form) clear it. Subclasses overriding `onExternalValueChange()` MUST call `super` or it is never discarded.
-- DECIDED (2026-02): an editor's own commit outranks its `value` input. WHY: `EditingPlugin`'s `cell-change` listener does `if (source === 'user') return;`, so the grid never echoes a cell's own commit back; in `editing.config.mode === 'row'` editors stay mounted and the input goes permanently stale — normalising editors (day number → full date) reverted on tab-out. `base-grid-editor-cva.ts` / `base-grid-editor-cva.spec.ts`.
+- DECIDED (2026-02): an editor's own commit outranks its `value` input. WHY: `EditingPlugin`'s `cell-change` listener skips `source === 'user'`, so a cell's own commit is never echoed back; in row mode editors stay mounted and the input goes stale — normalising editors (day → full date) reverted on tab-out.
 - RULED OUT: dropping the plugin's `source === 'user'` skip — it deliberately avoids clobbering in-progress typing in the originating editor.
 - INVARIANT: cell-cancel / cascade / undo-redo reach the editor through `EditingPlugin`'s `#editorValueCallbacks` directly (not the `cell-change` listener), so they bypass the `source === 'user'` skip and do clear `_committed`.
 - INVARIANT: precedence lives in the exported-but-not-barrelled `resolveEditorDisplayValue()` so it is unit-testable — this package avoids TestBed, so `BaseGridEditor` field initializers (`inject()`/`input()`) cannot run in specs.
@@ -92,14 +100,23 @@ Class is `Grid<Name>Directive`; selector input is `[<name>]` — EXCEPT `export`
 - INVARIANT: feature secondary VALUE imports MUST go through the `@toolbox-web/grid-angular` barrel, NOT relative `../../../src/lib/...` — ng-packagr fails `TS6059: File … is not under 'rootDir'` (template typecheck generates `.ngtypecheck.ts` outside the secondary's rootDir). Type-only imports may use relative paths.
 - INVARIANT (PR #533): the master-detail component-class preprocessor caches `mount()` results per row but reuses one ONLY while `componentRef.hostView.destroyed` is false — core MasterDetail `adapter.unmount()`s the panel on collapse, scroll-out, and async re-render, destroying the ref; returning the cached host would show a dead component. Cache value typed `ReturnType<typeof mount>` (a local `@angular/core` type import is brand-incompatible under ng-packagr). Test: `features/master-detail/src/index.spec.ts`.
 
+## feature accessors (`src/lib/grid-target.ts`, #891)
+
+- OWNS: `GridTarget` = selector | element | `ElementRef` | `{ element }` (the `Grid` directive's public `element` getter) | `Signal` of these. `injectGridTarget(target, bind)` + `onGridPluginReady()` are the shared plumbing of all five `injectGrid<Feature>()` accessors (exported `@internal` via the barrel, because secondaries must import values from it).
+- INVARIANT: selector targets keep the FIRST match (host-scoped `querySelector`, MutationObserver until found) — pre-#891 behaviour; other targets re-resolve on every call and rebind (`bind` cleanup resets `isReady` + state signals) when the grid changes. Signal targets are tracked by an `effect` (`target()` tracked, `getGrid` `untracked`), so `viewChild(Grid)` follows `@if`/`@defer`.
+- INVARIANT: `viewChild()` is only legal as a class field initializer — docs/examples MUST use `grid = viewChild(Grid); x = injectGridExport(this.grid)`, never `injectGridExport(viewChild(Grid))`.
+- DECIDED (#891): `Grid.element` lands here; `exportAs: 'tbwGrid'` + `ready()`/plugin lookup stay with #894. `injectGrid()` stays selector-only (parity with React `useGrid`). Tests: `grid-target.spec.ts`. React twin: `useGridTarget` (#827); Vue twin: `useGridTarget` in `use-grid.ts`.
+
 ## testing
 
-- INVARIANT: this project deliberately avoids `TestBed` — bootstrapping platform-browser-dynamic adds 3–5 s per spec file and is unnecessary for component-free logic.
-- PATTERN: for `inject()`-constructed classes (`GridTypeRegistry`, `BaseOverlayEditor`), instantiate without the ctor via `Object.create(MyClass.prototype)` and seed private fields.
-- PATTERN: for `AngularGridAdapter`, mock `createComponent` from `@angular/core` plus the seven template-registry getter modules (`./directives/grid-detail-view.directive`, `grid-responsive-card.directive`, `grid-tool-panel.directive`, `grid-column-view.directive`, `grid-column-editor.directive`, `structural-directives`, `./grid-type-registry`). The mocked `createComponent` MUST write its `hostElement` option onto `componentRef.location.nativeElement` so the adapter's `cellEl.contains(...)` cleanup checks succeed.
-- PATTERN: for directives using `inject()` + `effect()` + `input()` field initialisers (e.g. `GridFormArray`), `vi.mock('@angular/core', …)` to replace the three primitives. Full recipe in [testing-patterns.instructions.md](../instructions/testing-patterns.instructions.md).
-- INVARIANT: `angular-grid-adapter.conformance.spec.ts` MUST start with `import '@angular/compiler';` (the adapter transitively imports partially-compiled `@angular/forms`) and use `GridAdapter.prototype` because the ctor requires DI.
-- DECIDED (#237): with V8 coverage only LOADED files appear in the denominator — adding `import { GridAdapter }` to a conformance spec dropped grid-angular from ~80 % to ~33 %. Restoration path = real unit tests using the patterns above, NOT a lowered threshold or an exclude. `grid.directive.ts` (1581 lines) is intentionally NOT unit-tested (covered by demo apps + Playwright); importing it would double the V8-visible project size.
+- INVARIANT: NO `TestBed` (platform-browser-dynamic costs 3–5 s per spec). `inject()`-using code is constructed directly with `vi.mock('@angular/core', …)` replacing `inject`/`effect`/`afterNextRender`; `import '@angular/compiler';` first; import real `ElementRef`/`TemplateRef` AFTER the mock (resolvers switch on token identity). Reference specs: `inject-grid.spec.ts`, `grid-target.spec.ts`, `structural-directives.spec.ts`; recipe in [testing-patterns.instructions.md](../instructions/testing-patterns.instructions.md).
+- PATTERN: `inject()`-constructed classes (`GridTypeRegistry`, `BaseOverlayEditor`) → `Object.create(MyClass.prototype)` + seed private fields.
+- PATTERN: `AngularGridAdapter` → mock `createComponent` plus the seven template-registry getter modules (`grid-detail-view`, `grid-responsive-card`, `grid-tool-panel`, `grid-column-view`, `grid-column-editor`, `structural-directives`, `grid-type-registry`); the mocked `createComponent` MUST write `hostElement` onto `componentRef.location.nativeElement` (adapter cleanup uses `cellEl.contains`).
+- GOTCHA: an "run immediately" `effect` mock suffices for registration-style directives (`TbwRenderer`, `TbwHeader`) whose effect reads only the DOM; `input()` values cannot be set outside TestBed, so `grid.directive.ts` stays ~1% covered (demo apps + Playwright cover it).
+- INVARIANT: `angular-grid-adapter.conformance.spec.ts` MUST start with `import '@angular/compiler';` (transitive partially-compiled `@angular/forms`) and use `GridAdapter.prototype` (ctor needs DI).
+- DECIDED (#237): V8 coverage counts only LOADED files — importing `GridAdapter` into a conformance spec dropped coverage ~80 % → ~33 %. Fix = real unit tests, NEVER a lowered threshold or exclude. `grid.directive.ts` is intentionally not imported by specs.
+- INVARIANT: `bun nx test grid-angular --coverage` enforces 70% on all four metrics, and `grid.directive.ts` (~180 uncovered stmts) keeps the project ~1pp above it — ANY newly loaded, uncovered file tips it red, including a file first loaded by a new spec (#526: cover the whole `features/<name>/src/index.ts` a spec imports). Feature accessor specs mock the barrel to `src/lib/grid-target` (`vi.mock('@toolbox-web/grid-angular', () => import(...))`) and capture `afterNextRender`/`effect` callbacks. Measure via `coverage/libs/grid-angular/coverage-summary.json`.
+- DECIDED (2026-09): the 70% gate (failing at `grid-3.7.0`) was cleared by fully covering the structural-directive family, NOT by lowering the threshold; `grid.directive.ts` remains the standing debt.
 
 ## ng-packagr secondary-entry rules
 
@@ -109,8 +126,8 @@ Class is `Grid<Name>Directive`; selector input is `[<name>]` — EXCEPT `export`
 
 ## tsconfig paths & typedoc
 
-- INVARIANT: the `tsconfig.base.json` mappings `@toolbox-web/grid-angular` → `dist/libs/grid-angular/index.d.ts` and `.../features/*` → `dist/libs/grid-angular/features/*.d.ts` are STALE — ng-packagr 21 emits to `dist/libs/grid-angular/types/…`. Broken since the ng-packagr migration (`5a6f3fb4`); most consumers do not notice because they read sources via project references or `package.json#exports` at runtime. Do NOT "fix" the global mapping without auditing every typecheck/typedoc/build target — several work BECAUSE the mapping resolves to nothing.
-- DECIDED: `libs/grid-angular/tsconfig.typedoc.json` overrides `paths` to point at SOURCE (`./src/index.ts`, `./features/*/src/index.ts`) so typedoc never depends on built dist; without it typedoc fails with 30+ TS2307 cascades. Mirror this for any future "read source across the primary/secondary boundary" tooling.
+- INVARIANT: `tsconfig.base.json` maps `@toolbox-web/grid-angular` (+ `features/*`) to `dist/libs/grid-angular/*.d.ts`, which is STALE — ng-packagr 21 emits to `dist/.../types/…` (since `5a6f3fb4`). Do NOT "fix" it without auditing every typecheck/typedoc/build target; several work BECAUSE it resolves to nothing.
+- DECIDED: `tsconfig.typedoc.json` maps `paths` to SOURCE (`./src/index.ts`, `./features/*/src/index.ts`) — typedoc never needs dist (else 30+ TS2307). Also the working tsconfig for ad-hoc type probes of feature entries (`bunx tsc -p libs/grid-angular/tsconfig.typedoc.json --noEmit`).
 
 ## bundle-size gotchas
 
@@ -119,26 +136,8 @@ Class is `Grid<Name>Directive`; selector input is `[<name>]` — EXCEPT `export`
 
 ## column shorthand
 
-- DECIDED (#276): the shorthand helpers (`parseColumnShorthand`/`normalizeColumns`/`hasColumnShorthands`/`applyColumnDefaults` + type `ColumnShorthand`) moved to core `core/internal/column-shorthand.ts` and are exported from `public.ts`. grid-angular's `column-shorthand.ts` is now a THIN RE-EXPORT from `@toolbox-web/grid` — type-identical, since Angular never consumed them internally and its shorthand API already typed against core `ColumnConfig`. Only React keeps typed wrappers (widened `ColumnConfig`).
+- DECIDED (#276): shorthand helpers (`parseColumnShorthand`/`normalizeColumns`/`hasColumnShorthands`/`applyColumnDefaults`, `ColumnShorthand`) live in core `core/internal/column-shorthand.ts` (exported from `public.ts`); grid-angular's `column-shorthand.ts` is a thin re-export. Only React keeps typed wrappers (widened `ColumnConfig`).
 
 ## broken targets
 
 - GOTCHA: `grid-angular:typecheck` is pre-existing-broken and unused — it typechecks spec files under `moduleResolution: node16` and emits ~40 `TS2835`/`TS2307` in files nobody touched. It is NOT part of the `lint test build` gate, and `grid-angular:build:production` passes. Do not try to fix it incidentally as part of unrelated work.
-
-## testing directives without TestBed
-
-- INVARIANT: this project has NO TestBed. Directives that use `inject()` are constructed directly in specs by mocking Angular's primitives:
-  ```ts
-  vi.mock('@angular/core', async () => ({
-    ...(await vi.importActual('@angular/core')),
-    inject: (t) => injectResolver(t),
-    effect: (cb) => {
-      cb();
-      return { destroy: () => undefined };
-    },
-  }));
-  ```
-  `import '@angular/compiler';` must come first. `injectResolver` switches on the real token identity (`token === TemplateRef`), so import the real `ElementRef`/`TemplateRef` AFTER the `vi.mock` call. Established by `inject-grid.spec.ts`; now also `grid-column-header.directive.spec.ts` and `structural-directives.spec.ts`.
-- GOTCHA: `effect(cb)` mocked as "run immediately" is sufficient for registration-style directives (`TbwRenderer`, `TbwHeader`, `TbwHeaderLabel`) because their effect body only reads the DOM, not signals. Do NOT reuse this mock for a directive whose effect depends on `input()` — `input()` values cannot be set outside TestBed, which is why `grid.directive.ts` (990 lines, 30+ inputs) is still ~1% covered.
-- INVARIANT: `bun nx test grid-angular --coverage` enforces a 70% threshold on all four metrics. `grid.directive.ts` alone holds ~180 uncovered statements / ~77 branches, so the project sits within ~1pp of the line at all times — ANY new uncovered file tips it red. This includes a file FIRST LOADED by a new spec: a spec importing `features/<name>/src/index.ts` must cover that whole file, not just the one path under test (#526: a one-test undo-redo spec loaded 98 stmts/37 branches → 69.72/68.52; fixed by covering all of `injectGridUndoRedo` — afterNextRender/MutationObserver paths via captured `afterNextRender` callbacks). Measure with `coverage/libs/grid-angular/coverage-summary.json` (per-file `total - covered`) rather than reading the truncated terminal table.
-- DECIDED (2026-09): the 70% gate was already failing on `main` at `grid-3.7.0` (69.66/69.26). It was cleared by fully covering the structural-directive family (register / walk-up through wrappers / `<tbw-grid-type>` owner / destroy-unregister / no-ancestor no-op) rather than by lowering the threshold. `grid.directive.ts` remains the standing debt.

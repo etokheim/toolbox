@@ -5,7 +5,7 @@ related: [build-and-deploy, grid-core]
 
 # Styling & CSS — Mental Model
 
-> Build/release/CI/bench live in build-and-deploy.md. This file owns the CSS layer strategy, custom properties, partials, themes, style injection, and demo-asset aliases.
+> Build/release/CI/bench live in build-and-deploy.md. This file owns the CSS layer strategy, custom properties, partials, themes, and style injection. Demo CSS aliases/leaks → demos-layout.md.
 
 ## css-layer-strategy
 
@@ -20,6 +20,10 @@ related: [build-and-deploy, grid-core]
 - Colors use light-dark() function (CSS level 4): responds to `color-scheme` on :root
 - Color mixing via color-mix(in hsl, ...) for derived colors
 - Grid inherits: `color-scheme: inherit` (respects page settings)
+- DECIDED (Dec 2026, user; #938): core declares ONLY the icons it renders (expand/collapse/sort-\*). Every plugin icon's `--tbw-icon-*` defaults + `[data-icon]` binding live in the owning plugin's CSS: `filter[-active]`, `print`, `tool-panel`, `submenu-arrow`, `pin[-left|-right]` (pinned-columns.css), `hide-column`/`columns-panel` (visibility.css), `pivot`; icons shared by several plugins go in an `@import`ed `plugins/shared/*-icon.css` (`drag-handle` → row-drag-drop + visibility; `close` → shell + filtering + pivot; lightningcss inlines it per `?inline` sheet). NEVER hard-code a glyph in plugin DOM/menu items — use `plugins/shared/grid-icon.ts#gridIconHTML(icons, key)` (override else `<span data-icon=kebab-key>`). `submenu-arrow` has no default: CSS falls back to `--tbw-icon-expand[-mask]`, JS to `icons.expand` (TENSION: an expand MASK theme must also add `.tbw-context-menu [data-icon=submenu-arrow]` background, else the arrow is empty — documented in theming.mdx). Mask mode needs a theme `background: currentColor` (never shipped: it boxes text glyphs). `GridIcons`/`DEFAULT_GRID_ICONS` keep all keys (public API). Docs: theming.mdx core vs plugin icon tables.
+- INVARIANT (#935): a `[data-icon]` host whose font-size differs from its row must be `display: flex; align-items: center; line-height: 1` — the `::before`'s `vertical-align: middle` sits on the inherited line box's x-height, below the row centre (`.tbw-context-menu-arrow`). Test: docs-e2e `context-menu.spec.ts` (CDP pseudo box).
+- INVARIANT (B3, Dec 2026): `var(--tbw-x, fallback)` in core CSS is dead weight when `--tbw-x` is declared unconditionally on `tbw-grid` in `variables.css` AND the consumer sits inside the grid (size popover too: every `getHost` resolves to the grid). Keep fallbacks for: anything under `.tbw-context-menu` (on `document.body`), `--tbw-font-family` (defaults to `inherit` → may be guaranteed-invalid), never-defined hooks (`--tbw-z-layer-*`, `--tbw-resize-hit-area`, spinner colours).
+- GOTCHA: SelectionPlugin toggles `.selecting` on `.tbw-grid-root`, not the host — a `tbw-grid { &.selecting … }` rule never matches (was dead in selection.css; fixed Dec 2026).
 
 ## css-self-reference-pitfall
 
@@ -27,28 +31,14 @@ related: [build-and-deploy, grid-core]
 - SYMPTOM: a child rule that consumes `--x` silently renders nothing (e.g. `outline: 2px dotted var(--cell-focus)` invisible, `background: var(--today-ring)` empty). DevTools shows the property as defined but with the invalid-value indicator.
 - DECIDED: never re-declare an existing token with `var(--same-token, fallback)` to "set a default". Either pick a different variable name for the local layer, or assign the fallback value directly. Bit our demo CSS when the calendar shell re-declared `--demo-color-accent` on `.calendar-demo` to seed a default — clobbered the parent cascade. File context: [demos/shared/calendar/demo-styles.css](demos/shared/calendar/demo-styles.css).
 
-## demo-shared-aliases (`@demo/shared/*`)
-
-- OWNS: cross-demo import paths used by `demos/{vanilla,react,vue,angular}` and by `apps/docs` Astro components consuming the same shared data/types/styles under `demos/shared/<demo-name>/`.
-- WHERE: [demos/shared/resolve-aliases.ts](demos/shared/resolve-aliases.ts) (consumed by each demo's Vite config); [apps/docs/astro.config.mjs](apps/docs/astro.config.mjs) `vite.resolve.alias` block.
-- INVARIANT: bare alias values MUST point at a **directory**, not a specific `index.ts` file. Vite's resolver appends unmatched subpath tails to the alias `replacement` (Node-style). With `find: '@demo/shared/calendar'` → `replacement: '.../calendar/index.ts'`, a postcss-import of `@demo/shared/calendar/demo-styles.css` resolves to `.../calendar/index.ts/demo-styles.css` (ENOENT). Directory form lets bare specifiers go through default index resolution AND subpath imports work naturally.
-- DECIDED (May 2026): drop the dedicated per-file `@demo/shared/<name>/demo-styles.css` alias and the regex-anchored bare alias. One directory alias per demo covers both bare and subpath cases and matches the existing `employee-management` pattern. Verified with `bun nx run-many -t build -p demo-vanilla,demo-react,demo-vue,docs`.
-- RULED OUT: regex-anchored `new RegExp(\`^@demo/shared/${name}$\`)` to disambiguate prefix-match. Works for Vite arrays but Astro's alias map is object-keyed, and the directory pattern is simpler and uniform across both consumers.
-
-## demo-css-leak (Astro prod-bundle gotcha)
-
-- INVARIANT: a demo's CSS MUST scope any `tbw-grid …` grid-override selector under the demo's container class (e.g. `.calendar-demo tbw-grid .data-grid-row > .cell`). A **bare** `tbw-grid .data-grid-row > .cell { … }` is a global rule that matches EVERY grid on EVERY page.
-- WHY dev hides it: Astro **dev** only loads a component's CSS on routes that use that component, so the leak is invisible locally. Astro **production** bundles component CSS into shared `_astro/*.css` files that load on other pages too — so the leak only appears in the built/deployed site.
-- SYMPTOM (gh: missing cell borders on `/grid/core/` in prod, fine locally): the calendar demo's unscoped `tbw-grid .data-grid-row > .cell { border: 1px solid var(--cal-color-cell-border) }` won the cascade over the grid's own equal-specificity `border-bottom: var(--tbw-row-divider)` rule. `--cal-color-cell-border` is only defined on `.calendar-demo`, so on other pages it was undefined → the whole `border` declaration invalid → cells rendered `0px none`.
-- DECIDED (gh): scope all four `tbw-grid` selectors in [demos/shared/calendar/demo-styles.css](demos/shared/calendar/demo-styles.css) under `.calendar-demo`. The file header already claimed the styles were "scoped under `.calendar-demo`"; the border rules simply weren't. Verify via a **production** docs build + preview (dev won't reproduce): `bun nx build docs && bun nx preview docs` then inspect `.data-grid-row > .cell` border on a non-calendar page.
-- NOTE: bare `tbw-grid …` selectors that end in a **demo-specific class** (e.g. booking-logs `tbw-grid .cell:focus-within .bl-trace-cell-show`) are harmless — that class exists on no other page — so they need no scoping.
-
 ## style-injection
 
 - Grid styles: concatenated partials → `<style>` tag in shadow DOM (connectedCallback)
 - Custom/plugin styles: CSSStyleSheet via document.adoptedStyleSheets (survives DOM rebuilds)
 - Plugin styles registered via `grid.registerStyles(id, css)` → creates sheet → replaceSync → add to adopted
+- INVARIANT (#725): a grid's registered sheets are adopted ONLY while it is connected. `disconnectedCallback` un-adopts them but KEEPS `#customStyleSheets` (reconnect re-adopts, no duplicate); `unregisterStyles` filters the sheet out explicitly — `#updateAdoptedStyleSheets` classifies "own" sheets via the map, so deleting first then re-filtering wrote the removed sheet back. Gate: `integration/custom-styles.spec.ts`.
 - INVARIANT: plugin CSS is transformed **in isolation** (each plugin's own `?inline` build) and injected as a **standalone** adopted stylesheet. Any CSS lowering that depends on a companion `:root` rule (see lightningcss-light-dark below) breaks, because that root rule lives in a _different_ stylesheet.
+- INVARIANT (multi-version, PR #639): `rewriteTagSelectors` retargets `tbw-grid` to THIS bundle's tag only, but unscoped plugin rules (`.header-group-row`) style every bundle's DOM. A per-host reset must also select `[data-tbw-grid]` (stamped by every version, #339), e.g. `tbw-grid, [data-tbw-grid] { --tbw-column-window-offset: 0px }`.
 
 ## lightningcss-light-dark (build minifier gotcha)
 
@@ -98,6 +88,7 @@ related: [build-and-deploy, grid-core]
 - INVARIANT: every `:hover`-_reveal_ rule (opacity 0→1, display none→block, visibility hidden→visible) MUST have a sibling `@media (hover: none)` rule keeping the control visible. Hover _emphasis_ (colour/opacity change on an already-visible control) is exempt.
 - DECIDED (Jul 2026 #305): "hover-emphasis stays hover-only" exception — `header.css` `.sortable:hover > span[part~='sort-indicator']` and `.resize-handle:hover::before/::after` are emphasis-only (the indicator/handle are always rendered); they stay hover-only on fine pointers and are NOT wrapped in `@media (hover: hover)`. Coarse-pointer hit-target rules are in a separate `@media (pointer: coarse)` block.
 - Controls patched (coarse min-size + hover-none reveal where applicable): `.tbw-filter-btn` (filtering.css), `.tbw-visibility-handle` (visibility.css), `.dg-row-drag-handle` (row-drag-drop.css), `.resize-handle` + sort `span[part~='sort-indicator']` (header.css), `.tbw-tool-panel-resize` (shell.css), `.group-toggle` (grouping-rows.css), `.master-detail-toggle` (master-detail.css), `.tree-toggle` + `.tree-spacer` (tree.css — the spacer holds the toggle slot on leaf rows and MUST grow with it, or leaf rows misalign), `.pivot-toggle` (pivot.css), `.tbw-select-row-checkbox` + `.tbw-select-all-checkbox` (selection.css).
+- INVARIANT (#921): a relative selector (`> .x`) inside a nested `@media` block resolves against the NEAREST enclosing style rule, not the block it visually sits beside. Under bare `tbw-grid { @media … { > .cell … } }` it became `tbw-grid > .cell` (dead). Write the full path (`.header-row > .cell…`); gate: `header.spec.ts` flattens the coarse rule and `.matches()` the rendered indicator.
 
 ## touch-target-min-fine-pointer (#449, SC 2.5.8)
 
@@ -107,7 +98,7 @@ related: [build-and-deploy, grid-core]
   3. `min-width`/`min-height` on the box where 4px of width is affordable — `.tbw-filter-btn`, `.tbw-col-move-btn`;
   4. `<label>` wrapper, for **replaced elements that cannot take a pseudo-element** — `.tbw-checkbox-header` is a `<label>` so the whole 32px cell activates `.tbw-select-all-checkbox`;
   5. nothing, when the row/cell click already performs the action — `.tbw-select-row-checkbox` has no listener of its own.
-- INVARIANT (#449): a small target may overlap a LARGE one (icon inside a cell), never another small one. `.resize-handle` reaches 12px into the cell, so `header.css > .cell.resizable` carries `padding-inline-end: max(var(--tbw-cell-padding-h, 0.5em), calc(var(--tbw-touch-target-min, 24px) / 2))` (8px → 12px) to keep `.tbw-filter-btn` clear.
+- INVARIANT (#449): a small target may overlap a LARGE one (icon inside a cell), never another small one. `.resize-handle` reaches 12px into the cell, so `header.css > .cell.resizable` carries `padding-inline-end: max(var(--tbw-cell-padding-h, 0.5em), calc(var(--tbw-touch-target-min, 24px) / 2))` (8px → 12px) to keep `.tbw-filter-btn` clear. `.cell:last-child` insets the handle fully (`right: 0`), so BOTH `::before` (bar) and `::after` (body line) must be re-pinned `left:auto; right:0; transform:none` — re-pinning one offsets them by half the hit area (#597; gate: `cross-framework-visual.spec.ts` → `last column resize indicator…`).
 - INVARIANT (#449): `.tbw-tool-panel-resize` straddles the panel's docked edge (`left/right: calc(3px - var(--tbw-tool-panel-resize-overhang, 12px))`, width = overhang × 2) so it never covers panel controls. This needs `.tbw-tool-panel { overflow: clip; overflow-clip-margin: var(--tbw-tool-panel-resize-overhang, 12px) }` (was `hidden`) + `display:none` on `:not(.open)`, or the splitter hangs over the grid while closed.
 - INVARIANT (#449, Chromium): `overflow-clip-margin` silently DROPS a `calc()` value. `var()` works, a bare length works, `calc(var(--x)/2)` does not. Hence the separate `--tbw-tool-panel-resize-overhang` token rather than deriving it from `--tbw-touch-target-min`.
 - INVARIANT (#449): the visible 6px splitter bar moved to `::before` (the element itself is now the 24px hit area) — inset from the outer side by `calc(var(--tbw-tool-panel-resize-overhang, 12px) - 3px)`.

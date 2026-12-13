@@ -6,6 +6,7 @@
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+import type { RowMoveQuery, RowMoveStep } from '../shared/row-move';
 import type {
   DefaultExpandedValue,
   GroupDefinition,
@@ -173,8 +174,15 @@ interface GroupNode {
   value: any;
   depth: number;
   rows: any[];
+  /** Rows whose group path ends at this node (rendered ahead of its child groups). */
+  ownRows: any[];
   children: Map<string, GroupNode>;
   parent?: GroupNode;
+}
+
+/** `true` when a `groupOn` result places the row in no group (`null`, `false`, `[]`). */
+function isUngroupedPath(path: unknown): boolean {
+  return path == null || path === false || (Array.isArray(path) && path.length === 0);
 }
 
 interface BuildGroupingArgs {
@@ -218,7 +226,15 @@ export function buildGroupedRowModel({
     return [];
   }
 
-  const root: GroupNode = { key: '__root__', path: [], value: null, depth: -1, rows: [], children: new Map() };
+  const root: GroupNode = {
+    key: '__root__',
+    path: [],
+    value: null,
+    depth: -1,
+    rows: [],
+    ownRows: [],
+    children: new Map(),
+  };
 
   for (const path of config.emptyGroups?.(context) ?? []) {
     if (!path.length || path.some((segment) => typeof segment !== 'string' || segment === '__ungrouped__')) {
@@ -231,7 +247,7 @@ export function buildGroupedRowModel({
       if (!node) {
         const segments = [...parent.path, value];
         const key = scope === undefined ? segments.join('||') : JSON.stringify([scope, segments]);
-        node = { key, path: segments, value, depth, rows: [], children: new Map(), parent };
+        node = { key, path: segments, value, depth, rows: [], ownRows: [], children: new Map(), parent };
         parent.children.set(value, node);
         keyPaths?.set(JSON.stringify(segments), segments);
         if (scope !== undefined) nestedParents?.set(key, { scope, parent: parent === root ? null : parent.key });
@@ -243,34 +259,42 @@ export function buildGroupedRowModel({
   // Build tree structure — push each row into every ancestor along the path
   // so that each group's `rows` array contains ALL data rows in its subtree.
   // This is required for correct counts and aggregations on multi-level groups.
+  // The node where the path ends also records the row in `ownRows`; ungrouped
+  // rows end at the root and render without a group header.
   rows.forEach((r) => {
-    let path: any = groupOn(r, context);
-    if (path == null || path === false) path = ['__ungrouped__'];
-    else if (!Array.isArray(path)) path = [path];
+    const raw: any = groupOn(r, context);
+    const path: any[] = isUngroupedPath(raw) ? [] : Array.isArray(raw) ? raw : [raw];
 
     let parent = root;
     path.forEach((rawVal: any, depthIdx: number) => {
       const seg = rawVal == null ? '∅' : String(rawVal);
       let node = parent.children.get(seg);
       if (!node) {
-        const path = [...parent.path, seg];
+        const nodePath = [...parent.path, seg];
         const composite =
-          scope === undefined ? (parent === root ? seg : parent.key + '||' + seg) : JSON.stringify([scope, path]);
-        node = { key: composite, path, value: rawVal, depth: depthIdx, rows: [], children: new Map(), parent };
-        keyPaths?.set(JSON.stringify(path), path);
+          scope === undefined ? (parent === root ? seg : parent.key + '||' + seg) : JSON.stringify([scope, nodePath]);
+        node = {
+          key: composite,
+          path: nodePath,
+          value: rawVal,
+          depth: depthIdx,
+          rows: [],
+          ownRows: [],
+          children: new Map(),
+          parent,
+        };
+        keyPaths?.set(JSON.stringify(nodePath), nodePath);
         parent.children.set(seg, node);
         if (scope !== undefined) nestedParents?.set(composite, { scope, parent: parent === root ? null : parent.key });
       }
       node.rows.push(r);
       parent = node;
     });
+    parent.ownRows.push(r);
   });
 
   // All ungrouped? treat as no grouping
-  if (root.children.size === 1 && root.children.has('__ungrouped__')) {
-    const only = root.children.get('__ungrouped__')!;
-    if (only.rows.length === rows.length) return [];
-  }
+  if (root.children.size === 0) return [];
 
   // Pre-build row→index map for O(1) lookups (avoids O(n²) from rows.indexOf)
   const rowIndexMap = new Map<any, number>();
@@ -315,12 +339,14 @@ export function buildGroupedRowModel({
 
   // Flatten tree to array
   const flat: RenderRow[] = [];
+  // A node's own rows come BEFORE its child groups: consumers (`#nest`) attach a
+  // data row to the most recently opened group, so rows emitted after a child
+  // group would land inside it.
+  const emitChildren = (node: GroupNode) => {
+    for (const r of node.ownRows) flat.push({ kind: 'data', row: r, rowIndex: rowIndexMap.get(r) ?? -1 });
+    if (node.children.size) for (const c of sortedChildren(node)) visit(c);
+  };
   const visit = (node: GroupNode) => {
-    if (node === root) {
-      for (const c of sortedChildren(node)) visit(c);
-      return;
-    }
-
     const isExpanded = fixed || effectiveExpanded.has(node.key);
     flat.push({
       kind: 'group',
@@ -331,27 +357,76 @@ export function buildGroupedRowModel({
       expanded: isExpanded,
       ...(fixed ? { collapsible: false } : {}),
     });
-
-    if (isExpanded) {
-      if (node.children.size) {
-        for (const c of sortedChildren(node)) visit(c);
-      } else {
-        node.rows.forEach((r) => flat.push({ kind: 'data', row: r, rowIndex: rowIndexMap.get(r) ?? -1 }));
-      }
-    }
+    if (isExpanded) emitChildren(node);
   };
-  visit(root);
+  emitChildren(root);
 
   return flat;
+}
+
+const MAX_GROUP_FIELD_DISAMBIGUATION_ROWS = 8;
+
+/**
+ * Find the first row that produces a group path.
+ */
+function findGroupSample(
+  rows: any[],
+  groupOn: NonNullable<GroupingRowsConfig['groupOn']>,
+  context: GroupOnContext,
+): { row: any; path: unknown[]; index: number } | undefined {
+  for (let index = 0; index < rows.length; index++) {
+    const path = groupOn(rows[index], context);
+    if (!isUngroupedPath(path)) {
+      return {
+        row: rows[index],
+        path: Array.isArray(path) ? path : [path],
+        index,
+      };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Narrow ambiguous grouped fields across up to eight following sibling rows.
+ */
+// fallow-ignore-next-line complexity -- sparse grouped paths require incremental candidate narrowing by depth
+function resolveAmbiguousFields(
+  rows: any[],
+  startIndex: number,
+  groupOn: NonNullable<GroupingRowsConfig['groupOn']>,
+  context: GroupOnContext,
+  ambiguousFieldsByDepth: Map<number, string[]>,
+): Map<number, string> {
+  const resolvedFields = new Map<number, string>();
+  const endIndex = Math.min(rows.length, startIndex + MAX_GROUP_FIELD_DISAMBIGUATION_ROWS + 1);
+  for (let index = startIndex + 1; index < endIndex; index++) {
+    const path = groupOn(rows[index], context);
+    if (isUngroupedPath(path)) continue;
+
+    const groupPath = Array.isArray(path) ? path : [path];
+    for (const [depth, fields] of ambiguousFieldsByDepth) {
+      if (depth >= groupPath.length) continue;
+      const matchingFields = fields.filter((field) => rows[index][field] === groupPath[depth]);
+      if (matchingFields.length === 0) ambiguousFieldsByDepth.delete(depth);
+      else ambiguousFieldsByDepth.set(depth, matchingFields);
+    }
+
+    if (ambiguousFieldsByDepth.size === 0) break;
+  }
+
+  for (const [depth, fields] of ambiguousFieldsByDepth) {
+    if (fields.length === 1) resolvedFields.set(depth, fields[0]);
+  }
+
+  return resolvedFields;
 }
 
 /**
  * Discover which column field produces the group value at each depth level.
  *
- * Samples the first grouped row's `groupOn` output to get the group path, then checks
- * which column fields produce matching values for that row. This mapping allows
- * the plugin to apply user-invoked column sort directions to the correct group
- * depth levels.
+ * Maps each depth to a unique matching column field. When the first grouped row has
+ * a value collision, later grouped rows with that depth disambiguate the fields.
  *
  * @param context - Passed to `groupOn` (default: the root list).
  * @returns Map from depth index to column field name, or empty map if unmappable
@@ -362,29 +437,51 @@ export function resolveGroupFields(
   columnFields: string[],
   context: GroupOnContext = ROOT_CONTEXT,
 ): Map<number, string> {
-  const depthToField = new Map<number, string>();
-  let sampleRow: any;
-  let path: any = null;
-  for (const row of rows) {
-    path = groupOn(row, context);
-    if (path != null && path !== false) {
-      sampleRow = row;
-      break;
-    }
-  }
-  if (sampleRow === undefined) return depthToField;
-  if (!Array.isArray(path)) path = [path];
+  return resolveGroupFieldsForSort(rows, groupOn, columnFields, context).groupedFields;
+}
 
-  for (let depth = 0; depth < path.length; depth++) {
-    const groupValue = path[depth];
-    for (const field of columnFields) {
-      if (sampleRow[field] === groupValue) {
-        depthToField.set(depth, field);
-        break;
-      }
+/**
+ * Resolve strict group fields and sort-only fields disambiguated by active sort columns.
+ */
+export function resolveGroupFieldsForSort(
+  rows: any[],
+  groupOn: NonNullable<GroupingRowsConfig['groupOn']>,
+  columnFields: string[],
+  context: GroupOnContext = ROOT_CONTEXT,
+  preferredSortFields: readonly string[] = [],
+): { groupedFields: Map<number, string>; sortFields: Map<number, string> } {
+  const depthToField = new Map<number, string>();
+  const sample = findGroupSample(rows, groupOn, context);
+  if (!sample) return { groupedFields: depthToField, sortFields: new Map() };
+
+  const matchingFieldsByDepth = sample.path.map((groupValue) =>
+    columnFields.filter((field) => sample.row[field] === groupValue),
+  );
+  const ambiguousFieldsByDepth = new Map<number, string[]>();
+  for (let depth = 0; depth < matchingFieldsByDepth.length; depth++) {
+    const fields = matchingFieldsByDepth[depth];
+    if (fields.length === 1) depthToField.set(depth, fields[0]);
+    else if (fields.length > 1) ambiguousFieldsByDepth.set(depth, fields);
+  }
+
+  if (ambiguousFieldsByDepth.size > 0) {
+    for (const [depth, field] of resolveAmbiguousFields(rows, sample.index, groupOn, context, ambiguousFieldsByDepth)) {
+      depthToField.set(depth, field);
     }
   }
-  return depthToField;
+
+  const sortDepthToField = new Map(depthToField);
+  const preferred = new Set(preferredSortFields);
+  for (const [depth, fields] of ambiguousFieldsByDepth) {
+    if (fields.length > 1) {
+      const matches = fields.filter((field) => preferred.has(field));
+      if (matches.length === 1) sortDepthToField.set(depth, matches[0]);
+    }
+  }
+
+  const sortByDepth = (fields: Map<number, string>) =>
+    new Map([...fields].sort(([leftDepth], [rightDepth]) => leftDepth - rightDepth));
+  return { groupedFields: sortByDepth(depthToField), sortFields: sortByDepth(sortDepthToField) };
 }
 
 /**
@@ -636,6 +733,26 @@ export function collectGroupKeys(groups: GroupDefinition[]): string[] {
   return keys;
 }
 
+/** Clear cached child state for a replaced ServerSide root-block range. */
+export function clearReplacedServerGroupBlock(
+  nodeGroups: (GroupDefinition | undefined)[],
+  groups: GroupDefinition[],
+  replacement: { startNode: number; endNode: number },
+  caches: readonly [Map<string, unknown[]>, Map<string, AbortController>, Set<string>, Set<string>],
+): void {
+  const [groupRowsMap, groupLoads, loadingGroups, requestedKeys] = caches;
+  const previous = nodeGroups.slice(replacement.startNode, replacement.endNode).filter((group) => group != null);
+  const affectedKeys = new Set([...collectGroupKeys(previous), ...collectGroupKeys(groups)]);
+  for (let index = replacement.startNode; index < replacement.endNode; index++) delete nodeGroups[index];
+  for (const key of affectedKeys) {
+    groupRowsMap.delete(key);
+    groupLoads.get(key)?.abort();
+    groupLoads.delete(key);
+    loadingGroups.delete(key);
+    requestedKeys.delete(key);
+  }
+}
+
 /** Find a group definition by key anywhere in a pre-defined group tree. */
 export function findGroupDefinition(groups: GroupDefinition[], key: string): GroupDefinition | undefined {
   for (const g of groups) {
@@ -712,6 +829,74 @@ export function interleaveRootNodes(
     roots.push(node);
   }
   return roots;
+}
+
+const isGroupHeader = (row: unknown) => (row as { __isGroupRow?: boolean } | null)?.__isGroupRow === true;
+
+/**
+ * GroupingRows' answer to the row-move queries: group header rows never move
+ * (`canMoveRow`), and since grouping re-buckets rows by value, a move can't
+ * carry a row into another group (`rows:resolve-move`, #663). `false` = veto.
+ * Only a header ABOVE the moved row's level (`levelOf`, the hierarchy level)
+ * separates its group: headers grouping a sibling's tree children are deeper.
+ */
+export function vetoRowMove(
+  query: { type: string; context: unknown },
+  rows: readonly unknown[],
+  levelOf: (row: unknown) => number | undefined,
+): false | undefined {
+  if (query.type === 'canMoveRow') return isGroupHeader(query.context) ? false : undefined;
+  const move = query.context as RowMoveQuery;
+  if (move.op !== 'move') return undefined;
+  const own = levelOf(rows[move.fromIndex]);
+  if (move.step !== undefined && own !== undefined) return vetoStep(rows, move.fromIndex, move.step, own, levelOf);
+  // `<=`: a header at the row's own level is a sub-group of the row's parent (its own rows render
+  // ahead of its sub-groups, #783), so crossing it would re-bucket the row too.
+  for (let i = Math.min(move.fromIndex, move.toIndex); i <= Math.max(move.fromIndex, move.toIndex); i++) {
+    if (isGroupHeader(rows[i]) && (levelOf(rows[i]) ?? 0) <= (own ?? Infinity)) return false;
+  }
+  return undefined;
+}
+
+/**
+ * A keyboard/menu `step` lands next to a SIBLING (Tree), past the row's own
+ * descendants. Group headers can split a sibling list (roots, or one parent's
+ * children), and group depths can differ, so levels alone don't identify
+ * siblings. Find the parent — the nearest data row above that is shallower
+ * than every header passed (none for a root: level 0) — then walk: leaving the
+ * parent's subtree ends the list (no veto); another group's header or member
+ * inside it vetoes the move.
+ */
+function vetoStep(
+  rows: readonly unknown[],
+  from: number,
+  step: RowMoveStep,
+  own: number,
+  levelOf: (row: unknown) => number | undefined,
+): false | undefined {
+  let parent = 0;
+  for (let i = from - 1, top = own; i >= 0; i--) {
+    const level = levelOf(rows[i]) ?? Infinity;
+    if (isGroupHeader(rows[i])) top = Math.min(top, level);
+    else if (level < top) {
+      parent = level;
+      break;
+    }
+  }
+  const dir = step === -1 || step === 'first' ? -1 : 1;
+  let crossed = Infinity; // walking up: shallowest header of the row's own group chain
+  for (let i = from + dir; i >= 0 && i < rows.length; i += dir) {
+    const level = levelOf(rows[i]) ?? Infinity;
+    if (level <= parent) return undefined;
+    if (!isGroupHeader(rows[i])) {
+      if (crossed < Infinity) return false;
+      if (level <= own && typeof step === 'number') return undefined;
+    } else if (level <= own) {
+      if (dir > 0 || level >= crossed) return false;
+      crossed = level;
+    }
+  }
+  return undefined;
 }
 
 /** Index-aligned with `rows`: node index of the root each rendered row belongs to, plus the root count. */

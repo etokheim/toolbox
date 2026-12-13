@@ -1,4 +1,3 @@
-import type { ToolPanelDefinition } from '../plugins/shell/types';
 import type { AggregatorRef } from './internal/aggregators';
 import type { RenderPhase } from './internal/render-scheduler';
 import type { RowPosition, ScrollMapping } from './internal/virtualization';
@@ -160,46 +159,6 @@ export interface PublicGrid<T = any> {
    * Call this after dynamically adding/removing tool panels or toolbar buttons.
    */
   refreshShellHeader?(): void;
-  /**
-   * Register a custom tool panel in the sidebar.
-   *
-   * @example
-   * ```typescript
-   * grid.registerToolPanel({
-   *   id: 'analytics',
-   *   title: 'Analytics',
-   *   icon: '📊',
-   *   render: (container) => {
-   *     container.innerHTML = '<div>Charts here...</div>';
-   *   }
-   * });
-   * ```
-   */
-  registerToolPanel?(panel: ToolPanelDefinition): void;
-  /**
-   * Unregister a previously registered tool panel.
-   */
-  unregisterToolPanel?(panelId: string): void;
-  /**
-   * Open the tool panel sidebar.
-   * @param panelId - Optional ID of the section to expand on open. Takes precedence
-   *   over `shell.toolPanel.defaultOpen`. Falls back to default behavior with a
-   *   warning if the ID is not registered.
-   */
-  openToolPanel?(panelId?: string): void;
-  /**
-   * Close the tool panel sidebar.
-   */
-  closeToolPanel?(): void;
-  /**
-   * Toggle the tool panel sidebar open or closed.
-   */
-  toggleToolPanel?(): void;
-  /**
-   * Toggle an accordion section expanded or collapsed within the tool panel.
-   * @param sectionId - The ID of the section to toggle
-   */
-  toggleToolPanelSection?(sectionId: string): void;
 
   // State Persistence API
   /**
@@ -457,13 +416,16 @@ export interface InternalGrid<T = any> extends PublicGrid<T>, GridConfig<T> {
   querySelectorAll<E extends Element = Element>(selectors: string): NodeListOf<E>;
   _rows: T[];
   _columns: ColumnInternal<T>[];
-  /** Visible columns only (excludes hidden). Use for rendering. */
+  /** Rendered columns: visible (excludes hidden), narrowed by any column windowing (e.g. ColumnVirtualization). Use for rendering. */
   _visibleColumns: ColumnInternal<T>[];
   _headerRowEl: HTMLElement;
   _bodyEl: HTMLElement;
   _rowPool: RowElementInternal[];
   _resizeController: ResizeController;
+  /** Request a column-phase header rebuild. @internal */
+  requestColumnsRender(): void;
   _sortState: { field: string; direction: 1 | -1 } | null;
+  sort(field: string | null, direction?: 'asc' | 'desc'): void;
   /** Original unfiltered/unprocessed rows. @internal */
   sourceRows: T[];
   /** Queued replacements used to guard history ownership and clear callbacks. @internal */
@@ -472,35 +434,60 @@ export interface InternalGrid<T = any> extends PublicGrid<T>, GridConfig<T> {
   _invalidateRowContent(row: T): void;
   /** Framework adapter instance (set by Grid directives). @internal */
   __frameworkAdapter?: FrameworkAdapter;
-  __originalOrder: T[];
+  /** Accessor cache revision for the last valid direct built-in sort. @internal */
+  __sortEpoch?: number;
   __rowRenderEpoch: number;
+  /** Latest window-only epoch; definition changes advance the render epoch past it. */
+  __windowEpoch?: number;
   __didInitialAutoSize?: boolean;
   __lightDomColumnsCache?: ColumnInternal[];
   __originalColumnNodes?: HTMLElement[];
-  /** Cell display value cache. @internal */
-  __cellDisplayCache?: Map<number, string[]>;
-  /** Cache epoch for cell display values. @internal */
-  __cellCacheEpoch?: number;
+  /** Content invalidation awaiting a row render, independent of column-window epochs. @internal */
+  __cellsDirty?: boolean;
   /** Cached header row count for virtualization. @internal */
   __cachedHeaderRowCount?: number;
   /** Cached flag for whether grid has special columns (custom renderers, etc.). @internal */
   __hasSpecialColumns?: boolean;
   /** Cached flag for whether any plugin has renderRow hooks. @internal */
   __hasRenderRowPlugins?: boolean;
-  /** @internal Access the plugin manager's cached state. */
+  /** @internal Access the plugin manager (hook dispatch, cached state). */
   _pluginManager?: {
     _hasRowStructurePlugins: boolean;
     /** Emit an event on the plugin event bus (does not dispatch a DOM event). */
-    emitPluginEvent?: <D>(eventType: string, detail: D) => void;
+    emitPluginEvent<D>(eventType: string, detail: D): void;
     /** Let plugins contribute to the effective config during merge (mutates in place). */
     processConfig?(config: GridConfig): void;
     /** Whether any attached plugin implements `getRowHeight()`. */
     hasRowHeightPlugin?(): boolean;
+    /** Plugin row height override for a row (first defined answer wins). */
+    getRowHeight(row: unknown, index: number): number | undefined;
+    /** Let plugins extend the virtual window start backwards. */
+    adjustVirtualStart(start: number, scrollTop: number, rowHeight: number): number;
+    /** Dispatch keydown to plugins; `true` when a plugin handled it. */
+    onKeyDown(event: KeyboardEvent): boolean;
+    /** Cell drag dispatch; `onCellMouseDown` returns `true` when a plugin started a drag. */
+    onCellMouseDown(event: CellMouseEvent): boolean;
+    onCellMouseMove(event: CellMouseEvent): boolean;
+    onCellMouseUp(event: CellMouseEvent): boolean;
+    /** Per-cell / per-row render hooks (render hot path — gate on the `hasAfter*Hook()` flags). */
+    afterCellRender(context: AfterCellRenderContext): void;
+    hasAfterCellRenderHook(): boolean;
+    afterRowRender(context: AfterRowRenderContext): void;
+    hasAfterRowRenderHook(): boolean;
+    /** Scroll-boundary offsets plugins paint over the scroll area (pinned columns, sticky rows). */
+    getHorizontalScrollOffsets(
+      rowEl?: HTMLElement,
+      focusedCell?: HTMLElement,
+    ): { left: number; right: number; skipScroll?: boolean };
+    getVerticalScrollOffsets(focusedRowIndex?: number): { top: number; bottom: number; skipScroll?: boolean };
   };
   _gridTemplate: string;
   _virtualization: VirtualState;
   _focusRow: number;
+  /** Focused column: an index into `_visibleColumns`; `-1` while column windowing has it scrolled out of view. */
   _focusCol: number;
+  /** Focus a column (object, or field), scrolling it into a column window first (#633). @internal */
+  _focusColumn?(column: string | ColumnConfig<T>): void;
   /** Currently active edit row index. Injected by EditingPlugin. @internal */
   _activeEditRows?: number;
   /** Exact source substitution retained by Editing until the next row-model build. @internal */
@@ -554,29 +541,6 @@ export interface InternalGrid<T = any> extends PublicGrid<T>, GridConfig<T> {
   _dispatchRowClick?: (event: MouseEvent, rowIndex: number, row: any, rowEl: HTMLElement) => boolean;
   /** Dispatch header click to plugin system, returns true if handled */
   _dispatchHeaderClick?: (event: MouseEvent | KeyboardEvent, col: ColumnConfig, headerEl: HTMLElement) => boolean;
-  /** Dispatch keydown to plugin system, returns true if handled */
-  _dispatchKeyDown?: (event: KeyboardEvent) => boolean;
-  /** Dispatch cell mouse events for drag operations. Returns true if any plugin started a drag. */
-  _dispatchCellMouseDown?: (event: CellMouseEvent) => boolean;
-  /** Dispatch cell mouse move during drag. */
-  _dispatchCellMouseMove?: (event: CellMouseEvent) => void;
-  /** Dispatch cell mouse up to end drag. */
-  _dispatchCellMouseUp?: (event: CellMouseEvent) => void;
-  /** Call afterCellRender hook on all plugins. Called from rows.ts after each cell is rendered. @internal */
-  _afterCellRender?: (context: AfterCellRenderContext<T>) => void;
-  /** Check if any plugin has registered an afterCellRender hook. Used to skip hook call for performance. @internal */
-  _hasAfterCellRenderHook?: () => boolean;
-  /** Call afterRowRender hook on all plugins. Called from rows.ts after each row is rendered. @internal */
-  _afterRowRender?: (context: AfterRowRenderContext<T>) => void;
-  /** Check if any plugin has registered an afterRowRender hook. Used to skip hook call for performance. @internal */
-  _hasAfterRowRenderHook?: () => boolean;
-  /** Get horizontal scroll boundary offsets from plugins */
-  _getHorizontalScrollOffsets?: (
-    rowEl?: HTMLElement,
-    focusedCell?: HTMLElement,
-  ) => { left: number; right: number; skipScroll?: boolean };
-  /** Get vertical scroll boundary offsets from plugins that overlay the rows viewport */
-  _getVerticalScrollOffsets?: (focusedRowIndex?: number) => { top: number; bottom: number; skipScroll?: boolean };
   /** Request emission of column-state-change event (debounced) */
   requestStateChange?: () => void;
 
@@ -584,14 +548,15 @@ export interface InternalGrid<T = any> extends PublicGrid<T>, GridConfig<T> {
   /** @internal Clear the cached _visibleColumns array so the next read recomputes from _columns. */
   _invalidateVisibleColumnsCache(): void;
   /** @internal */ _renderVisibleRows(start: number, end: number, epoch?: number): void;
-  /** @internal */ _updateAriaCounts(totalRows: number, totalCols: number): void;
-  /** @internal */ _requestSchedulerPhase(phase: RenderPhase, source: string): void;
+  /** @internal */ _updateAriaCounts(totalRows: number): void;
+  /** @internal 1-based `aria-colindex` per rendered column; unset when unwindowed (#642). */
+  _ariaColIndex?: number[];
+  /** @internal */ _requestSchedulerPhase(phase: RenderPhase, source?: string): void;
   /** @internal */ _rebuildRowIdMap(): void;
+  /** @internal Record `_rows` as the row model of the current inputs (#710); `sortOnly` for direct sorts. */
+  _markRowModelCurrent?(sortOnly?: boolean): void;
   /** @internal */ _emitDataChange(): void;
-  /** @internal */ _getPluginRowHeight(row: T, index: number): number | undefined;
-  /** @internal */ _adjustPluginVirtualStart(start: number, scrollTop: number, rowHeight: number): number | undefined;
   /** @internal */ _afterPluginRender(): void;
-  /** @internal */ _emitPluginEvent(event: string, detail: unknown): void;
   /**
    * Dispatch a synchronous query to all plugins that declare it, collecting
    * their responses. Used by core row mutations to let data plugins (e.g.
@@ -606,7 +571,10 @@ export interface InternalGrid<T = any> extends PublicGrid<T>, GridConfig<T> {
   /** @internal */ _schedulerProcessColumns(): void;
   /** @internal */ _schedulerProcessRows(): void;
   /** @internal */ _schedulerRenderHeader(): void;
+  /** @internal */ _schedulerRequestHeader(): void;
   /** @internal */ _schedulerUpdateTemplate(): void;
+  /** @internal Re-window the rendered columns without the COLUMNS pipeline (see `RenderScheduler.requestWindow`). */
+  _schedulerRewindow(): void;
   /** @internal */ _schedulerAfterRender(): void;
   /** @internal */ readonly _schedulerIsConnected: boolean;
 
@@ -970,7 +938,8 @@ export interface BaseColumnConfig<TRow = any, TValue = any, TField extends strin
    *
    * Sets the column's initial position in the grid declaratively. When `order` is set,
    * the column is repositioned at that index among the initial column array, _before_
-   * any saved column state is applied.
+   * any saved column state is applied. Columns sharing an `order` value keep their
+   * declaration order, starting at that index.
    *
    * **Precedence** (low → high):
    * ```
@@ -981,6 +950,11 @@ export interface BaseColumnConfig<TRow = any, TValue = any, TField extends strin
    * If the user supplies saved column state (`gridConfig.columnState`, `applyColumnState()`,
    * or runtime reorder via drag), that state **wins**. Use `resetColumnOrder()` to return
    * to the `order`-influenced initial order.
+   *
+   * Ordinary write-backs, such as reading `grid.columns` and assigning it back (as pinning does),
+   * keep runtime position; `order` is re-applied only when its value changed. The exception is
+   * `columnInference: 'merge'` with row data available: inference rebuilds columns in data-key
+   * order and re-applies `order` even when unchanged, which can override a runtime reorder.
    *
    * @example
    * ```typescript
@@ -1019,7 +993,7 @@ export interface BaseColumnConfig<TRow = any, TValue = any, TField extends strin
    * The accessor is the *default* value source — per-column escape hatches
    * (`sortComparator`, `filterValue`) still take precedence when set.
    *
-   * Results are memoized per `(row identity, column field)` so accessors are
+   * Results are memoized per row and column definition so accessors are
    * free to be "slow but correct" (e.g. `array.find(...)`). Immutable row
    * updates auto-invalidate; in-place mutations are invalidated by the grid's
    * edit / transaction paths.
@@ -1101,6 +1075,9 @@ export interface BaseColumnConfig<TRow = any, TValue = any, TField extends strin
    * - **Export** (CSV / JSON / Excel) — skipped by `ExportPlugin`
    * - **Range / row selection** — clicks land on the column but selection ignores it
    * - **Filter UI** — no filter button rendered, no filter model entry
+   * - **Plugin-property validation** — plugin-owned properties (e.g. `pinned`) on a
+   *   utility column do not throw `TBW001` when the owning plugin is absent; the
+   *   property is simply ignored
    *
    * The column is still rendered in the grid and still receives `cellRenderer` /
    * `viewRenderer` / `headerRenderer` callbacks — it is "hidden from the system,
@@ -1866,7 +1843,10 @@ export interface FrameworkAdapter {
    * @param type - The column type (e.g., 'date', 'currency', 'country')
    * @param gridEl - The owning `<tbw-grid>` element. Helps adapters resolve
    *   the correct context provider in multi-grid scenarios.
-   * @returns Type defaults for renderer/editor, or undefined if not registered
+   * @returns Type defaults, or undefined if not registered. `renderer`, `format`,
+   *   `editor` and `editorParams` are resolved from the adapter on each use; every
+   *   other key (`width`, `cellClass`, …) is copied onto matching columns at config
+   *   merge, below the column's own value and `gridConfig.typeDefaults`.
    */
   getTypeDefault?<TRow = unknown>(type: string, gridEl?: HTMLElement): TypeDefault<TRow> | undefined;
 
@@ -1881,9 +1861,12 @@ export interface FrameworkAdapter {
    * Must be **idempotent** — already-processed configs must pass through safely.
    *
    * @param config - The raw grid config (may contain framework-specific values)
+   * @param gridEl - The owning `<tbw-grid>` element. Lets adapters bind renderers whose
+   *   output is attached outside the grid (e.g. filter panels in `document.body`) to the
+   *   right context provider in multi-grid scenarios.
    * @returns Processed config with DOM-returning functions
    */
-  processConfig?<TRow = unknown>(config: GridConfig<TRow>): GridConfig<TRow>;
+  processConfig?<TRow = unknown>(config: GridConfig<TRow>, gridEl?: HTMLElement): GridConfig<TRow>;
 
   /**
    * Called when a cell's content is about to be wiped (e.g., when exiting edit mode,
@@ -2007,6 +1990,10 @@ export interface ColumnInternal<T = any> extends ColumnConfig<T> {
   __renderedWidth?: number;
   /** Original configured width (for reset on double-click) */
   __originalWidth?: number;
+  /** The `order` this runtime column was already placed by; `applyInitialOrder` skips it while unchanged (#629). */
+  __placedOrder?: number;
+  /** The `order` applied to a newly supplied source definition in the current merge. */
+  __freshOrder?: number;
   __viewTemplate?: HTMLElement;
   __editorTemplate?: HTMLElement;
   __headerTemplate?: HTMLElement;
@@ -2036,6 +2023,8 @@ export interface RowElementInternal extends HTMLElement {
   __epoch?: number;
   /** Reference to the row data object for change detection */
   __rowDataRef?: unknown;
+  /** Exact inline --tbw-row-height value written by core */
+  __rowHeightOverride?: string;
   /** Count of cells currently in edit mode */
   __editingCellCount?: number;
   /** Flag indicating this is a custom-rendered row (group row, etc.) */
@@ -2048,15 +2037,6 @@ export interface RowElementInternal extends HTMLElement {
   __hasCellLoading?: boolean;
   /** Last `aria-rowindex` value written, so unchanged rows skip the attribute mutation */
   __ariaRowIndex?: number;
-}
-
-/**
- * Type-safe access to element.part API (DOMTokenList-like).
- * Used for CSS ::part styling support.
- * @internal
- */
-export interface ElementWithPart {
-  part?: DOMTokenList;
 }
 
 /**
@@ -2729,12 +2709,13 @@ export type GridLocale = Record<string, string>;
  *
  * Handed to renderer callbacks (e.g. `FilterPanelParams.t`) so custom UI
  * can be localized through the same {@link GridConfig.locale} map as the
- * built-in chrome.
+ * built-in chrome. The optional `params` (since 3.13.0) fill `{name}` tokens
+ * in the resolved text, e.g. `t('filter.showOnly', 'Show only "{value}"', { value })`.
  *
  * @group Configuration
  * @since 3.5.0
  */
-export type Translate = (key: string, fallback: string) => string;
+export type Translate = (key: string, fallback: string, params?: Record<string, string>) => string;
 
 // #endregion
 
@@ -2892,8 +2873,8 @@ export interface GridConfig<TRow = any, TField extends string = ColumnFieldKey<T
    *
    * **Variable Row Heights**: When a function is provided, the grid enables variable height
    * virtualization. Heights are measured on first render and cached by row identity.
-   * The function is never called for plugin loading placeholders (ServerSide rows whose
-   * block has not loaded); they use the default row height.
+   * The function is never called for plugin-synthesized rows (such as group, pivot, or loading
+   * rows); these use a plugin height, DOM measurement, or default estimate instead.
    *
    * Replacing the configured number or callback preserves the top visible occurrence and
    * its intra-row offset, clamped to the new row and scroll range. Newer scrolling,
@@ -3029,6 +3010,16 @@ export interface GridConfig<TRow = any, TField extends string = ColumnFieldKey<T
    * - `columns`: Column configurations (for accessing sortComparator)
    *
    * Return the sorted array (sync) or a Promise that resolves to it (async).
+   *
+   * **Async handlers commit on success.** While a request is in flight the header cell is marked
+   * `aria-busy`; the sort indicator, `sortModel`, column state and `sort-change` change only when
+   * the latest request resolves. A newer sort or `grid.sort(null)` supersedes it. If it rejects,
+   * the previous sort stays and the grid logs `TBW065`. The resolved array is used as an
+   * **ordering** of the grid's own rows — matched by identity, else by row ID — so rows never
+   * appear or vanish; rows it does not contain go last. Later rebuilds (new `rows`, filters)
+   * reapply that order without calling the handler again. An async `initialSort` or restored
+   * column state keeps the previous sort (none on first load) until its request succeeds. The
+   * handler must not sort or clear the grid itself (e.g. call `grid.sort()`) before it returns.
    *
    * @example
    * ```ts
@@ -3462,7 +3453,8 @@ export interface SortState {
  * @param rows - Current row array to sort
  * @param sortState - Sort field and direction
  * @param columns - Column configurations (for accessing sortComparator)
- * @returns Sorted array (sync) or Promise resolving to sorted array (async)
+ * @returns Sorted array (sync) or Promise resolving to sorted array (async). An async result is
+ * applied as an ordering of the grid's own rows once it resolves; see {@link GridConfig.sortHandler}.
  *
  * @example
  * ```typescript
@@ -4089,18 +4081,39 @@ export interface GridIcons {
   sortDesc?: IconValue;
   /** Sort neutral/unsorted indicator. Default: '⇅' */
   sortNone?: IconValue;
-  /** Submenu arrow for context menus. Default: '▶' */
+  /**
+   * Submenu arrow for context menus. Default: the `expand` icon ('▶'), so one chevron override
+   * applies to both. Only rendered by the ContextMenu plugin.
+   */
   submenuArrow?: IconValue;
-  /** Drag handle icon for reordering. Default: '⋮⋮' */
+  /** Drag handle icon for reordering. Default: '⋮⋮'. Only rendered by the RowDragDrop and Visibility plugins. */
   dragHandle?: IconValue;
-  /** Tool panel toggle icon in toolbar. Default: '☰' */
+  /** Tool panel toggle icon in toolbar. Default: '☰'. Only rendered by the Shell plugin. */
   toolPanel?: IconValue;
-  /** Filter icon in column headers. Default: SVG funnel icon */
+  /** Filter icon in column headers. Default: SVG funnel icon. Only rendered by the Filtering plugin. */
   filter?: IconValue;
-  /** Filter icon when filter is active. Default: same as filter with accent color */
+  /** Filter icon when filter is active. Default: same as filter with accent color. Only rendered by the Filtering plugin. */
   filterActive?: IconValue;
-  /** Print icon for print button. Default: '🖨️' */
+  /** Print icon for print button. Default: '🖨️'. Only rendered by the Print plugin. */
   print?: IconValue;
+  /**
+   * Close / clear / remove icon. Default: '✕'. Rendered by the Shell plugin (tool-panel close
+   * button), the Filtering plugin ("Clear filter" menu items) and the Pivot plugin (field remove buttons).
+   * @since 3.13.1
+   */
+  close?: IconValue;
+  /** "Pin Column" context-menu item. Default: '📌'. Only rendered by the PinnedColumns plugin. @since 3.13.1 */
+  pin?: IconValue;
+  /** "Pin Left" context-menu item. Default: '⬅'. Only rendered by the PinnedColumns plugin. @since 3.13.1 */
+  pinLeft?: IconValue;
+  /** "Pin Right" context-menu item. Default: '➡'. Only rendered by the PinnedColumns plugin. @since 3.13.1 */
+  pinRight?: IconValue;
+  /** "Hide Column" context-menu item. Default: '👁'. Only rendered by the Visibility plugin. @since 3.13.1 */
+  hideColumn?: IconValue;
+  /** Columns tool-panel icon. Default: '☰'. Only rendered by the Visibility plugin. @since 3.13.1 */
+  columnsPanel?: IconValue;
+  /** Pivot tool-panel icon. Default: '⊞'. Only rendered by the Pivot plugin. @since 3.13.1 */
+  pivot?: IconValue;
 }
 // #endregion
 
@@ -4245,7 +4258,8 @@ export interface RenderDetail {
   rowCount: number;
   /**
    * The visible virtual window — `start` inclusive, `end` exclusive — or `null`
-   * when virtualization is disabled (small datasets below the bypass threshold).
+   * when virtualization is disabled. Small datasets below the bypass threshold
+   * return the full row range when virtualization is enabled.
    *
    * When virtualization is enabled but no rows are visible (e.g. empty dataset)
    * this is `{ start: 0, end: 0 }`, NOT `null` — that lets consumers distinguish

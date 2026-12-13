@@ -126,6 +126,13 @@ import '@toolbox-web/grid-vue/features/filtering';
 - **Type-safe** - Full TypeScript support for feature props
 - **Clean templates** - No `plugins: [new SelectionPlugin({ mode: 'range' })]` boilerplate
 
+For third-party features, register the feature factory and augment `FeatureConfig`
+as described in the [custom plugin guide](https://toolboxjs.com/grid/plugin-development/custom-plugins/).
+Then call `registerFeaturePropKey('myFeature')` from `@toolbox-web/grid-vue`
+before mounting the grid. A registered `my-feature` attribute is passed to the
+factory rather than forwarded to the DOM. For a typed configuration, use
+`gridConfig.features` or bind an object checked against the augmented `FeatureConfig`.
+
 ### Available Features
 
 Import from `@toolbox-web/grid-vue/features/<name>`:
@@ -383,7 +390,7 @@ const plugins = markRaw([new SelectionPlugin({ mode: 'range' })]);
 
 ### useGrid
 
-Access grid methods and state programmatically:
+Access grid methods and state programmatically. Call it in the component that renders `<TbwGrid>` or in any component nested inside it:
 
 ```vue
 <script setup lang="ts">
@@ -419,6 +426,29 @@ const {
 | `registerStyles(id, css)` | `(id: string, css: string) => void`          | Register custom stylesheet                |
 | `unregisterStyles(id)`    | `(id: string) => void`                       | Remove custom stylesheet                  |
 | `getVisibleColumns()`     | `() => ColumnConfig[]`                       | Get non-hidden columns                    |
+
+### Feature Composables and Grid Targets
+
+`useGridSelection()`, `useGridFiltering()`, `useGridExport()`, `useGridPrint()` and `useGridUndoRedo()`
+resolve the grid the calling component renders, or the grid it is nested in. To pick a grid, pass a
+`GridTarget`: a CSS selector, a `<TbwGrid>` template ref, the return value of `useGrid()`, the grid
+element, or a ref or getter of one. Refs are read reactively, so state such as `isReady` follows the
+grid the ref points to:
+
+```vue
+<script setup lang="ts">
+import { useTemplateRef } from 'vue';
+import { useGridExport } from '@toolbox-web/grid-vue/features/export';
+
+const details = useTemplateRef('details');
+const { exportToCsv } = useGridExport(details);
+</script>
+
+<template>
+  <TbwGrid :rows="orders" />
+  <TbwGrid ref="details" :rows="lines" export />
+</template>
+```
 
 ## Providers
 
@@ -637,6 +667,7 @@ const props = defineProps<{
 | `CellEditor`            | Cell editor type               |
 | `TypeDefault`           | Type default configuration     |
 | `TypeDefaultsMap`       | Type defaults registry type    |
+| `GridTarget`            | Grid argument for composables  |
 
 ## Requirements
 

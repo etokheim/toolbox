@@ -16,8 +16,8 @@ describe('PinnedRowsPlugin', () => {
       sourceRows?: unknown[];
       columns?: ColumnConfig[];
       visibleColumns?: ColumnConfig[];
-      selectionState?: { selected: Set<number> } | null;
-      filterState?: { cachedResult: unknown[] | null } | null;
+      /** Answer to SelectionPlugin's `getSelectedRowIndices` query; omitted = no SelectionPlugin. */
+      selectedRowIndices?: number[];
     } = {},
   ): HTMLElement {
     const grid = document.createElement('div');
@@ -56,12 +56,9 @@ describe('PinnedRowsPlugin', () => {
       get: () => opts.visibleColumns ?? opts.columns ?? [],
       configurable: true,
     });
-    Object.defineProperty(grid, 'getPluginState', {
-      value: (name: string) => {
-        if (name === 'selection') return opts.selectionState ?? null;
-        if (name === 'filtering') return opts.filterState ?? null;
-        return null;
-      },
+    Object.defineProperty(grid, 'query', {
+      value: (type: string) =>
+        type === 'getSelectedRowIndices' && opts.selectedRowIndices ? [opts.selectedRowIndices] : [],
       configurable: true,
     });
     Object.defineProperty(grid, '_hostElement', { get: () => grid, configurable: true });
@@ -130,6 +127,56 @@ describe('PinnedRowsPlugin', () => {
   });
 
   describe('afterRender', () => {
+    it('keeps duplicate anonymous slot objects as separate rows across renders', () => {
+      const slot = { position: 'top' as const, render: () => document.createElement('span') };
+      const plugin = new PinnedRowsPlugin({ slots: [slot, slot] });
+      const grid = createMockGrid();
+      plugin.attach(grid);
+      plugin.afterRender();
+      expect(grid.querySelectorAll('.tbw-pinned-rows')).toHaveLength(2);
+      plugin.afterRender();
+      expect(grid.querySelectorAll('.tbw-pinned-rows')).toHaveLength(2);
+      plugin.detach();
+    });
+
+    it('reconciles changing panel outputs without detaching unchanged anonymous slots', () => {
+      const input = document.createElement('input');
+      const extra = document.createElement('strong');
+      extra.textContent = 'extra';
+      let show = false;
+      const plugin = new PinnedRowsPlugin({
+        slots: [
+          {
+            position: 'top',
+            render: [
+              { zone: 'left', render: () => input },
+              { zone: 'right', render: () => (show ? extra : null) },
+            ],
+          },
+          { position: 'top', render: () => (show ? document.createElement('span') : null) },
+        ],
+      });
+      const grid = createMockGrid();
+      document.body.appendChild(grid);
+      plugin.attach(grid);
+      plugin.afterRender();
+      const row = input.closest('.tbw-pinned-rows');
+      input.focus();
+      show = true;
+      plugin.afterRender();
+      expect(input.closest('.tbw-pinned-rows')).toBe(row);
+      expect(document.activeElement).toBe(input);
+      expect(row?.querySelector('.tbw-pinned-rows-right')?.textContent).toBe('extra');
+      expect(grid.querySelectorAll('.tbw-pinned-rows')).toHaveLength(2);
+      show = false;
+      plugin.afterRender();
+      expect(input.closest('.tbw-pinned-rows')).toBe(row);
+      expect(document.activeElement).toBe(input);
+      expect(row?.querySelector('.tbw-pinned-rows-right')?.textContent).toBe('');
+      expect(grid.querySelectorAll('.tbw-pinned-rows')).toHaveLength(1);
+      plugin.detach();
+    });
+
     it('should render info bar at bottom by default', () => {
       const plugin = new PinnedRowsPlugin({});
       const grid = createMockGrid({ rows: [{ id: 1 }, { id: 2 }] });
@@ -183,7 +230,7 @@ describe('PinnedRowsPlugin', () => {
       const plugin = new PinnedRowsPlugin({});
       const grid = createMockGrid({
         rows: [{ id: 1 }, { id: 2 }],
-        selectionState: { selected: new Set([0, 1]) },
+        selectedRowIndices: [0, 1],
       });
 
       plugin.attach(grid);
@@ -196,8 +243,8 @@ describe('PinnedRowsPlugin', () => {
     it('should show filtered count when filter is active', () => {
       const plugin = new PinnedRowsPlugin({});
       const grid = createMockGrid({
-        rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
-        filterState: { cachedResult: [{ id: 1 }] },
+        rows: [{ id: 1 }],
+        sourceRows: [{ id: 1 }, { id: 2 }, { id: 3 }],
       });
 
       plugin.attach(grid);
@@ -211,7 +258,6 @@ describe('PinnedRowsPlugin', () => {
       const plugin = new PinnedRowsPlugin({});
       const grid = createMockGrid({
         rows: [{ id: 1 }, { id: 2 }],
-        filterState: { cachedResult: [{ id: 1 }, { id: 2 }] },
       });
 
       plugin.attach(grid);
@@ -380,7 +426,7 @@ describe('PinnedRowsPlugin', () => {
         const plugin = new PinnedRowsPlugin({});
         const grid = createMockGrid({
           rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
-          selectionState: { selected: new Set([0, 2]) },
+          selectedRowIndices: [0, 2],
         });
 
         plugin.attach(grid);
@@ -389,11 +435,11 @@ describe('PinnedRowsPlugin', () => {
         expect(context.selectedRows).toBe(2);
       });
 
-      it('should include filter state', () => {
+      it('should derive the filtered count from the processed rows', () => {
         const plugin = new PinnedRowsPlugin({});
         const grid = createMockGrid({
-          rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
-          filterState: { cachedResult: [{ id: 2 }] },
+          rows: [{ id: 2 }],
+          sourceRows: [{ id: 1 }, { id: 2 }, { id: 3 }],
         });
 
         plugin.attach(grid);
@@ -409,22 +455,6 @@ describe('PinnedRowsPlugin', () => {
     it('should handle missing container gracefully', () => {
       const plugin = new PinnedRowsPlugin({});
       const grid = document.createElement('div'); // No container
-
-      plugin.attach(grid);
-
-      // Should not throw
-      expect(() => plugin.afterRender()).not.toThrow();
-    });
-
-    it('should handle getPluginState throwing', () => {
-      const plugin = new PinnedRowsPlugin({});
-      const grid = createMockGrid({ rows: [{ id: 1 }] });
-      Object.defineProperty(grid, 'getPluginState', {
-        value: () => {
-          throw new Error('Plugin error');
-        },
-        configurable: true,
-      });
 
       plugin.attach(grid);
 
@@ -690,7 +720,7 @@ describe('PinnedRowsPlugin', () => {
       const plugin = new PinnedRowsPlugin({
         slots: [{ id: 'sc', position: 'bottom', render: selectedCountPanel() }],
       });
-      const grid = createMockGrid({ rows: [{ id: 1 }], selectionState: { selected: new Set() } });
+      const grid = createMockGrid({ rows: [{ id: 1 }], selectedRowIndices: [] });
 
       plugin.attach(grid);
       plugin.afterRender();
@@ -703,7 +733,7 @@ describe('PinnedRowsPlugin', () => {
       const plugin = new PinnedRowsPlugin({
         slots: [{ id: 'sc', position: 'bottom', render: selectedCountPanel() }],
       });
-      const grid = createMockGrid({ rows: [{ id: 1 }, { id: 2 }], selectionState: { selected: new Set([0, 1]) } });
+      const grid = createMockGrid({ rows: [{ id: 1 }, { id: 2 }], selectedRowIndices: [0, 1] });
 
       plugin.attach(grid);
       plugin.afterRender();
@@ -731,8 +761,8 @@ describe('PinnedRowsPlugin', () => {
         slots: [{ id: 'fc', position: 'bottom', render: filteredCountPanel() }],
       });
       const grid = createMockGrid({
-        rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
-        filterState: { cachedResult: [{ id: 1 }] },
+        rows: [{ id: 1 }],
+        sourceRows: [{ id: 1 }, { id: 2 }, { id: 3 }],
       });
 
       plugin.attach(grid);

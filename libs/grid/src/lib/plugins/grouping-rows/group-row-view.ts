@@ -12,6 +12,7 @@ export class GroupRowView {
     private readonly context: {
       config: () => GroupingRowsConfig;
       columns: () => readonly ColumnConfig[];
+      visibleColumns: () => readonly ColumnConfig[];
       gridElement: () => HTMLElement;
       disclosures: GroupingDisclosures;
       label: (expanded: boolean) => string;
@@ -153,7 +154,8 @@ export class GroupRowView {
   ): void {
     const config = this.config;
     const aggregators = config.aggregators ?? {};
-    const columns = this.columns;
+    // Cells line up with the body grid template, which only has tracks for rendered columns.
+    const columns = this.context.visibleColumns();
     const groupRows = row.__groupRows ?? [];
 
     // Get grid template from the grid element

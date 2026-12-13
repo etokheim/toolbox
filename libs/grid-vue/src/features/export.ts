@@ -31,10 +31,9 @@
  * @packageDocumentation
  */
 
-import type { DataGridElement } from '@toolbox-web/grid';
 import { type ExportFormat, type ExportParams, type ExportPlugin } from '@toolbox-web/grid/plugins/export';
-import { inject, ref, type Ref } from 'vue';
-import { GRID_ELEMENT_KEY } from '../lib/use-grid';
+import type { Ref } from 'vue';
+import { useGridTarget, warnNoGrid, type GridTarget } from '../lib/use-grid';
 import { useGridIsReady } from '../lib/use-grid-is-ready';
 
 // Delegate to core feature registration
@@ -90,7 +89,8 @@ export interface ExportMethods {
 /**
  * Composable for programmatic export control.
  *
- * Must be used within a component that contains a TbwGrid with the export feature enabled.
+ * Call it in the component that renders `<TbwGrid>` (with the export feature
+ * enabled) or in any descendant of it.
  *
  * @example
  * ```vue
@@ -110,18 +110,25 @@ export interface ExportMethods {
  * }
  * </script>
  * ```
- * @param selector - Optional CSS selector to target a specific grid element via
- *   DOM query instead of using Vue's provide/inject. Use when the component
- *   contains multiple grids, e.g. `'tbw-grid.primary'` or `'#my-grid'`.
+ * @param target - The grid to act on: a CSS selector, the `<TbwGrid>` template
+ *   ref, the return value of `useGrid()`, or the grid element (or a ref or
+ *   getter of one). When omitted, resolves the grid the calling component
+ *   renders or is nested in.
  */
-export function useGridExport(selector?: string): ExportMethods {
-  const gridElement = selector ? ref(null) : inject(GRID_ELEMENT_KEY, ref(null));
-
-  const getGrid = (): DataGridElement | null =>
-    (selector ? document.querySelector(selector) : gridElement.value) as DataGridElement | null;
+export function useGridExport(target?: GridTarget): ExportMethods {
+  const getGrid = useGridTarget(target);
 
   const getPlugin = (): ExportPlugin | undefined => {
     return getGrid()?.getPluginByName('export');
+  };
+
+  const warnMissing = (): void => {
+    if (!getGrid()) return warnNoGrid('export', 'useGridExport');
+    console.warn(
+      `[tbw-grid:export] ExportPlugin not found.\n\n` +
+        `  → Enable export on the grid:\n` +
+        `    <TbwGrid :export="true" />`,
+    );
   };
 
   const isReady = useGridIsReady(getGrid);
@@ -130,40 +137,19 @@ export function useGridExport(selector?: string): ExportMethods {
     isReady,
     exportToCsv: (filename?: string, params?: Partial<ExportParams>) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:export] ExportPlugin not found.\n\n` +
-            `  → Enable export on the grid:\n` +
-            `    <TbwGrid :export="true" />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.exportCsv({ ...params, fileName: filename ?? params?.fileName ?? 'export.csv' });
     },
 
     exportToExcel: (filename?: string, params?: Partial<ExportParams>) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:export] ExportPlugin not found.\n\n` +
-            `  → Enable export on the grid:\n` +
-            `    <TbwGrid :export="true" />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.exportExcel({ ...params, fileName: filename ?? params?.fileName ?? 'export.xlsx' });
     },
 
     exportToJson: (filename?: string, params?: Partial<ExportParams>) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:export] ExportPlugin not found.\n\n` +
-            `  → Enable export on the grid:\n` +
-            `    <TbwGrid :export="true" />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.exportJson({ ...params, fileName: filename ?? params?.fileName ?? 'export.json' });
     },
 

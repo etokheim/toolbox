@@ -327,7 +327,7 @@ describe('scoped non-data footers', () => {
     getRowFlow(grid)?.layout();
     const keys = new Set(contexts.map(({ scope }) => scope.key));
     expect(keys.size).toBe(2);
-    expect(grid.querySelector<HTMLElement>('.group-row')!.style.getPropertyValue('--tbw-row-height')).toBe('32px');
+    expect(grid.querySelector<HTMLElement>('.group-row')!.style.getPropertyValue('--tbw-row-height')).toBe('');
     const replacement = makeRows();
     grid.rows = replacement;
     await vi.waitFor(() =>

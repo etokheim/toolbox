@@ -73,6 +73,10 @@ describe('@toolbox-web/grid-vue/features/export', () => {
     document.body.innerHTML = '';
   });
 
+  it('does not register the grid element when importing the export feature', () => {
+    expect(customElements.get('tbw-grid')).toBeUndefined();
+  });
+
   it('delegates each export format with a default filename', () => {
     const plugin = makeStubPlugin();
     const { api, cleanup } = mountComposable(undefined, makeGridEl(plugin));
@@ -135,6 +139,17 @@ describe('@toolbox-web/grid-vue/features/export', () => {
 
     expect(warnSpy).toHaveBeenCalledTimes(3);
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('ExportPlugin not found'));
+
+    cleanup();
+  });
+
+  it('warns that no grid resolved (not that the plugin is missing) when there is no grid', () => {
+    const { api, cleanup } = mountComposable(undefined, null);
+
+    api().exportToCsv();
+
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('No grid resolved for useGridExport()'));
+    expect(warnSpy).not.toHaveBeenCalledWith(expect.stringContaining('ExportPlugin not found'));
 
     cleanup();
   });

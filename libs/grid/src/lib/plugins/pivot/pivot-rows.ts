@@ -1,5 +1,5 @@
 /**
- * Pivot Row Rendering
+ * Pivot Row Data and Rendering
  *
  * Pure functions for rendering pivot rows (group rows, leaf rows, grand total).
  * Separated from PivotPlugin for better code organization.
@@ -7,13 +7,21 @@
  * IMPORTANT: These functions bypass the grid's normal cell rendering pipeline.
  * Column-level features (format, cellRenderer, cellClass) must be applied manually.
  * When adding new cell rendering logic, always check for `col.format` on value columns.
+ * Create cells with `createPivotCell`: PinnedColumns finds body cells by `data-field` (#613).
  */
 
 import type { ColumnConfig, GridIcons, Translate } from '../../core/types';
 
+/**
+ * Field of the row-label column. The label cell is found by field, not position: `columns` is the
+ * RENDERED set, which column virtualization can start past the label column (#603).
+ */
+const PIVOT_LABEL_FIELD = '__pivotLabel';
+
 /** Row data with pivot metadata */
 export interface PivotRowData {
   __pivotRowKey?: string;
+  __rowCacheKey?: string;
   __pivotLabel?: string;
   __pivotDepth?: number;
   __pivotIndent?: number;
@@ -24,12 +32,38 @@ export interface PivotRowData {
   [key: string]: unknown;
 }
 
+export function createPivotRowIdentity(
+  rowKey: string,
+  rowCacheKey: string,
+): Pick<PivotRowData, '__pivotRowKey' | '__rowCacheKey'> {
+  return {
+    __pivotRowKey: rowKey,
+    __rowCacheKey: rowCacheKey,
+  };
+}
+
 /** Context for row rendering */
 export interface RowRenderContext {
   columns: ColumnConfig[];
   rowIndex: number;
   onToggle: (key: string) => void;
   setIcon: (element: HTMLElement, iconKey: keyof GridIcons) => void;
+}
+
+/**
+ * Create a pivot body cell. Every cell carries `data-field`: PinnedColumns finds body cells by
+ * it (#613). Grid rows (`rowIndex` given) also get `data-row` and `role=gridcell`.
+ */
+function createPivotCell(col: ColumnConfig, colIdx: number, rowIndex?: number): HTMLDivElement {
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.setAttribute('data-col', String(colIdx));
+  cell.setAttribute('data-field', col.field);
+  if (rowIndex !== undefined) {
+    cell.setAttribute('data-row', String(rowIndex));
+    cell.setAttribute('role', 'gridcell');
+  }
+  return cell;
 }
 
 /**
@@ -45,13 +79,9 @@ export function renderPivotGroupRow(row: PivotRowData, rowEl: HTMLElement, ctx: 
   rowEl.innerHTML = '';
 
   ctx.columns.forEach((col, colIdx) => {
-    const cell = document.createElement('div');
-    cell.className = 'cell';
-    cell.setAttribute('data-col', String(colIdx));
-    cell.setAttribute('data-row', String(ctx.rowIndex));
-    cell.setAttribute('role', 'gridcell');
+    const cell = createPivotCell(col, colIdx, ctx.rowIndex);
 
-    if (colIdx === 0) {
+    if (col.field === PIVOT_LABEL_FIELD) {
       // First column: indent + toggle + label + count
       const indent = Number(row.__pivotIndent) || 0;
       cell.style.paddingLeft = `${indent}px`;
@@ -107,13 +137,9 @@ export function renderPivotLeafRow(
   rowEl.innerHTML = '';
 
   columns.forEach((col, colIdx) => {
-    const cell = document.createElement('div');
-    cell.className = 'cell';
-    cell.setAttribute('data-col', String(colIdx));
-    cell.setAttribute('data-row', String(rowIndex));
-    cell.setAttribute('role', 'gridcell');
+    const cell = createPivotCell(col, colIdx, rowIndex);
 
-    if (colIdx === 0) {
+    if (col.field === PIVOT_LABEL_FIELD) {
       // First column: indent + label (no toggle for leaves)
       const indent = Number(row.__pivotIndent) || 0;
       // Add extra indent for alignment with toggle button
@@ -149,12 +175,10 @@ export function renderPivotGrandTotalRow(
   rowEl.innerHTML = '';
 
   columns.forEach((col, colIdx) => {
-    const cell = document.createElement('div');
-    cell.className = 'cell';
-    cell.setAttribute('data-col', String(colIdx));
-    // No role attribute - parent row has role=presentation so children don't need grid semantics
+    // No rowIndex: the footer row has role=presentation, so its cells need no grid semantics
+    const cell = createPivotCell(col, colIdx);
 
-    if (colIdx === 0) {
+    if (col.field === PIVOT_LABEL_FIELD) {
       // First column: Grand Total label
       const label = document.createElement('span');
       label.className = 'pivot-label';

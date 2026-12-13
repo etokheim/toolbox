@@ -878,9 +878,10 @@ describe('tbw-grid integration: aria row/col indices', () => {
       const cells = Array.from(r.querySelectorAll('.cell[data-col]')) as HTMLElement[];
       cells.forEach((c, ci) => expect(c.getAttribute('aria-colindex')).toBe(String(ci + 1)));
     });
-    // aria-rowcount/colcount are on inner .rows-body (role=grid), not host element
+    // aria-rowcount/colcount are on inner .rows-body (role=grid), not host element.
+    // aria-rowcount includes the header row (#586).
     const innerGrid = shadow.querySelector('.rows-body');
-    expect(innerGrid?.getAttribute('aria-rowcount')).toBe(String(grid.rows.length));
+    expect(innerGrid?.getAttribute('aria-rowcount')).toBe(String(grid.rows.length + 1));
     expect(innerGrid?.getAttribute('aria-colcount')).toBe(String(grid.columns.length));
   });
 });
@@ -1681,6 +1682,33 @@ describe('tbw-grid integration: shell header & tool panels', () => {
     const panelIndex = children.findIndex((el: HTMLElement) => el.classList.contains('tbw-tool-panel'));
     const contentIndex = children.findIndex((el: HTMLElement) => el.classList.contains('tbw-grid-content'));
     expect(panelIndex).toBeLessThan(contentIndex);
+  });
+
+  it('unmounts the outgoing header before a shell layout change rebuilds the grid DOM (#813)', async () => {
+    grid = document.createElement('tbw-grid');
+    grid.gridConfig = {
+      columns: [{ field: 'id' }],
+      features: { shell: { header: { title: 'Test' }, toolPanel: { position: 'right' } } },
+    };
+    grid.rows = [{ id: 1 }];
+    document.body.appendChild(grid);
+    await waitUpgrade(grid);
+    grid.getPluginByName('shell').registerToolPanel({ id: 'p', title: 'P', icon: '⚙', render: () => undefined });
+    await nextFrame();
+
+    const oldHeader = grid.querySelector('.header') as HTMLElement;
+    const unmount = vi.fn((_el: HTMLElement) => undefined);
+    grid.__frameworkAdapter = { unmount, releaseCell: vi.fn() };
+
+    grid.gridConfig = {
+      columns: [{ field: 'id' }],
+      features: { shell: { header: { title: 'Test' }, toolPanel: { position: 'left' } } },
+    };
+    await nextFrame();
+    await nextFrame();
+
+    expect(grid.querySelector('.header')).not.toBe(oldHeader);
+    expect(unmount).toHaveBeenCalledWith(oldHeader);
   });
 
   it('preserves open panel content when position changes', async () => {
@@ -2488,6 +2516,64 @@ describe('tbw-grid integration: async filtering state persistence', () => {
     // filter-change event should have correct selected map
     expect(events).toHaveLength(1);
     expect(events[0].selected.dept).toEqual(expect.arrayContaining(['Eng', 'HR']));
+  });
+
+  it('reports the real filteredRowCount on the local filter-change path (#856)', async () => {
+    const { FilteringPlugin } = await import('../../lib/plugins/filtering');
+
+    const plugin = new FilteringPlugin({});
+    grid.gridConfig = {
+      columns: [
+        { field: 'id', header: 'ID' },
+        { field: 'dept', header: 'Dept', filterable: true },
+      ],
+      plugins: [plugin],
+    };
+    grid.rows = [
+      { id: 1, dept: 'Eng' },
+      { id: 2, dept: 'HR' },
+      { id: 3, dept: 'Eng' },
+    ];
+    await waitUpgrade(grid);
+    await nextFrame();
+
+    const counts: number[] = [];
+    grid.on('filter-change', (detail: any) => counts.push(detail.filteredRowCount));
+
+    plugin.setFilter('dept', { type: 'text', operator: 'equals', value: 'HR' });
+    plugin.setFilterModel([{ field: 'dept', type: 'text', operator: 'equals', value: 'Eng' }]);
+    plugin.clearFieldFilter('dept');
+    await waitUpgrade(grid);
+
+    expect(counts).toEqual([1, 2, 3]);
+    expect(grid._rows).toHaveLength(3);
+
+    // `grid.rows` replaced in the same tick as the filter: count the new rows, not the last rendered ones
+    grid.rows = [
+      { id: 4, dept: 'HR' },
+      { id: 5, dept: 'HR' },
+    ];
+    plugin.setFilter('dept', { type: 'text', operator: 'equals', value: 'HR' });
+    await waitUpgrade(grid);
+
+    expect(counts.at(-1)).toBe(2);
+    expect(grid._rows).toHaveLength(2);
+
+    // Same-tick column change: the count pass must not cache a result built with the old `filterValue`
+    grid.rows = [
+      { id: 6, dept: 'HR', code: 'A' },
+      { id: 7, dept: 'Eng', code: 'HR' },
+      { id: 8, dept: 'Eng', code: 'B' },
+    ];
+    await waitUpgrade(grid);
+    grid.columns = [
+      { field: 'id', header: 'ID' },
+      { field: 'dept', header: 'Dept', filterable: true, filterValue: (_v: unknown, row: any) => row.code },
+    ];
+    plugin.setFilter('dept', { type: 'text', operator: 'equals', value: 'HR' });
+    await waitUpgrade(grid);
+
+    expect(grid._rows.map((r: any) => r.id)).toEqual([7]);
   });
 });
 

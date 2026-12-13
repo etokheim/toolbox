@@ -89,6 +89,12 @@ When you provide `rows` without defining `columns`, the grid automatically:
 grid.rows = myData; // That's it!
 ```
 
+Rows can arrive later — for example after a `fetch` resolves. Inference runs on the first non-empty
+`rows` assignment, and column state restored before the data arrived (`applyColumnState()` or
+`gridConfig.columnState`) is applied to the inferred columns. After that, columns stay as inferred:
+replacing `rows` with differently shaped data does not re-infer, so runtime column state
+(visibility, width) survives data refreshes.
+
 <ShowSource file="demos/ColumnInferenceDemo.astro">
   <ColumnInferenceDemo />
 </ShowSource>
@@ -235,7 +241,7 @@ The columns will appear in order: `name`, `email`, `id`.
   </TabItem>
 </Tabs>
 
-Columns without an `order` attribute keep their relative order; columns with `order` are inserted at their target indices. The `order` attribute only affects the **initial render**; user interactions (drag-to-reorder via the [Reorder plugin](/grid/plugins/reorder-columns/)) take precedence after that. Use [`resetColumnOrder()`](/grid/plugins/reorder-columns/classes/reorderplugin/#resetcolumnorder) to restore the order-attribute positioning.
+Columns without an `order` attribute keep their relative order; columns with `order` are inserted at their target indices (columns sharing a value keep their declaration order). After the initial render, user interactions (drag-to-reorder via the [Reorder plugin](/grid/plugins/reorder-columns/), pinning) generally take precedence over `order`. Ordinary write-backs, such as reading `grid.columns` and assigning it back, keep runtime position; `order` is re-applied only to a column whose `order` value changed. The exception is `columnInference: 'merge'` with row data available: inference rebuilds columns in data-key order and re-applies `order` even when unchanged, which can override a runtime reorder. Use [`resetColumnOrder()`](/grid/plugins/reorder-columns/classes/reorderplugin/#resetcolumnorder) to restore the order-attribute positioning.
 
 **Combining with `columnInference: 'merge'`** — The `order` attribute is most useful in `merge` mode. With inference enabled, the grid automatically displays all data fields, and you can use light-DOM `<tbw-grid-column>` elements to customize **only the columns you care about** — adding a custom `header`, overriding the `type`, adjusting `width`, and positioning via `order`, all without declaring the entire column set.
 
@@ -304,6 +310,7 @@ Some columns exist to support grid behaviour rather than to display user data �
 | Export (CSV/JSON/XLSX) | Skipped by `ExportPlugin` |
 | Range / row selection | Click does not extend selection |
 | Filter UI | No filter button, no filter model entry |
+| Plugin-property validation | Plugin-owned properties (e.g. `pinned`) never throw [`TBW001`](/grid/errors/#tbw001) when the plugin is missing — they are ignored |
 | Cell rendering | **Rendered normally** — your renderer runs |
 
 > **Naming convention:** Prefix the field with `__` (e.g. `__actions`, `__status`) so it cannot collide with a real data field.
@@ -383,7 +390,7 @@ This means you write the lookup logic once and every consumer stays consistent.
 
 #### Caching & invalidation
 
-Accessor results are cached per `(row, column.field)` in a `WeakMap` keyed on the row object — so an expensive accessor (e.g. `array.find`) runs once per row regardless of how many features read it. Primitive rows bypass the cache.
+Accessor results are cached per row and column definition, so an expensive accessor (e.g. `array.find`) runs once per row regardless of how many features read it. Grids sharing row objects have independent column caches. Primitive rows bypass the cache.
 
 The cache is invalidated automatically when:
 
@@ -839,6 +846,8 @@ interface RowTransaction<T> {
 
 Operations apply in the order **removes → updates → adds**, so updates never target a row that is about to be removed and new rows never collide with existing IDs. Matching by ID requires a `getRowId` function on the grid config.
 
+Updates and removals also apply to source rows hidden by a filter or a paged view. An update does not automatically reapply sorting or filtering.
+
 | Scenario | Method | Animations |
 | --- | --- | --- |
 | User action, moderate stream (&lt; 10 msg/s) | `applyTransaction()` | Yes (configurable) |
@@ -1032,6 +1041,12 @@ export class AppComponent {
 </Tabs>
 
 Type defaults reduce repetition when many columns share the same presentation. Column-level `format` or `renderer` overrides type defaults when both are specified.
+
+App-level defaults from `GridTypeProvider` (React, Vue) are inherited the same way as
+`gridConfig.typeDefaults`, every column property included (`width`, `cellClass`, `sortable`, …).
+Per property, the column's own value wins, then `gridConfig.typeDefaults`, then the app-level
+default. Angular's `provideGridTypeDefaults()` accepts `renderer`, `editor`, `editorParams` and
+`filterPanelRenderer` only.
 
 #### Declarative Light DOM Type Defaults
 
@@ -1723,6 +1738,8 @@ grid.gridConfig = {
 ```
 
 If your function returns `undefined` for a row, the grid **auto-measures** that row's actual DOM height after rendering.
+
+The callback receives consumer data rows only; it is not called with plugin-generated group, pivot, or loading rows. Those rows use a plugin-provided height when available, otherwise their normal measured or estimated height (loading placeholders keep the default estimate).
 
 A **numeric** `rowHeight` is authoritative: the grid writes it to the `--tbw-row-height` custom property on the host element (overriding the theme value) and never replaces it with a measured height — including when a plugin such as **MasterDetailPlugin** enables variable-height virtualization.
 

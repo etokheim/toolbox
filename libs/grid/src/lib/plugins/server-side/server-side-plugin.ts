@@ -44,6 +44,18 @@ import type { ServerSideConfig } from './types';
 
 /** Scroll debounce delay in ms */
 const SCROLL_DEBOUNCE_MS = 100;
+/** First retry delay for a block whose request failed; doubles per consecutive failure. */
+const FAILED_BLOCK_BACKOFF_MS = 1000;
+/** Upper bound for the failed-block retry delay. */
+const FAILED_BLOCK_MAX_BACKOFF_MS = 30_000;
+
+/** Short description of a `getRows()` result that lacks a `rows` array, for the diagnostic. */
+function describeMalformedResult(result: unknown): string {
+  if (result === null) return 'null';
+  if (Array.isArray(result)) return 'an array (expected { rows: [...] })';
+  if (typeof result === 'object') return 'an object without a rows array';
+  return typeof result;
+}
 
 /** Add the blocks covering nodes `[start, end)`, clamped to `[0, knownTotal)`. */
 function addRangeBlocks(blocks: Set<number>, start: number, end: number, blockSize: number, knownTotal: number): void {
@@ -156,9 +168,25 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
   // #region Internal State
   private dataSource: ServerSideDataSource | null = null;
   private totalNodeCount = 0;
+  private totalNodeCountKnown = false;
+  private totalNodeCountInferred = false;
   private infiniteScrollMode = false;
   private loadedBlocks = new Map<number, unknown[]>();
   private loadingBlocks = new Set<number>();
+  /**
+   * Root blocks whose last request failed: consecutive failure count and the time
+   * before which per-frame viewport checks skip them (#802). Without it a failing
+   * block in view is re-requested on every scroll frame.
+   */
+  private failedBlocks = new Map<number, { failures: number; retryAt: number }>();
+  /**
+   * Required blocks owed one scroll-stop retry: armed by the scroll-stop debounce for
+   * every unloaded required block, they may bypass their own failure backoff once.
+   * Consumed when the block is dispatched, so a throttled block keeps it until a
+   * slot frees and a block in flight at scroll stop takes it if it then fails.
+   * Cleared by the next scroll, on success, and by every discard.
+   */
+  private stopRetryBlocks = new Set<number>();
   /**
    * Per-block AbortControllers for in-flight requests. Aborted when a block
    * is superseded (sort/filter change, refresh, purgeCache, detach) so data
@@ -166,6 +194,11 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
    * can cancel the underlying network call.
    */
   private blockControllers = new Map<number, AbortController>();
+  private blockRequests = new Map<number, Promise<void>>();
+  private blockRequestReplacements = new Map<
+    number,
+    { replacement?: { startNode: number; endNode: number; wasCached: boolean } }
+  >();
   /**
    * In-flight `getChildRows` requests. Aborted only on `detach()` or when the
    * requester's `FetchChildrenQuery.signal` fires — NOT on sort/filter/refresh:
@@ -182,6 +215,15 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
    * triggered (a synchronous check would see the pre-render virtual window).
    */
   private pendingViewportCheck = false;
+  /**
+   * Source whose block-0 fetch `attach()` deferred to a microtask, so the grid can
+   * restore the declared `columnState` (filters, sort) before the first request
+   * captures the query (#647). Cleared when the fetch starts or is superseded.
+   */
+  private pendingInitialSource: ServerSideDataSource | null = null;
+  /** Coalesces a column-state filter event with MultiSort's queued sort event. */
+  private pendingModelChange = false;
+  private modelChangeScheduleId = 0;
   /** Persistent node array with stable placeholder references to avoid unnecessary DOM rebuilds. */
   private managedNodes: unknown[] = [];
   /**
@@ -204,16 +246,20 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
     this.on('sort-change', () => {
       if (this.sortMode === 'local') {
         this.requestRender();
+      } else if (this.pendingModelChange) {
+        this.scheduleModelChange();
       } else {
         this.onModelChange();
       }
     });
-    this.on('filter-change', () => {
+    this.on<{ source?: string }>('filter-change', (detail) => {
       if (this.filterMode === 'local') {
         // The filter can reject rows above unloaded placeholders, moving them into
         // view without a scroll — re-check the viewport after this render (#520).
         this.pendingViewportCheck = true;
         this.requestRender();
+      } else if (detail.source === 'column-state' || this.pendingModelChange) {
+        this.scheduleModelChange();
       } else {
         this.onModelChange();
       }
@@ -221,7 +267,7 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
 
     // Auto-initialize from config when dataSource is provided declaratively
     if (this.config.dataSource) {
-      this.setDataSource(this.config.dataSource);
+      this.deferInitialFetch(this.config.dataSource);
       return;
     }
 
@@ -231,12 +277,13 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
     // server-fetched rows. A JS `dataSource` config always takes precedence.
     const src = this.gridElement?.getAttribute('data-src');
     if (src) {
-      this.setDataSource(createUrlDataSource(src));
+      this.deferInitialFetch(createUrlDataSource(src));
     }
   }
 
   /** @internal */
   override detach(): void {
+    this.pendingInitialSource = null;
     this.dataSource = null;
     this.discardCache(true);
     for (const controller of this.childControllers) controller.abort();
@@ -248,22 +295,28 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
 
   /**
    * Abort in-flight block requests and drop the block cache. Every discard path
-   * (`setDataSource`, `onModelChange`, `purgeCache`, `detach`) goes through here so
-   * `#generation` is bumped exactly once per discard and no deferred fetch — the
+   * (`setDataSource`, `scheduleModelChange`, `onModelChange`, `purgeCache`, `detach`)
+   * goes through here so `#generation` is bumped exactly once per discard and no deferred fetch — the
    * `afterRender()` viewport check or the scroll debounce — can refetch what was
    * just dropped. `resetTotal` also forgets `totalNodeCount` / infinite-scroll
    * mode; `purgeCache()` keeps them so the grid keeps rendering placeholders for
    * the known row count instead of collapsing to empty.
    */
   private discardCache(resetTotal: boolean): void {
+    this.modelChangeScheduleId++;
+    this.pendingModelChange = false;
     this.abortAllBlocks();
     this.loadedBlocks.clear();
+    this.failedBlocks.clear();
+    this.stopRetryBlocks.clear();
     this.#generation++;
     this.managedNodes = [];
     this.pendingViewportCheck = false;
     this.clearScrollDebounce();
     if (resetTotal) {
       this.totalNodeCount = 0;
+      this.totalNodeCountKnown = false;
+      this.totalNodeCountInferred = false;
       this.infiniteScrollMode = false;
     }
   }
@@ -286,6 +339,8 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
       controller.abort();
     }
     this.blockControllers.clear();
+    this.blockRequests.clear();
+    this.blockRequestReplacements.clear();
     this.loadingBlocks.clear();
   }
 
@@ -306,6 +361,8 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
   private releaseBlock(blockNum: number, controller: AbortController): void {
     if (this.blockControllers.get(blockNum) !== controller) return;
     this.blockControllers.delete(blockNum);
+    this.blockRequests.delete(blockNum);
+    this.blockRequestReplacements.delete(blockNum);
     this.loadingBlocks.delete(blockNum);
   }
 
@@ -391,13 +448,13 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
   }
 
   /**
-   * `totalNodeCount`, or `Infinity` while it is unknown — `0` means "not yet loaded"
-   * (just after `setDataSource()` / `onModelChange()`, before their first fetch
-   * resolves), and block 0 must still be fetchable then. `purgeCache()` keeps the
-   * total, so it stays finite there.
+   * `totalNodeCount`, or `Infinity` while it is unknown. A known zero represents an
+   * empty dataset; an initial or malformed zero leaves block 0 fetchable. `purgeCache()`
+   * keeps the known total.
    */
   private get knownTotal(): number {
-    return this.totalNodeCount > 0 ? this.totalNodeCount : Infinity;
+    if (this.infiniteScrollMode || !this.totalNodeCountKnown) return Infinity;
+    return this.totalNodeCount;
   }
 
   /** Whether the displayed rows are not `managedNodes` itself, so display indices may not be node indices. */
@@ -429,44 +486,89 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
   }
 
   /**
-   * Handle sort or filter model changes.
-   * Purge cache and refetch current viewport with new enrichment params.
+   * Invalidate in-flight requests immediately, then coalesce batched sort/filter
+   * notifications before refetching. Column-state restore emits filter-change
+   * synchronously and MultiSort emits sort-change in a microtask, so two turns
+   * let both models settle before reading them.
    */
+  private scheduleModelChange(): void {
+    if (this.pendingInitialSource || !this.dataSource) return;
+    if (!this.pendingModelChange) {
+      this.discardCache(true);
+      this.pendingModelChange = true;
+    }
+    const scheduleId = ++this.modelChangeScheduleId;
+    const generation = this.#generation;
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        if (scheduleId !== this.modelChangeScheduleId || generation !== this.#generation) return;
+        this.pendingModelChange = false;
+        this.refetchCurrentModel();
+      });
+    });
+  }
+
+  /** Purge cache and refetch the current viewport with the settled enrichment params. */
   private onModelChange(): void {
     if (!this.dataSource) return;
+    // The deferred initial fetch has not captured the query yet — it will read this model.
+    if (this.pendingInitialSource) return;
     this.discardCache(true);
+    this.refetchCurrentModel();
+  }
+
+  /** Render and fetch after the cache is invalidated and the current model has settled. */
+  private refetchCurrentModel(): void {
+    if (!this.dataSource) return;
     this.requestRender();
     // Eagerly fetch the current viewport with the new enrichment params.
     // Without this, the table stays blank until the user scrolls (no other
     // path triggers a fetch — processRows just rebuilds from cached blocks).
     this.loadRequiredBlocks();
+    // An empty viewport (block 0 still in flight, or the previous query matched
+    // nothing) requires no block, so restart from block 0 like setDataSource().
+    if (this.loadingBlocks.size === 0) this.fetchInitialBlock(this.dataSource);
   }
 
   /**
    * Apply server response metadata: resolve totalNodeCount and infinite scroll mode.
    * When `lastNode` is provided, it takes priority and finalizes the total.
-   * When `totalNodeCount` is -1, switch to infinite scroll (growing array).
+   * When `totalNodeCount` is -1, switch to infinite scroll only if no finite total is known.
    * When a block returns fewer rows than blockSize, detect end-of-data.
    * A malformed total (missing, negative, non-finite) is stored as `0` ("unknown")
    * so `getTotalNodeCount()` and `knownTotal` never see `undefined`.
    */
   private applyServerResult(result: GetRowsResult, blockNum: number, blockSize: number): void {
-    if (result.lastNode !== undefined) {
+    const hasFiniteTotal = Number.isFinite(result.totalNodeCount) && result.totalNodeCount >= 0;
+    if (result.lastNode !== undefined && Number.isFinite(result.lastNode) && result.lastNode >= -1) {
       // Server declared the exact end
       this.totalNodeCount = result.lastNode + 1;
+      this.totalNodeCountKnown = true;
+      this.totalNodeCountInferred = false;
       this.infiniteScrollMode = false;
-    } else if (result.totalNodeCount === -1) {
-      this.infiniteScrollMode = true;
-    } else {
+    } else if (hasFiniteTotal) {
       this.totalNodeCount = result.totalNodeCount;
+      this.totalNodeCountKnown = true;
+      this.totalNodeCountInferred = false;
+      this.infiniteScrollMode = false;
+    } else if (!this.totalNodeCountKnown && result.totalNodeCount === -1) {
+      this.infiniteScrollMode = true;
+    } else if (!this.totalNodeCountKnown) {
+      this.totalNodeCount = 0;
+      this.totalNodeCountInferred = false;
       this.infiniteScrollMode = false;
     }
-    // Malformed total from either branch (`undefined`, negative, `lastNode: NaN`) → "unknown".
-    if (!Number.isFinite(this.totalNodeCount) || this.totalNodeCount < 0) this.totalNodeCount = 0;
 
-    // Auto-detect end of data: short block means server has no more rows
-    if (this.infiniteScrollMode && result.rows.length < blockSize) {
-      this.totalNodeCount = blockNum * blockSize + result.rows.length;
+    // A short unknown-total block provides an end bound; later short blocks can refine it.
+    if (
+      result.totalNodeCount === -1 &&
+      result.rows.length < blockSize &&
+      (!this.totalNodeCountKnown || this.totalNodeCountInferred)
+    ) {
+      const inferredTotal = blockNum * blockSize + result.rows.length;
+      this.totalNodeCount = this.totalNodeCountKnown ? Math.min(this.totalNodeCount, inferredTotal) : inferredTotal;
+      this.totalNodeCountKnown = true;
+      this.totalNodeCountInferred = true;
       this.infiniteScrollMode = false;
     }
   }
@@ -490,10 +592,13 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
   }
 
   /**
-   * Check current viewport and load any missing blocks.
+   * Check current viewport and load any missing blocks. Blocks whose last request
+   * failed are skipped until their backoff elapses, unless they are owed a
+   * scroll-stop retry; `armStopRetry` (the scroll-stop debounce) owes one to every
+   * unloaded required block.
    */
-  private loadRequiredBlocks(): void {
-    if (!this.dataSource) return;
+  private loadRequiredBlocks(armStopRetry = false): void {
+    if (!this.dataSource || this.pendingInitialSource || this.pendingModelChange) return;
 
     const { _virtualization } = this.grid;
     const blockSize = this.config.pageSize ?? 100;
@@ -511,12 +616,12 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
 
     const enrichment = this.getEnrichmentParams();
     const gridId = this.grid?.getAttribute?.('id') ?? undefined;
+    const now = Date.now();
+    this.armStopRetry(requiredBlocks, armStopRetry);
 
     // Load missing blocks
     for (const blockNum of requiredBlocks) {
-      if (this.loadedBlocks.has(blockNum) || this.loadingBlocks.has(blockNum)) {
-        continue;
-      }
+      if (!this.needsFetch(blockNum, now)) continue;
 
       // Check concurrent request limit
       if (this.loadingBlocks.size >= (this.config.maxConcurrentRequests ?? 2)) {
@@ -524,8 +629,22 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
         break;
       }
 
-      this.fetchBlock(this.dataSource, blockNum, blockSize, enrichment, gridId);
+      this.stopRetryBlocks.delete(blockNum);
+      void this.fetchBlock(this.dataSource, blockNum, blockSize, enrichment, gridId).catch(() => undefined);
     }
+  }
+
+  /** Owe every unloaded block in `requiredBlocks` one scroll-stop retry (only when `arm`). */
+  private armStopRetry(requiredBlocks: readonly number[], arm: boolean): void {
+    if (!arm) return;
+    for (const blockNum of requiredBlocks) if (!this.loadedBlocks.has(blockNum)) this.stopRetryBlocks.add(blockNum);
+  }
+
+  /** Whether `blockNum` is neither cached, in flight, nor backing off after a failure (unless owed a scroll-stop retry). */
+  private needsFetch(blockNum: number, now: number): boolean {
+    if (this.loadedBlocks.has(blockNum) || this.loadingBlocks.has(blockNum)) return false;
+    const failed = this.failedBlocks.get(blockNum);
+    return !failed || failed.retryAt <= now || this.stopRetryBlocks.has(blockNum);
   }
 
   /**
@@ -542,23 +661,41 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
     enrichment: Partial<GetRowsParams>,
     gridId: string | undefined,
     initial = false,
-  ): void {
+    replacement?: { startNode: number; endNode: number; wasCached: boolean },
+  ): Promise<void> {
+    const existing = this.blockRequests.get(blockNum);
+    if (existing) return existing;
+
+    const requestContext = { replacement };
+    this.blockRequestReplacements.set(blockNum, requestContext);
     this.loadingBlocks.add(blockNum);
     const controller = new AbortController();
     this.blockControllers.set(blockNum, controller);
     this.broadcast<DataSourceLoadingDetail>('datasource:loading', { loading: true });
 
-    loadBlock(dataSource, blockNum, blockSize, enrichment, controller.signal)
+    const request = loadBlock(dataSource, blockNum, blockSize, enrichment, controller.signal)
       .then((result) => {
-        this.releaseBlock(blockNum, controller);
+        const activeReplacement = requestContext.replacement;
         // Drop results from a request that was superseded after the await
         // resolved (data source ignored the abort signal). Without this guard
         // a stale block would land in the cache after a sort/filter change.
         if (controller.signal.aborted) {
+          this.releaseBlock(blockNum, controller);
           this.broadcastIdleIfSettled();
           return;
         }
+        // Validate before caching: a cached non-array poisons every later
+        // processRows() and marks the block loaded, so it is never refetched (#802).
+        // Rejections keep the slot registered until `.catch`, so a discard in
+        // between still aborts this request and its failure is dropped.
+        if (!Array.isArray((result as Partial<GetRowsResult> | null | undefined)?.rows)) {
+          throw new TypeError(`expected a result with a rows array, received ${describeMalformedResult(result)}`);
+        }
+        if (activeReplacement) this.assertReloadResult(result, blockNum, blockSize, activeReplacement.wasCached);
+        this.releaseBlock(blockNum, controller);
         this.loadedBlocks.set(blockNum, result.rows);
+        this.failedBlocks.delete(blockNum);
+        this.stopRetryBlocks.delete(blockNum);
         // Capture pre-update length so we can detect whether processRows must
         // re-run to grow the managedNodes array (e.g. after onModelChange reset).
         const previousManagedLength = this.managedNodes.length;
@@ -566,10 +703,11 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
 
         // Update managed nodes in place for this block (avoids full processRows rebuild)
         const start = blockNum * blockSize;
-        for (let i = 0; i < result.rows.length; i++) {
-          if (start + i < this.managedNodes.length) {
-            this.managedNodes[start + i] = result.rows[i];
-          }
+        const updateEnd = Math.min(activeReplacement?.endNode ?? start + result.rows.length, this.managedNodes.length);
+        for (let nodeIndex = start; nodeIndex < updateEnd; nodeIndex++) {
+          const rowOffset = nodeIndex - start;
+          this.managedNodes[nodeIndex] =
+            rowOffset < result.rows.length ? result.rows[rowOffset] : createLoadingPlaceholder(nodeIndex);
         }
 
         // Broadcast data event with claimed flag
@@ -580,6 +718,9 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
           endNode: start + result.rows.length,
           claimed: false,
           generation: this.#generation,
+          ...(activeReplacement
+            ? { replacement: { startNode: activeReplacement.startNode, endNode: activeReplacement.endNode } }
+            : {}),
         };
         this.broadcast('datasource:data', detail);
         this.broadcastIdleIfSettled();
@@ -639,6 +780,7 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
         if (!initial) this.loadRequiredBlocks();
       })
       .catch((error: unknown) => {
+        const activeReplacement = requestContext.replacement;
         this.releaseBlock(blockNum, controller);
         // A superseded request may surface as either an AbortError or as a
         // user-thrown error after the data source detected the abort —
@@ -648,11 +790,83 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
           return;
         }
         const err = error instanceof Error ? error : new Error(String(error));
-        errorDiagnostic(DATASOURCE_FETCH_ERROR, `getRows() failed: ${err.message}`, gridId);
-        this.broadcast<DataSourceErrorDetail>('datasource:error', { error: err });
+        const failures = (this.failedBlocks.get(blockNum)?.failures ?? 0) + 1;
+        const backoff = Math.min(FAILED_BLOCK_BACKOFF_MS * 2 ** (failures - 1), FAILED_BLOCK_MAX_BACKOFF_MS);
+        this.failedBlocks.set(blockNum, { failures, retryAt: Date.now() + backoff });
+        const message = activeReplacement
+          ? `reloadBlocks() failed: ${err.message}`
+          : `getRows() failed: ${err.message}`;
+        errorDiagnostic(DATASOURCE_FETCH_ERROR, message, gridId);
+        this.broadcast<DataSourceErrorDetail>('datasource:error', { error: err, blockIndex: blockNum });
         this.broadcastIdleIfSettled();
+        // Scroll-stop retries still owed (this block's if it was in flight at the
+        // stop, or one throttled behind it) can use the slot this failure freed.
+        if (this.stopRetryBlocks.size > 0) this.loadRequiredBlocks();
+        throw err;
       });
+    this.blockRequests.set(blockNum, request);
+    return request;
   }
+
+  private assertReloadResult(result: GetRowsResult, blockNum: number, blockSize: number, wasCached: boolean): void {
+    const startNode = blockNum * blockSize;
+    const lastNode = result.lastNode;
+    const hasLastNode = typeof lastNode === 'number' && Number.isFinite(lastNode) && lastNode >= -1;
+    const hasFiniteTotal = Number.isFinite(result.totalNodeCount) && result.totalNodeCount >= 0;
+    const hasShortUnknownEnd = result.totalNodeCount === -1 && !hasLastNode && result.rows.length < blockSize;
+    const resultTotal = hasLastNode
+      ? lastNode + 1
+      : hasFiniteTotal
+        ? result.totalNodeCount
+        : hasShortUnknownEnd
+          ? startNode + result.rows.length
+          : undefined;
+    const hasKnownTotal = this.totalNodeCountKnown && !this.infiniteScrollMode;
+    if (wasCached && !hasKnownTotal) {
+      throw new Error('reloadBlocks() cannot verify root offsets without a known totalNodeCount; call refresh()');
+    }
+
+    let validationTotal = resultTotal;
+    if (hasKnownTotal) {
+      validationTotal = this.totalNodeCount;
+      if (resultTotal !== undefined && resultTotal !== this.totalNodeCount) {
+        if (this.totalNodeCountInferred && hasShortUnknownEnd && !wasCached) {
+          validationTotal = Math.min(this.totalNodeCount, resultTotal);
+        } else {
+          throw new Error(
+            'reloadBlocks() received a changed totalNodeCount; call refresh() to reload the dataset safely',
+          );
+        }
+      }
+    }
+
+    if (validationTotal === undefined) {
+      if (result.rows.length !== blockSize) {
+        throw new Error('reloadBlocks() received an incomplete block; call refresh() to reload the dataset safely');
+      }
+      return;
+    }
+
+    const expectedRows = Math.max(0, Math.min(blockSize, validationTotal - startNode));
+    if (result.rows.length !== expectedRows) {
+      throw new Error('reloadBlocks() received an incomplete block; call refresh() to reload the dataset safely');
+    }
+
+    if (!hasKnownTotal || validationTotal < this.totalNodeCount) {
+      for (const [cachedBlock, cachedRows] of this.loadedBlocks) {
+        if (
+          cachedBlock !== blockNum &&
+          cachedRows.length > 0 &&
+          cachedBlock * blockSize + cachedRows.length > validationTotal
+        ) {
+          throw new Error(
+            'reloadBlocks() would invalidate another cached block; call refresh() to reload the dataset safely',
+          );
+        }
+      }
+    }
+  }
+
   // #endregion
 
   // #region Hooks
@@ -728,6 +942,7 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
   /** @internal */
   override onScroll(_event: ScrollEvent): void {
     if (!this.dataSource) return;
+    this.stopRetryBlocks.clear();
 
     // Immediate check for blocks
     this.loadRequiredBlocks();
@@ -737,7 +952,8 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
       clearTimeout(this.scrollDebounceTimer);
     }
     this.scrollDebounceTimer = setTimeout(() => {
-      this.loadRequiredBlocks();
+      this.scrollDebounceTimer = undefined;
+      this.loadRequiredBlocks(true);
     }, SCROLL_DEBOUNCE_MS);
   }
 
@@ -848,14 +1064,141 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
    * @param dataSource - Data source implementing the getRows method (and optionally getChildRows)
    */
   setDataSource(dataSource: ServerSideDataSource): void {
+    this.pendingInitialSource = null;
     this.discardCache(true);
     this.dataSource = dataSource;
+    this.fetchInitialBlock(dataSource);
+  }
 
-    // Load block 0; its landing schedules the render whose afterRender() fills
-    // the rest of the viewport (plus loadThreshold).
+  /**
+   * Activate the data source declared in config (or `data-src`) during `attach()`,
+   * but defer its block-0 request to a microtask. Plugins attach before the grid
+   * restores `gridConfig.columnState` / a pre-connect `applyColumnState()` (both
+   * land later in the same task), so fetching now would capture an empty filter
+   * and sort model (#647). The source is active immediately, so
+   * `datasource:is-active` / `filter-mode` / `sort-mode` answer during the restore.
+   */
+  private deferInitialFetch(dataSource: ServerSideDataSource): void {
+    this.discardCache(true);
+    this.dataSource = dataSource;
+    this.pendingInitialSource = dataSource;
+    const generation = this.#generation;
+    queueMicrotask(() => {
+      // Superseded by setDataSource(), refresh(), detach(), or another cache discard.
+      if (generation !== this.#generation || this.pendingInitialSource !== dataSource) return;
+      // State-restore notifications (e.g. MultiSort's batched sort-change) may
+      // be queued after attach() schedules this fetch. Let those same-turn
+      // notifications update the model before capturing the initial request.
+      queueMicrotask(() => {
+        if (generation !== this.#generation || this.pendingInitialSource !== dataSource) return;
+        this.pendingInitialSource = null;
+        this.fetchInitialBlock(dataSource);
+      });
+    });
+  }
+
+  /** Load block 0; its landing schedules the render whose afterRender() fills the rest of the viewport. */
+  private fetchInitialBlock(dataSource: ServerSideDataSource): void {
     const blockSize = this.config.pageSize ?? 100;
     const gridId = this.grid?.getAttribute?.('id') ?? undefined;
-    this.fetchBlock(dataSource, 0, blockSize, this.getEnrichmentParams(), gridId, true);
+    void this.fetchBlock(dataSource, 0, blockSize, this.getEnrichmentParams(), gridId, true).catch(() => undefined);
+  }
+
+  /**
+   * Reload root data blocks without clearing the other cached blocks. Existing rows
+   * remain visible until a replacement succeeds; a failed reload leaves them intact.
+   * Block indices are zero-based in the root node space, not the rendered row space.
+   * A changed total or partial block cannot be applied safely; use `refresh()` instead.
+   * Reloads reject if a data-source change, query change, refresh, or detach supersedes them.
+   *
+   * @param blockIndices - Root block numbers to reload, using the configured `pageSize`
+   * @returns Resolves when all requested blocks have settled successfully
+   * @throws When a block fails, the total changes, the indices are invalid, the source is unsupported, or the reload is superseded
+   * @since 3.12.0
+   */
+  async reloadBlocks(blockIndices: readonly number[]): Promise<void> {
+    if (!this.dataSource) throw new Error('reloadBlocks() requires an active data source');
+    if (isUrlDataSource(this.dataSource)) {
+      throw new Error('reloadBlocks() is not supported by the cached data-src source; provide a dataSource instead');
+    }
+
+    const blockSize = this.config.pageSize ?? 100;
+    const blocks = [...new Set(blockIndices)];
+    for (const blockNum of blocks) {
+      if (!Number.isInteger(blockNum) || blockNum < 0)
+        throw new RangeError('blockIndices must be non-negative integers');
+      if (!this.totalNodeCountKnown && !this.infiniteScrollMode && this.loadedBlocks.has(blockNum)) {
+        throw new Error('reloadBlocks() cannot verify root offsets without a known totalNodeCount; call refresh()');
+      }
+      if (
+        this.totalNodeCountKnown &&
+        !this.infiniteScrollMode &&
+        (this.totalNodeCount === 0 ? blockNum > 0 : blockNum * blockSize >= this.totalNodeCount)
+      ) {
+        throw new RangeError(`Block ${blockNum} is past totalNodeCount`);
+      }
+    }
+
+    const dataSource = this.dataSource;
+    const generation = this.#generation;
+    const assertCurrent = (): void => {
+      if (this.dataSource !== dataSource || this.#generation !== generation) {
+        throw new Error('reloadBlocks() was superseded by a data-source or query change');
+      }
+    };
+    const enrichment = this.getEnrichmentParams();
+    const gridId = this.grid?.getAttribute?.('id') ?? undefined;
+    const requests: Promise<void>[] = [];
+    const maxConcurrentRequests = this.config.maxConcurrentRequests ?? 2;
+    let rejectRequestedFailure!: (reason: unknown) => void;
+    const requestFailure = new Promise<never>((_resolve, reject) => {
+      rejectRequestedFailure = reject;
+    });
+    void requestFailure.catch(() => undefined);
+
+    for (const blockNum of blocks) {
+      assertCurrent();
+      let request = this.blockRequests.get(blockNum);
+      while (!request && this.loadingBlocks.size >= maxConcurrentRequests) {
+        const activeRequests = [...this.blockRequests.values()];
+        if (activeRequests.length === 0) break;
+        const capacity = Promise.race(
+          activeRequests.map((active) =>
+            active.then(
+              () => undefined,
+              () => undefined,
+            ),
+          ),
+        );
+        await Promise.race([capacity, requestFailure]);
+        assertCurrent();
+        request = this.blockRequests.get(blockNum);
+      }
+
+      if (!request) {
+        const startNode = blockNum * blockSize;
+        request = this.fetchBlock(dataSource, blockNum, blockSize, enrichment, gridId, false, {
+          startNode,
+          endNode: startNode + blockSize,
+          wasCached: this.loadedBlocks.has(blockNum),
+        });
+      } else {
+        const startNode = blockNum * blockSize;
+        const requestContext = this.blockRequestReplacements.get(blockNum);
+        if (requestContext && !requestContext.replacement) {
+          requestContext.replacement = {
+            startNode,
+            endNode: startNode + blockSize,
+            wasCached: this.loadedBlocks.has(blockNum),
+          };
+        }
+      }
+      requests.push(request);
+      void request.catch(rejectRequestedFailure);
+    }
+
+    await Promise.all(requests);
+    assertCurrent();
   }
 
   /**
@@ -871,6 +1214,7 @@ export class ServerSidePlugin extends BaseGridPlugin<ServerSideConfig> {
    * grid keeps rendering placeholders; nothing is fetched until the next scroll.
    */
   purgeCache(): void {
+    this.pendingInitialSource = null;
     this.discardCache(false);
   }
 

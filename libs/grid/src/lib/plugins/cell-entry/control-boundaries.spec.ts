@@ -106,7 +106,7 @@ describe('CellEntry shared control boundaries', () => {
       const { grid, entry, handled } = await setup(kind === 'checkbox');
       const activate = vi.fn();
       const cellClick = vi.fn();
-      const pluginKeys = vi.spyOn(grid, '_dispatchKeyDown');
+      const pluginKeys = vi.spyOn(grid._pluginManager!, 'onKeyDown');
       grid.addEventListener('cell-activate', activate);
       grid.addEventListener('cell-click', cellClick);
       grid.focusCell(0, 'value');
@@ -146,7 +146,7 @@ describe('CellEntry shared control boundaries', () => {
     'navigates from the actual disclosure cell without plugin dispatch (reverse %s, implicit %s)',
     async (reverse, implicit) => {
       const { grid } = await setup(false, reverse, implicit);
-      const pluginKeys = vi.spyOn(grid, '_dispatchKeyDown');
+      const pluginKeys = vi.spyOn(grid._pluginManager!, 'onKeyDown');
       const activate = vi.fn();
       grid.addEventListener('cell-activate', activate);
       for (const kind of ['tree', 'detail']) {

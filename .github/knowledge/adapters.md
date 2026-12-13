@@ -13,7 +13,7 @@ related: [adapters-react, adapters-vue, adapters-angular, grid-core, grid-featur
 - PATTERN: one singleton adapter per app — module load (React/Vue) or DI (Angular); MUST register BEFORE the grid parses light DOM.
 - FLOW: light-DOM parse → `processConfig()` wraps components in bridge fns → renderer call → bridge mounts into the cell.
 - INTERFACE: `processConfig`, `createComponentRenderer`, `createComponentEditor`, `releaseCell`, plus `CORE_CONSUMED_ADAPTER_METHODS`.
-- DECIDED (#330): `beginBatch?()` / `endBatch?()` defer per-cell teardown across bulk `releaseCell` loops (`_clearRowPool`, `renderVisibleRows` pool-shrink, `renderInlineRow` pre-wipe). Calls NEST — outermost `endBatch` flushes. Vue/Angular no-op.
+- DECIDED (#330): `beginBatch?()` / `endBatch?()` defer per-cell teardown across bulk `releaseCell` loops (`_clearRowPool`, `renderVisibleRows` (one outer batch spanning `syncRowPool` shrink + render pass, #813), `renderInlineRow` pre-wipe). Calls NEST — outermost `endBatch` flushes. Vue no-op; Angular defers renderer refs (adapters-angular.md).
 - INVARIANT (#518): `FrameworkAdapter.unmount(container)` MUST dispose every framework root CONTAINED in it, not just one keyed on it; core calls it on wrapper overlays (`.tbw-cell-loading-overlay`) before removal.
 - DECIDED (#338/#340, reverted): adapter Context / `InjectionKey` / `InjectionToken` are plain module constants, MUST NOT route through `globalThis` (WHY: grid-core.md § shared-store). Micro-frontend `customElements.define` collision: #339.
 - TENSION: WeakMap fallback (WeakMap → field name → factory; re-renders create new DOM); Portal/Teleport bridges own component lifecycle outside the framework tree.
@@ -55,7 +55,7 @@ related: [adapters-react, adapters-vue, adapters-angular, grid-core, grid-featur
 - `registerDetailRendererBridge` / `registerResponsiveCardRendererBridge` — `{react,vue}-grid-adapter.ts` / Angular `internal/feature-bridges.ts` ← `features/master-detail`, `features/responsive`: template/component → renderer fn.
 - `registerPostMountRefresh(name, fn)` / `notifyPostMount` — `post-mount-refresh-hooks.ts` (React + Vue) ← `features/master-detail`, `features/responsive`: re-kick plugins after children commit.
 - `registerChildFeatureDetector(name, fn)` / `detectChildFeatures` — `child-feature-detector.ts` (**React only**) ← pre-registered at `data-grid.tsx` module load, NOT side-effect imports (so `<GridDetailPanel>` works without `features/master-detail`): scans children by `displayName` → partial `FeatureProps`.
-- `registerFeaturePropKey(name)` / `getFeaturePropKeys` — `feature-prop-keys.ts` (React + Vue) ← built-ins self-register at load; extracted from `...rest`/declared props before `createPluginsFromFeatures`.
+- `registerFeaturePropKey(name)` / `getFeaturePropKeys` — `feature-prop-keys.ts` (React + Vue) ← built-ins self-register at load; extracted from React `...rest` or Vue props/registered attrs before `createPluginsFromFeatures` (Vue details: `adapters-vue.md`).
 - `registerFeatureConfigPreprocessor(name, fn)` / `getFeatureConfigPreprocessor` — `internal/feature-extensions.ts` (**Angular only**) ← `features/{grouping-columns,grouping-rows,pinned-rows,master-detail,responsive,filtering}`: `TemplateRef`/`Component` in feature config → renderer fns; invoked by `Grid.createFeaturePlugins`.
 - `registerTemplateBridge` (**Angular only**) — `internal/feature-extensions.ts` ← `features/master-detail`, `features/responsive`: wires `<tbw-grid-detail>` / `<tbw-grid-responsive-card>` in `ngAfterContentInit`.
 - DECIDED (#356 phase 7): each adapter ships ONLY registries it invokes — React adds `registerChildFeatureDetector`; Vue omits it (slots carry templates, not feature signals); Angular lacks it plus `registerFeaturePropKey`/`registerPostMountRefresh` (per-feature `@Input()` directives, no `{...rest}`; `ngAfterContentInit` covers post-mount). RULED OUT: uncalled registries for parity (dead code).
@@ -90,8 +90,14 @@ related: [adapters-react, adapters-vue, adapters-angular, grid-core, grid-featur
 
 - DECIDED: core MUST call `grid.__frameworkAdapter?.releaseCell?.(cell)` BEFORE any sync wipe (`innerHTML=''` / `replaceChildren()`) of a cell holding adapter renderer DOM, else the next commit throws `NotFoundError: removeChild`.
 - COVERED: `editor-injection.ts` (open editor); `renderVisibleRows` pool-shrink (`core/internal/rows.ts`); `_clearRowPool` (`grid.ts`); all guarded by `cell.firstElementChild`.
-- TENSION: `GroupingRowsPlugin.ts` and `pinned-rows.ts` have `rowEl.innerHTML=''` paths without `releaseCell` (rely on `PortalBoundary`).
+- TENSION: `pinned-rows.ts` has `rowEl.innerHTML=''` paths without `releaseCell` (rely on `PortalBoundary`). GroupingRows resolved (#813): `#releaseRowContent` (`unmount(row)` + `clearRowForRebuild`) runs before default/string/new-element group-row writes; same-host element results are exempt.
 - TESTS: `rows.spec.ts > releases cells when pool shrinks` + per-adapter coverage.
+
+## per-grid adapter ownership (#812)
+
+- INVARIANT: core light-DOM parsing MUST resolve `element.closest(...).__frameworkAdapter` before the shared adapter registry. Global registries may provide fallback/delegating adapters, but they must not override the element's owning grid.
+- INVARIANT: Angular's per-grid `GridAdapter` is stored only on `tbw-grid.__frameworkAdapter`; `ngOnDestroy` destroys it and removes the property. Angular MUST NOT append per-grid instances to `GridElement.registerAdapter()`.
+- TESTS: `columns.spec.ts > prefers the owning grid adapter over a first-registered global adapter`.
 
 ## a11y tree is core-only
 
@@ -102,6 +108,7 @@ related: [adapters-react, adapters-vue, adapters-angular, grid-core, grid-featur
 ## feature-prop bridging (gh #356)
 
 - FLOW: feature props (React `<DataGrid selection="range" editing="dblclick" />`, Vue `:selection="'range'"`, Angular `[selection]="'range'"`) → `createPluginsFromFeatures()` → factories → `gridConfig.plugins`.
+- INVARIANT (#684): React/Angular clear a previously applied config when its last feature or override disappears; initial absence leaves the element untouched. Vue always supplies a merged config. Specs: `data-grid.spec.tsx`, `grid-feature-toggle.spec.ts`, `TbwGrid.spec.ts`.
 - DECIDED: all three derive `FeatureName = Exclude<keyof FeatureConfig, '__brand'>` from core's augmentable interface (third-party features auto-join). Strict-additive: `feature-registry.spec.ts`.
 - INVARIANT (augmentation barrels): a new core feature goes into ALL THREE types-only `internal/feature-augmentations.ts` barrels + the React/Vue subpath in the same PR. Angular: `import type {} from '@toolbox-web/grid/features/<name>'`, pulled by `feature-registry.ts` via a **bare** `import './internal/feature-augmentations'` (tsc keeps it for ng-packagr). React/Vue: `export type { _Augmentation as _<Name>Augmentation } from '@toolbox-web/grid/features/<name>'`, ALSO in every `libs/grid-{react,vue}/src/features/*.ts` from its CORE subpath (`features/grouping-*`, NOT the plugin) — vite-plugin-dts STRIPS bare imports from `.d.ts`. Verify: `bun nx run-many -t typedoc -p grid-react,grid-vue,grid-angular`.
 - SYMPTOMS: `TS2345: … '"selection"' … type 'never'` (Angular build) · `TS2322: Type '"filtering"' is not assignable to type 'FeatureName'` (`nx typedoc` only) · `TS2353` in a dist consumer importing `features/<name>`.
@@ -123,6 +130,7 @@ related: [adapters-react, adapters-vue, adapters-angular, grid-core, grid-featur
 ## parity audit (2026-08, pre-3.0 sweep)
 
 - INVARIANT (column props): expose ONLY props core reads — `parseLightDomColumns()` (`core/internal/columns.ts`): `field, type, header, sortable, width, minWidth|min-width, order, resizable, options`; plugins add `editable`, `hidden`+`lock-visible`, `pinned`. Core `ColumnConfig` has NO `align`/`maxWidth`.
+- INVARIANT (boolean column props): omitted → NO attribute (inherit defaults); explicit `false` → `attr="false"`. React 19 drops custom-element attrs set to `false` → `GridColumn` sends `String(v)` (not `hidden`: native property, `"false"` is truthy). Vue: `adapters-vue.md`. Tests: `grid-column.spec.ts`, `TbwGridColumn.spec.ts`.
 - INVARIANT (tool panel props): `id, title, icon, tooltip, order` only (`plugins/shell/shell.ts` ~l.492). Vue `label` = alias for `title`.
 - INVARIANT (accessors): all 5 feature accessors expose `isReady` in all 3; `useGrid`/`injectGrid` expose `ready()`. SINGLE impl per adapter: `useGridIsReady(getGrid)` (`@internal`; React `lib/use-grid-is-ready.ts` + Vue mirror), used by `useGrid` + accessors; never re-inline. Angular tracks inline (signals, no hook boundary). Guard: `src/features/accessor-parity.spec.ts` (React+Vue).
 - REMOVED (no-ops, zero reads in `libs/grid/src`, non-breaking): Vue `TbwGridColumn.align`/`maxWidth`, `TbwGridToolPanel.position`/`width`; React `GridColumn.format`/`multi`, `data-has-format`/`data-has-options` markers.

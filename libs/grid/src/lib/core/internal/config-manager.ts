@@ -20,6 +20,7 @@ import type {
   ColumnSortState,
   ColumnState,
   FitMode,
+  FrameworkAdapter,
   GridColumnState,
   GridConfig,
   GridHost,
@@ -36,6 +37,8 @@ import { renderHeader } from './header';
 import { inferColumns, overlayInferred } from './inference';
 import { RenderPhase } from './render-scheduler';
 import { compileTemplate } from './sanitize';
+import { restoreSort } from './sorting';
+import { accessorCacheIdentity } from './value-accessor';
 
 /** Debounce timeout for state change events */
 const STATE_CHANGE_DEBOUNCE_MS = 100;
@@ -51,6 +54,22 @@ const ROW_HEIGHT_VAR = '--tbw-row-height';
 const NON_INHERITABLE_TYPE_DEFAULT_KEYS = new Set(['field', 'header', 'order', 'group', 'hidden', 'utility']);
 
 /**
+ * Keys never copied from the framework adapter's `getTypeDefault`: the
+ * non-inheritable ones, plus those the grid resolves from the adapter lazily,
+ * per use (`resolveRenderer`/`resolveFormat`, editor resolution, export). The
+ * latter keep their precedence against light-DOM templates and pick up live
+ * `GridTypeProvider` updates (#942).
+ */
+const ADAPTER_SKIPPED_TYPE_DEFAULT_KEYS: ReadonlySet<string> = new Set([
+  ...NON_INHERITABLE_TYPE_DEFAULT_KEYS,
+  'renderer',
+  'viewRenderer',
+  'format',
+  'editor',
+  'editorParams',
+]);
+
+/**
  * Copy every own key of the matching type default onto each column that does
  * not already define it.
  *
@@ -58,15 +77,19 @@ const NON_INHERITABLE_TYPE_DEFAULT_KEYS = new Set(['field', 'header', 'order', '
  * `filterable`, …) work without core knowing about them. Runs before the
  * per-column defaults so a type default can override `sortable`/`resizable`.
  */
-function applyTypeDefaults<T>(columns: ColumnInternal<T>[], typeDefaults: Record<string, TypeDefault<T>>): void {
+function applyTypeDefaults<T>(
+  columns: ColumnInternal<T>[],
+  lookup: (type: string) => TypeDefault<T> | undefined,
+  skipKeys: ReadonlySet<string> = NON_INHERITABLE_TYPE_DEFAULT_KEYS,
+): void {
   for (const column of columns) {
-    const typeDefault = column.type ? typeDefaults[column.type] : undefined;
+    const typeDefault = column.type ? lookup(column.type) : undefined;
     if (!typeDefault) continue;
 
     // Reflect, not an indexed cast: the copy is key-driven, so neither side can
     // be walked through its declared shape.
     for (const key of Object.keys(typeDefault)) {
-      if (NON_INHERITABLE_TYPE_DEFAULT_KEYS.has(key)) continue;
+      if (skipKeys.has(key)) continue;
       const value: unknown = Reflect.get(typeDefault, key);
       if (value === undefined) continue;
       if (Reflect.get(column, key) != null) continue;
@@ -77,6 +100,19 @@ function applyTypeDefaults<T>(columns: ColumnInternal<T>[], typeDefaults: Record
       Reflect.set(column, key, value);
     }
   }
+}
+
+/** Fill column gaps from the framework adapter's app-level type defaults (#942). */
+function applyAdapterTypeDefaults<T>(columns: ColumnInternal<T>[], grid: GridHost<T>): void {
+  const adapter = grid.__frameworkAdapter;
+  if (!adapter?.getTypeDefault) return;
+  // Adapters build fresh bridged wrappers per call — look each type up once.
+  const lookedUp = new Map<string, TypeDefault<T> | undefined>();
+  const lookup = (type: string) => {
+    if (!lookedUp.has(type)) lookedUp.set(type, adapter.getTypeDefault?.<T>(type, grid._hostElement));
+    return lookedUp.get(type);
+  };
+  applyTypeDefaults(columns, lookup, ADAPTER_SKIPPED_TYPE_DEFAULT_KEYS);
 }
 
 /**
@@ -123,7 +159,15 @@ export class ConfigManager<T = unknown> {
   #stateChangeTimeoutId?: ReturnType<typeof setTimeout>;
   #lightDomDebounceTimer?: ReturnType<typeof setTimeout>;
   #initialColumnState?: GridColumnState;
+  #inferencePending = false;
+  /**
+   * States applied while inference was pending, replayed in order once rows arrive (#735).
+   * Cleared when a source change rebuilds the effective columns (which discards the applied state).
+   */
+  #deferredStates: GridColumnState[] = [];
   #grid: GridHost<T>;
+  /** The `__frameworkAdapter` whose type defaults the current merge applied (#942). */
+  #mergedAdapter?: FrameworkAdapter;
   /** Whether the inline `--tbw-row-height` on the host was written by us and may be cleared. */
   #ownsRowHeightVar = false;
 
@@ -181,6 +225,21 @@ export class ConfigManager<T = unknown> {
   /** Set initial column state */
   set initialColumnState(value: GridColumnState | undefined) {
     this.#initialColumnState = value;
+  }
+
+  /**
+   * True when the last merge would have inferred columns but had no rows to infer from
+   * (`'auto'` with no provided columns, or `'merge'`). Rows arriving later must re-merge (#735).
+   */
+  get inferencePending(): boolean {
+    return this.#inferencePending;
+  }
+
+  /** Take (and clear) the column states deferred while inference was pending. */
+  takeDeferredStates(): GridColumnState[] {
+    const states = this.#deferredStates;
+    this.#deferredStates = [];
+    return states;
   }
   // #endregion
 
@@ -268,6 +327,15 @@ export class ConfigManager<T = unknown> {
    * resetState() clones originalConfig back to effectiveConfig.
    */
   merge(): void {
+    // The adapter's type defaults are a merge source (#942); React/Vue attach the
+    // adapter in a mount effect that can land after the first merge. An
+    // adapter-only rebuild keeps states deferred for the first rows.
+    const adapterOnly = this.#grid.__frameworkAdapter !== this.#mergedAdapter && !this.#sourcesChanged;
+    if (this.#grid.__frameworkAdapter !== this.#mergedAdapter) {
+      this.#mergedAdapter = this.#grid.__frameworkAdapter;
+      this.#sourcesChanged = true;
+    }
+
     // Only rebuild when sources have actually changed.
     // Exception: always rebuild if we don't have columns yet (inference may be needed)
     const hasColumns = (this.#effectiveConfig.columns?.length ?? 0) > 0;
@@ -279,6 +347,7 @@ export class ConfigManager<T = unknown> {
     const base = this.#collectAllSources();
 
     // Mark sources as processed
+    if (this.#sourcesChanged && !adapterOnly) this.#deferredStates = [];
     this.#sourcesChanged = false;
 
     // Freeze as the new original config (immutable reference point)
@@ -307,7 +376,17 @@ export class ConfigManager<T = unknown> {
 
     // Deep clone columns (they may have runtime-mutable state)
     if (config.columns) {
-      clone.columns = config.columns.map((col) => ({ ...col }));
+      clone.columns = config.columns.map((col) => {
+        const c: ColumnInternal<T> & { [accessorCacheIdentity]: object } = { ...col, [accessorCacheIdentity]: {} };
+        const freshOrder = c.order != null && c.__placedOrder !== c.order ? c.order : undefined;
+        // Record the `order` the clone is already placed by, so feeding runtime columns back as a
+        // source doesn't re-apply it to a pinned/reordered list (#629). Source objects stay unmarked.
+        if (c.order != null) c.__placedOrder = c.order;
+        else delete c.__placedOrder; // a cleared `order` set again later must count as a change
+        if (freshOrder != null) c.__freshOrder = freshOrder;
+        else delete c.__freshOrder;
+        return c;
+      });
     }
 
     // Deep clone shell if present
@@ -378,28 +457,26 @@ export class ConfigManager<T = unknown> {
    */
   #collectAllSources(): GridConfig<T> {
     const base: GridConfig<T> = this.#gridConfig ? { ...this.#gridConfig } : {};
-    const configColumns: ColumnConfig<T>[] = Array.isArray(base.columns) ? [...base.columns] : [];
 
-    // Light DOM cached parse - clone to avoid mutation
+    // The `columns` prop has the highest structural precedence and replaces `gridConfig.columns`.
+    // Shallow-clone every source column: ordering, type defaults and per-column defaults below
+    // write onto these objects, and the array is frozen as `#originalConfig.columns`. Writing to
+    // the caller's objects crashed frozen/reused sources and leaked type defaults between merges (#736).
+    const programmatic: ColumnConfig<T>[] = this.#columns?.length
+      ? this.#columns
+      : Array.isArray(base.columns)
+        ? base.columns
+        : [];
+    const sourceCols = programmatic.map((c) => ({ ...c }));
     const domCols: ColumnConfig<T>[] = (this.#lightDomColumnsCache ?? []).map((c) => ({
       ...c,
     })) as ColumnConfig<T>[];
 
-    // Use mergeColumns to combine config columns with light DOM columns
-    // This handles all the complex merge logic including templates and renderers
+    // Combine programmatic columns with light DOM columns (templates, renderers, attributes)
     let columns: ColumnInternal<T>[] = mergeColumns(
-      configColumns as ColumnInternal<T>[],
+      sourceCols as ColumnInternal<T>[],
       domCols as ColumnInternal<T>[],
     ) as ColumnInternal<T>[];
-
-    // Columns prop highest structural precedence (overrides merged result)
-    if (this.#columns && (this.#columns as ColumnConfig<T>[]).length) {
-      // When columns prop is set, merge with light DOM columns for renderers/templates
-      columns = mergeColumns(
-        this.#columns as ColumnInternal<T>[],
-        domCols as ColumnInternal<T>[],
-      ) as ColumnInternal<T>[];
-    }
 
     // Inference. Mode resolved from standalone source (prop/attribute) then gridConfig.
     const rows = this.#grid.sourceRows;
@@ -407,12 +484,16 @@ export class ConfigManager<T = unknown> {
     if (inferenceMode === 'merge' && rows.length) {
       // Always infer the full column set from data, then overlay provided columns by field.
       const inferred = inferColumns(rows as Record<string, unknown>[]).columns as ColumnInternal<T>[];
+      // The overlay rebuilds positions in data-key order, so no column still sits where `order` placed it.
+      // Every column here is a merge-owned copy, so the marker is stripped in place (PR #639).
       columns = overlayInferred(inferred, columns);
+      for (const c of columns) delete c.__placedOrder;
     } else if (columns.length === 0 && rows.length) {
       // 'auto' (default): infer only when nothing was provided.
       const result = inferColumns(rows as Record<string, unknown>[]);
       columns = result.columns as ColumnInternal<T>[];
     }
+    this.#inferencePending = !rows.length && (inferenceMode === 'merge' || columns.length === 0);
 
     // Declarative light-DOM <tbw-grid-type> defaults are merged with
     // programmatic `gridConfig.typeDefaults`.
@@ -445,9 +526,12 @@ export class ConfigManager<T = unknown> {
 
       // Type defaults fill gaps before the per-column defaults below, so a type
       // default can still override `sortable` / `resizable`.
-      if (base.typeDefaults) {
-        applyTypeDefaults(columns, base.typeDefaults);
+      // Precedence: column > gridConfig.typeDefaults > framework adapter default.
+      const typeDefaults = base.typeDefaults;
+      if (typeDefaults) {
+        applyTypeDefaults(columns, (type) => typeDefaults[type]);
       }
+      applyAdapterTypeDefaults(columns, this.#grid);
 
       // Apply per-column defaults
       columns.forEach((c) => {
@@ -468,6 +552,9 @@ export class ConfigManager<T = unknown> {
       });
 
       base.columns = columns as ColumnConfig<T>[];
+    } else if (base.columns) {
+      // Never freeze the caller's (empty) `gridConfig.columns` array.
+      base.columns = [];
     }
 
     // Individual prop overrides
@@ -482,8 +569,9 @@ export class ConfigManager<T = unknown> {
     // ========================================================================
     this.#grid._pluginManager?.processConfig?.(base);
 
-    // Store columnState from gridConfig if not already set
-    if (base.columnState && !this.#initialColumnState) {
+    // Store columnState from gridConfig if not already set. Only on a real source change: the
+    // "no columns yet" rebuild would re-queue an already-consumed preset on every flush (#735).
+    if (base.columnState && !this.#initialColumnState && this.#sourcesChanged) {
       this.#initialColumnState = base.columnState;
     }
 
@@ -510,10 +598,12 @@ export class ConfigManager<T = unknown> {
 
         // Include width if set
         const internalCol = col as ColumnInternal<T>;
-        if (internalCol.__renderedWidth !== undefined) {
-          state.width = internalCol.__renderedWidth;
-        } else if (col.width !== undefined) {
-          state.width = typeof col.width === 'string' ? parseFloat(col.width) : col.width;
+        if (typeof internalCol.__renderedWidth === 'number') {
+          if (Number.isFinite(internalCol.__renderedWidth)) {
+            state.width = internalCol.__renderedWidth;
+          }
+        } else if (typeof col.width === 'number' && Number.isFinite(col.width)) {
+          state.width = col.width;
         }
 
         // Include sort state
@@ -542,7 +632,51 @@ export class ConfigManager<T = unknown> {
    */
   applyState(state: GridColumnState, plugins: BaseGridPlugin[]): void {
     if (!state.columns || state.columns.length === 0) return;
+    if (this.#inferencePending) this.#deferredStates.push(state);
+    this.#applyColumnAttributes(state);
 
+    // Apply sort state
+    const sortedByPriority = state.columns
+      .filter((s) => s.sort !== undefined)
+      .sort((a, b) => (a.sort?.priority ?? 0) - (b.sort?.priority ?? 0));
+
+    if (sortedByPriority.length > 0) {
+      const primarySort = sortedByPriority[0];
+      if (primarySort.sort) {
+        restoreSort(this.#grid, {
+          field: primarySort.field,
+          direction: primarySort.sort.direction === 'asc' ? 1 : -1,
+        });
+      }
+    } else {
+      restoreSort(this.#grid, null);
+    }
+
+    // Let plugins apply their state
+    for (const plugin of plugins) {
+      if (plugin.applyColumnState) {
+        for (const colState of state.columns) {
+          plugin.applyColumnState(colState.field, colState);
+        }
+      }
+      plugin.onColumnStateOrderApplied?.();
+    }
+  }
+
+  /**
+   * Replay the column attributes (width, visibility, order) of states deferred while inference
+   * was pending, after the inference re-merge re-cloned them away (#735). Sort and plugin models
+   * live outside the columns and survive the merge, so they are NOT replayed (that would undo
+   * changes made since the restore).
+   */
+  replayColumnStates(states: GridColumnState[], plugins: BaseGridPlugin[]): void {
+    if (!states.length) return;
+    for (const state of states) this.#applyColumnAttributes(state);
+    for (const plugin of plugins) plugin.onColumnStateOrderApplied?.();
+  }
+
+
+  #applyColumnAttributes(state: GridColumnState): void {
     const allColumns = this.columns;
     const stateMap = new Map(state.columns.map((s) => [s.field, s]));
 
@@ -553,7 +687,7 @@ export class ConfigManager<T = unknown> {
 
       const updated: ColumnInternal<T> = { ...col };
 
-      if (s.width !== undefined) {
+      if (typeof s.width === 'number' && Number.isFinite(s.width)) {
         updated.width = s.width;
         updated.__renderedWidth = s.width;
       }
@@ -571,34 +705,7 @@ export class ConfigManager<T = unknown> {
       const orderB = stateMap.get(b.field)?.order ?? Infinity;
       return orderA - orderB;
     });
-
     this.columns = updatedColumns;
-
-    // Apply sort state
-    const sortedByPriority = state.columns
-      .filter((s) => s.sort !== undefined)
-      .sort((a, b) => (a.sort?.priority ?? 0) - (b.sort?.priority ?? 0));
-
-    if (sortedByPriority.length > 0) {
-      const primarySort = sortedByPriority[0];
-      if (primarySort.sort) {
-        this.#grid._sortState = {
-          field: primarySort.field,
-          direction: primarySort.sort.direction === 'asc' ? 1 : -1,
-        };
-      }
-    } else {
-      this.#grid._sortState = null;
-    }
-
-    // Let plugins apply their state
-    for (const plugin of plugins) {
-      if (plugin.applyColumnState) {
-        for (const colState of state.columns) {
-          plugin.applyColumnState(colState.field, colState);
-        }
-      }
-    }
   }
 
   /**
@@ -611,9 +718,10 @@ export class ConfigManager<T = unknown> {
   resetState(plugins: BaseGridPlugin[]): void {
     // Clear initial state
     this.#initialColumnState = undefined;
+    this.#deferredStates = [];
 
     // Reset sort state
-    this.#grid._sortState = null;
+    restoreSort(this.#grid, null);
 
     // Clone original config back to effective (discards all runtime changes)
     this.#effectiveConfig = this.#cloneConfig(this.#originalConfig);
@@ -632,6 +740,7 @@ export class ConfigManager<T = unknown> {
           });
         }
       }
+      plugin.onColumnStateOrderApplied?.();
     }
 
     // Request state change notification
@@ -801,7 +910,7 @@ export class ConfigManager<T = unknown> {
     // bumps __rowRenderEpoch, forcing full cell rebuilds (renderInlineRow) instead of
     // content-only patches (fastPatchRow). Without this, body cells retain stale
     // data-field/data-col attributes and the FLIP animation applies wrong deltas.
-    this.#grid._requestSchedulerPhase(RenderPhase.COLUMNS, 'configManager');
+    this.#grid._requestSchedulerPhase(RenderPhase.COLUMNS);
   }
   // #endregion
 
@@ -918,36 +1027,13 @@ export class ConfigManager<T = unknown> {
 
     this.#lightDomObserver = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
-        // Check added nodes
-        for (const node of mutation.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          const el = node as Element;
-          const tagName = el.tagName.toLowerCase();
-
-          // Check if any handler is interested in this element
-          if (this.#lightDomHandlers.has(tagName)) {
-            pendingCallbacks.add(tagName);
-          }
-        }
-
-        // Check removed nodes
-        for (const node of mutation.removedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-          const el = node as Element;
-          const tagName = el.tagName.toLowerCase();
-
-          if (this.#lightDomHandlers.has(tagName)) {
-            pendingCallbacks.add(tagName);
-          }
-        }
-
-        // Check for attribute changes
-        if (mutation.type === 'attributes' && mutation.target.nodeType === Node.ELEMENT_NODE) {
-          const el = mutation.target as Element;
-          const tagName = el.tagName.toLowerCase();
-          if (this.#lightDomHandlers.has(tagName)) {
-            pendingCallbacks.add(tagName);
-          }
+        // Attribute changes concern the target; child-list changes the added/removed nodes.
+        const nodes =
+          mutation.type === 'attributes' ? [mutation.target] : [...mutation.addedNodes, ...mutation.removedNodes];
+        for (const node of nodes) {
+          // Only elements carry a tag name (text/comment nodes do not).
+          const tagName = (node as Element).tagName?.toLowerCase();
+          if (tagName && this.#lightDomHandlers.has(tagName)) pendingCallbacks.add(tagName);
         }
       }
 

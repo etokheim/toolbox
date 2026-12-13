@@ -21,3 +21,10 @@ Core limits live in `tools/core-bundle-budget.ts` (176 KiB raw / 52.5 KiB gzip,
 Nx tooling tests and `.github/copilot-instructions.md` for the user's standing
 permission to make justified future increases. That permission does not authorize
 commits or remote operations.
+## Local validation
+
+Run `bun run check` before committing; `--dry-run` previews its task selection and
+`--base <ref>` overrides the default `origin/main` merge base.
+Code changes use Nx-cached affected builds, incremental lint, and changed/related tests.
+Docs checks run only for changes under `apps/docs/`; other markdown needs formatting only.
+Full affected lint/test/build stays in CI, not as an automatic local prerequisite.

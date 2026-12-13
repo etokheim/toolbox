@@ -6,6 +6,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ColumnConfig } from '../types';
 import { BaseGridPlugin, type PluginManifest } from './base-plugin';
 import { PluginManager } from './plugin-manager';
 import type { GridElementRef } from './types';
@@ -255,6 +256,58 @@ describe('PluginManager hookPriority', () => {
       expect(manager.renderRow({ id: 1 }, rowEl, 1)).toBe(true);
       expect(executionOrder).toEqual(['placeholder', 'card']);
     });
+
+    it('should order orderColumns by priority and chain each result (#604)', () => {
+      class Observer extends BaseGridPlugin {
+        static override readonly manifest: PluginManifest = { hookPriority: { orderColumns: 100 } };
+        readonly name = 'observer';
+        seen: string[] = [];
+        override orderColumns(columns: readonly ColumnConfig[]): ColumnConfig[] {
+          executionOrder.push('observer');
+          this.seen = columns.map((c) => c.field);
+          return [...columns];
+        }
+      }
+      class Reverser extends BaseGridPlugin {
+        readonly name = 'reverser';
+        override orderColumns(columns: readonly ColumnConfig[]): ColumnConfig[] {
+          executionOrder.push('reverser');
+          return [...columns].reverse();
+        }
+      }
+      // Attached first, but priority 100 must run after the default-priority reorder.
+      const observer = new Observer();
+      manager.attachAll([observer, new Reverser()]);
+
+      manager.orderColumns([{ field: 'a' }, { field: 'b' }]);
+      expect(executionOrder).toEqual(['reverser', 'observer']);
+      expect(observer.seen).toEqual(['b', 'a']);
+    });
+
+    it('should chain windowColumns and return the input untouched without windowing plugins (#603)', () => {
+      const input: ColumnConfig[] = [{ field: 'a' }, { field: 'b' }, { field: 'c' }];
+      expect(manager.windowColumns(input)).toBe(input);
+
+      class DropFirst extends BaseGridPlugin {
+        readonly name = 'dropFirst';
+        override windowColumns(columns: readonly ColumnConfig[]): readonly ColumnConfig[] {
+          executionOrder.push('dropFirst');
+          return columns.slice(1);
+        }
+      }
+      class DropLast extends BaseGridPlugin {
+        static override readonly manifest: PluginManifest = { hookPriority: { windowColumns: -1 } };
+        readonly name = 'dropLast';
+        override windowColumns(columns: readonly ColumnConfig[]): readonly ColumnConfig[] {
+          executionOrder.push('dropLast');
+          return columns.slice(0, -1);
+        }
+      }
+      manager.attachAll([new DropFirst(), new DropLast()]);
+
+      expect(manager.windowColumns(input).map((c) => c.field)).toEqual(['b']);
+      expect(executionOrder).toEqual(['dropLast', 'dropFirst']);
+    });
   });
 
   describe('cache invalidation', () => {
@@ -417,6 +470,41 @@ describe('PluginManager hookPriority', () => {
       }
       manager.attachAll([new Top()]);
       expect(names()).toEqual(['leaf', 'middle', 'top']);
+    });
+  });
+
+  describe('soft dependency validation (#919)', () => {
+    class Target extends BaseGridPlugin {
+      readonly name = 'target';
+    }
+    class SoftDependent extends BaseGridPlugin {
+      static override readonly dependencies = [{ name: 'target', required: false, severity: 'warn' as const }];
+      readonly name = 'softDependent';
+    }
+    class HardDependent extends BaseGridPlugin {
+      static override readonly dependencies = [{ name: 'target' }];
+      readonly name = 'hardDependent';
+    }
+    let warn: ReturnType<typeof vi.spyOn>;
+    beforeEach(() => {
+      warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    });
+    afterEach(() => warn.mockRestore());
+
+    it('does not report a soft dependency listed after its dependent', () => {
+      manager.attachAll([new SoftDependent(), new Target()]);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('reports a missing soft dependency once every plugin is attached', () => {
+      manager.attachAll([new SoftDependent()]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0])).toMatch(/recommends TargetPlugin/);
+      expect(manager.getPlugins().map((p) => p.name)).toEqual(['softDependent']);
+    });
+
+    it('keeps the attach-time order check for hard dependencies', () => {
+      expect(() => manager.attachAll([new HardDependent(), new Target()])).toThrow(/requires TargetPlugin/);
     });
   });
 });

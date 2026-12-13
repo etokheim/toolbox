@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { InternalGrid } from '../../core/types';
+import { VirtualizationManager } from '../../core/internal/virtualization-manager';
 import { validatePluginDependencies } from '../../core/internal/validate-config';
 import {
   aggregateValues,
   buildPivot,
   calculateTotals,
+  filterPivotRows,
   flattenPivotRows,
   getColumnTotals,
   getUniqueColumnKeys,
   groupByFields,
+  pivotRowFields,
   resolveDefaultExpanded,
   sortPivotMulti,
   sortPivotRows,
@@ -164,7 +168,15 @@ describe('pivot-model', () => {
 describe('pivot-engine', () => {
   describe('aggregateValues', () => {
     it('preserves built-in aggregation semantics while skipping blanks', () => {
-      const rows = [{ value: null }, { value: 4 }, { value: '' }, { value: 2 }, { value: Number.NaN }, { value: 8 }];
+      const rows = [
+        { value: null },
+        { value: 4 },
+        { value: '' },
+        { value: '   ' },
+        { value: 2 },
+        { value: Number.NaN },
+        { value: 8 },
+      ];
       const valueFields: PivotValueField[] = [
         { field: 'value', aggFunc: 'sum' },
         { field: 'value', aggFunc: 'avg' },
@@ -178,11 +190,18 @@ describe('pivot-engine', () => {
       expect(aggregateValues(rows, [], ['value'], valueFields)).toEqual({
         'value|value|sum': 14,
         'value|value|avg': 14 / 3,
-        'value|value|count': 3,
+        'value|value|count': 7,
         'value|value|min': 2,
         'value|value|max': 8,
         'value|value|first': 4,
         'value|value|last': 8,
+      });
+    });
+
+    it('skips whitespace-only strings on the single-aggregator path (#875)', () => {
+      const rows = [{ value: 5 }, { value: '   ' }, { value: 7 }];
+      expect(aggregateValues(rows, [], ['value'], [{ field: 'value', aggFunc: 'min' }])).toEqual({
+        'value|value': 5,
       });
     });
 
@@ -372,6 +391,51 @@ describe('pivot-engine', () => {
     });
   });
 
+  describe('filterPivotRows', () => {
+    const leaf = (key: string, value: number): PivotRow => ({
+      rowKey: key,
+      rowLabel: key,
+      depth: 1,
+      values: { 'k|v': value },
+      isGroup: false,
+    });
+    const tree = (): PivotRow[] => [
+      {
+        rowKey: 'A',
+        rowLabel: 'A',
+        depth: 0,
+        values: { 'k|v': 3 },
+        isGroup: true,
+        children: [leaf('A1', 1), leaf('A2', 2)],
+      },
+      { rowKey: 'B', rowLabel: 'B', depth: 0, values: { 'k|v': 9 }, isGroup: false },
+    ];
+
+    it('keeps the ancestors of a matching row and does not mutate the input', () => {
+      const rows = tree();
+      const result = filterPivotRows(rows, (r) => r.rowKey === 'A2');
+
+      expect(flattenPivotRows(result).map((r) => r.rowKey)).toEqual(['A', 'A2']);
+      expect(rows[0].children).toHaveLength(2);
+    });
+
+    it('keeps a matching group whose children all fail, without children', () => {
+      const result = filterPivotRows(tree(), (r) => r.rowKey === 'A');
+      expect(result.map((r) => r.rowKey)).toEqual(['A']);
+      expect(result[0].children).toEqual([]);
+    });
+
+    it('returns the same array when every row matches', () => {
+      const rows = tree();
+      expect(filterPivotRows(rows, () => true)).toBe(rows);
+    });
+
+    it('exposes the label, total and value fields to the predicate', () => {
+      const row: PivotRow = { ...leaf('A1', 1), total: 1 };
+      expect(pivotRowFields(row)).toEqual({ __pivotLabel: 'A1', __pivotTotal: 1, 'k|v': 1 });
+    });
+  });
+
   describe('flattenPivotRows', () => {
     it('should flatten nested rows', () => {
       const rows: PivotRow[] = [
@@ -542,6 +606,47 @@ describe('pivot-engine', () => {
       expect(categoryA?.values['value|profit']).toBe(25);
     });
 
+    it('should reaggregate source rows for grand totals with non-additive aggregators (#782)', () => {
+      const rows = [
+        { region: 'EU', quarter: 'Q1', price: 10 },
+        { region: 'EU', quarter: 'Q1', price: 20 },
+        { region: 'EU', quarter: 'Q2', price: 30 },
+        { region: 'US', quarter: 'Q1', price: 100 },
+        { region: 'US', quarter: 'Q2', price: 5 },
+        { region: 'US', quarter: 'Q2', price: 15 },
+      ];
+
+      const result = buildPivot(rows, {
+        rowGroupFields: ['region'],
+        columnGroupFields: ['quarter'],
+        valueFields: [{ field: 'price', aggFunc: 'avg' }],
+      });
+
+      expect(result.totals['Q1|price']).toBeCloseTo(130 / 3);
+      expect(result.totals['Q2|price']).toBeCloseTo(50 / 3);
+      expect(result.rows.find((row) => row.rowKey === 'EU')?.values['Q1|price']).toBe(15);
+      expect(result.rows.find((row) => row.rowKey === 'EU')?.total).toBe(20);
+    });
+
+    it('should count text and blank rows rather than numeric values (#782)', () => {
+      const rows = [
+        { category: 'A', name: 'Alice' },
+        { category: 'A', name: null },
+        { category: 'B', name: 'Bob' },
+        { category: 'B', name: 'Carol' },
+      ];
+
+      const result = buildPivot(rows, {
+        rowGroupFields: ['category'],
+        valueFields: [{ field: 'name', aggFunc: 'count' }],
+      });
+
+      expect(result.rows.find((row) => row.rowKey === 'A')?.values['value|name']).toBe(2);
+      expect(result.rows.find((row) => row.rowKey === 'B')?.values['value|name']).toBe(2);
+      expect(result.totals['value|name']).toBe(4);
+      expect(result.grandTotal).toBe(4);
+    });
+
     it('should keep different aggregations of the same value field distinct', () => {
       const rows = [
         { category: 'A', sales: 100 },
@@ -627,7 +732,7 @@ describe('PivotPlugin.getToolPanel', () => {
     const plugin = new PivotPlugin({});
     const panel = plugin.getToolPanel();
     expect(panel?.title).toBe('Pivot');
-    expect(panel?.icon).toBe('⊞');
+    expect(panel?.icon).toBe('<span data-icon="pivot"></span>');
     expect(panel?.tooltip).toBe('Configure pivot table');
     expect(panel?.order).toBe(90);
   });
@@ -694,6 +799,7 @@ describe('PivotPlugin lifecycle and API', () => {
       rows: [],
       effectiveConfig: {},
       requestRender: () => renderCount++,
+      requestColumnsRender: () => renderCount++,
       getAllColumns: () => columns,
       getRenderCount: () => renderCount,
       _hostElement: grid,
@@ -745,7 +851,7 @@ describe('PivotPlugin lifecycle and API', () => {
   describe('detach', () => {
     it('resets all internal state', () => {
       const plugin = new PivotPlugin({
-        rowGroupFields: ['category'],
+        rowGroupFields: ['region', 'team'],
         valueFields: [{ field: 'sales', aggFunc: 'sum' }],
       });
       const mockGrid = createMockGrid();
@@ -928,8 +1034,11 @@ describe('PivotPlugin lifecycle and API', () => {
       expect(plugin.getPivotResult()).not.toBeNull();
 
       const countBefore = mockGrid.getRenderCount();
+      const columnsRender = vi.spyOn(mockGrid, 'requestColumnsRender');
       plugin.refresh();
       expect(mockGrid.getRenderCount()).toBeGreaterThan(countBefore);
+      // Pivot columns derive from the rebuilt result (#605)
+      expect(columnsRender).toHaveBeenCalledOnce();
     });
   });
 
@@ -1012,6 +1121,49 @@ describe('PivotPlugin lifecycle and API', () => {
       expect(result.length).toBeGreaterThan(0);
       expect(result[0]).toHaveProperty('__pivotRowKey');
       expect(result[0]).toHaveProperty('__pivotLabel');
+    });
+
+    it('uses stable cache keys for variable-height pivot rows with custom row IDs', () => {
+      const plugin = new PivotPlugin({
+        rowGroupFields: ['region', 'team'],
+        valueFields: [{ field: 'sales', aggFunc: 'sum' }],
+        showGrandTotal: true,
+        grandTotalInRowModel: true,
+      });
+      const mockGrid = createMockGrid();
+      const sourceRows: Record<string, unknown>[] = [
+        { id: 1, region: 'A|B', team: 'C', sales: 10 },
+        { id: 2, region: 'A', team: 'B|C', sales: 20 },
+        { id: 3, region: '__grandTotal', team: 'D', sales: 30 },
+      ];
+      mockGrid.rows = sourceRows;
+      plugin.attach(mockGrid);
+      plugin.enablePivot();
+      const rows = plugin.processRows(sourceRows);
+
+      const getRowId = vi.fn((row: Record<string, unknown>) => {
+        if (typeof row.id !== 'number') throw new Error('row.id is required');
+        return row.id.toString();
+      });
+      const rowHeight = vi.fn(() => 40);
+      const grid: Partial<InternalGrid<Record<string, unknown>>> = {
+        _rows: rows,
+        effectiveConfig: { getRowId, rowHeight },
+      };
+      const manager = new VirtualizationManager(grid as InternalGrid<Record<string, unknown>>, {
+        variableHeights: true,
+      });
+
+      manager.initializePositionCache();
+
+      const cacheKeys = rows.map((row) => row.__rowCacheKey);
+      expect(rows.filter((row) => row.__pivotRowKey === 'A|B|C')).toHaveLength(2);
+      expect(rows.filter((row) => row.__pivotRowKey === '__grandTotal')).toHaveLength(2);
+      expect(new Set(cacheKeys).size).toBe(rows.length);
+      expect(getRowId).not.toHaveBeenCalled();
+      expect(rowHeight).not.toHaveBeenCalled();
+      expect(manager.state.positionCache).toHaveLength(rows.length);
+      expect(plugin.processRows(sourceRows).map((row) => row.__rowCacheKey)).toEqual(cacheKeys);
     });
 
     it('adds pivot metadata to rows', () => {
@@ -1755,6 +1907,7 @@ describe('PivotPlugin interactive header-click sorting', () => {
       rows: sampleRows,
       effectiveConfig: {},
       requestRender: () => renderCount++,
+      requestColumnsRender: () => renderCount++,
       getAllColumns: () => (gridEl as any).columns,
       getRenderCount: () => renderCount,
       _hostElement: gridEl,
@@ -1801,13 +1954,16 @@ describe('PivotPlugin interactive header-click sorting', () => {
   });
 
   it('handles click on __pivotLabel — ascending on first click', () => {
-    const { plugin, getRenderCount } = createPluginWithGrid();
+    const { plugin, gridEl, getRenderCount } = createPluginWithGrid();
     plugin.processRows(sampleRows);
     const startCount = getRenderCount();
+    const columnsRender = vi.spyOn(gridEl as any, 'requestColumnsRender');
 
     const result = plugin.onHeaderClick(makeHeaderClickEvent('__pivotLabel'));
     expect(result).toBe(true);
     expect(getRenderCount()).toBeGreaterThan(startCount);
+    // A row sort leaves the column layout alone
+    expect(columnsRender).not.toHaveBeenCalled();
 
     // processRows again to see the sort applied
     const rows = plugin.processRows(sampleRows);

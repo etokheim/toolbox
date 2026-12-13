@@ -271,6 +271,9 @@ export {
   setByPath,
   writeCellField,
 } from './lib/core/internal/value-accessor';
+
+/** @internal Reused by core and plugins for civil date-only formatting. */
+export { formatDateValue } from './lib/core/internal/utils';
 // #endregion
 
 // #region Plugin Development
@@ -472,7 +475,7 @@ export { setFeatureResolver } from './lib/core/internal/feature-hook';
  * Core helpers that per-plugin bundles import from the core entry instead of
  * inlining: their modules hold module-level state (accessor/field-path caches,
  * active-pointer tracking, the pointer-modality media query) that MUST exist
- * once at runtime. Not for external use. See tools/vite-core-imports.ts.
+ * once at runtime. Not for external use. See tools/vite-core-imports.mts.
  * @internal
  */
 export { startPointerDrag } from './lib/core/internal/pointer-drag';

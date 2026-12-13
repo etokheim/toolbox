@@ -343,6 +343,7 @@ describe('row drag controls', () => {
     expect(transfer.effectAllowed).toBe('copyMove');
     expect(transfer.setData.mock.calls.map(([type]) => type)).toEqual([
       TBW_ROW_DRAG_MIME,
+      TBW_ROW_DRAG_MIME,
       mimeForZone('shared'),
       'text/plain',
     ]);

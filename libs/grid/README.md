@@ -481,11 +481,15 @@ grid.gridConfig = {
     sortAsc: '▲', // Sort ascending indicator
     sortDesc: '▼', // Sort descending indicator
     sortNone: '⇅', // Unsorted column indicator
-    submenuArrow: '▶', // Context menu submenu arrow
+    submenuArrow: '▶', // Context menu submenu arrow (defaults to the expand icon)
     dragHandle: '⋮⋮', // Column reorder drag handle
+    close: '✕', // Tool-panel close, "Clear filter" items, pivot remove buttons
+    pin: '📌', // "Pin Column" menu item (also pinLeft '⬅' / pinRight '➡')
   },
 };
 ```
+
+See the [`GridIcons`](https://toolboxjs.com/grid/api/core/interfaces/gridicons/) interface for every key.
 
 Icons can be strings (text or HTML) or `HTMLElement` instances. Plugins use grid-level icons by default but can override with their own config when needed.
 
@@ -841,6 +845,7 @@ const responses = grid.queryPlugins<boolean>({
 | `sort:set-model`      | `SortModel`         | —                   | Set sort model programmatically |
 | `canMoveColumn`       | `ColumnConfig`      | `boolean`           | Can the column be reordered?    |
 | `canMoveRow`          | row object          | `boolean`           | Can the row be reordered?       |
+| `rows:resolve-move`   | `RowMoveQuery`      | `RowMoveResolution` | Translate a row move (Tree)     |
 | `clipboard:copy`      | —                   | —                   | Trigger copy action             |
 | `export:csv`          | —                   | —                   | Trigger CSV export              |
 | `getContextMenuItems` | `ContextMenuParams` | `ContextMenuItem[]` | Get menu items for context menu |

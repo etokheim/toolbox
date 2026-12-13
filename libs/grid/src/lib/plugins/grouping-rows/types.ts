@@ -181,7 +181,10 @@ export interface GroupingRowsConfig {
   disclosureLabel?: (expanded: boolean) => string;
   /**
    * Callback to determine group path for a row.
-   * Return an array of group keys, a single key, null/false to skip grouping.
+   * Return an array of group keys, a single key, or null/false/`[]` to skip
+   * grouping (the row renders without a group header). A row whose path is
+   * shorter than its siblings' renders directly under its last group, ahead of
+   * that group's sub-groups.
    *
    * The second argument tells which list of sibling rows is being grouped.
    * Combined with TreePlugin, `groupOn` runs for the children of every

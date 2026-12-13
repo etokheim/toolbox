@@ -12,7 +12,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextFrame, waitUpgrade } from '../../../../test/helpers';
+import type { DataGridElement } from '../../core/grid';
+import { ShellPlugin } from '../shell/shell-plugin';
 import { UndoRedoPlugin } from '../undo-redo/undo-redo-plugin';
+import { VisibilityPlugin } from '../visibility/visibility-plugin';
 import { EditingPlugin } from './editing-plugin';
 
 describe('EditingPlugin', () => {
@@ -1437,6 +1440,147 @@ describe('EditingPlugin', () => {
   // #region Grid Mode Tests
 
   describe('grid mode (mode: "grid")', () => {
+    it.each(['navigation', 'editor', 'locked'] as const)(
+      'does not treat Visibility search as an editor from %s (#651)',
+      async (origin) => {
+        const element = grid as DataGridElement<{ id: string; name: string }>;
+        const shell = new ShellPlugin({ toolPanel: { mode: 'overlay' } });
+        element.gridConfig = {
+          getRowId: (row) => row.id,
+          columns: [{ field: 'name', editable: true }],
+          plugins: [shell, new VisibilityPlugin({ searchable: true }), new EditingPlugin({ mode: 'grid' })],
+        };
+        element.rows = [{ id: '1', name: 'Alice' }];
+        await waitUpgrade(element);
+        element.focusCell(0, 'name');
+        const editor = element.querySelector<HTMLInputElement>('.tbw-editor-host input')!;
+        if (origin !== 'navigation') editor.focus();
+        if (origin === 'locked') {
+          editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          expect(document.activeElement).toBe(element);
+        }
+        shell.openToolPanel('columns');
+        const search = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+        search.focus();
+        expect(document.activeElement).toBe(search);
+        element.updateRow('1', { name: 'Server update' }, 'sync');
+        await waitUpgrade(element);
+        const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        search.dispatchEvent(escape);
+        expect(element.rows[0].name).toBe('Server update');
+        expect(escape.defaultPrevented).toBe(false);
+        expect(shell.isToolPanelOpen).toBe(false);
+      },
+    );
+
+    it('still reverts a real editor on Escape (#651)', async () => {
+      const element = grid as DataGridElement<{ id: string; name: string }>;
+      element.gridConfig = {
+        getRowId: (row) => row.id,
+        columns: [{ field: 'name', editable: true }],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      element.rows = [{ id: '1', name: 'Alice' }];
+      await waitUpgrade(element);
+      element.focusCell(0, 'name');
+      const editor = element.querySelector<HTMLInputElement>('.tbw-editor-host input')!;
+      editor.focus();
+      element.updateRow('1', { name: 'Draft' }, 'sync');
+      const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      editor.dispatchEvent(escape);
+      expect(element.rows[0].name).toBe('Alice');
+      expect(escape.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(element);
+    });
+
+    it('drops the edit when focus reaches Visibility search through an external overlay (#651)', async () => {
+      const element = grid as DataGridElement<{ id: string; name: string }>;
+      const shell = new ShellPlugin({ toolPanel: { mode: 'overlay' } });
+      element.gridConfig = {
+        getRowId: (row) => row.id,
+        columns: [{ field: 'name', editable: true }],
+        plugins: [shell, new VisibilityPlugin({ searchable: true }), new EditingPlugin({ mode: 'grid' })],
+      };
+      element.rows = [{ id: '1', name: 'Alice' }];
+      await waitUpgrade(element);
+      const overlay = document.createElement('div');
+      const overlayButton = document.createElement('button');
+      overlay.appendChild(overlayButton);
+      document.body.appendChild(overlay);
+      element.registerExternalFocusContainer(overlay);
+      element.focusCell(0, 'name');
+      element.querySelector<HTMLInputElement>('.tbw-editor-host input')!.focus();
+      shell.openToolPanel('columns');
+      overlayButton.focus();
+      const search = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+      search.focus();
+      element.updateRow('1', { name: 'Server update' }, 'sync');
+      await waitUpgrade(element);
+      const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+      search.dispatchEvent(escape);
+      expect(element.rows[0].name).toBe('Server update');
+      expect(escape.defaultPrevented).toBe(false);
+    });
+
+    it('treats a nested grid inside a custom editor as leaving the editor (#585)', async () => {
+      const element = grid as DataGridElement<{ id: string; name: string }>;
+      let child: HTMLElement | null = null;
+      element.gridConfig = {
+        getRowId: (row) => row.id,
+        columns: [
+          {
+            field: 'name',
+            editable: true,
+            editor: () => {
+              const wrap = document.createElement('div');
+              child = document.createElement('tbw-grid');
+              Object.assign(child, { gridConfig: { columns: [{ field: 'x' }] }, rows: [{ x: 1 }] });
+              wrap.append(document.createElement('input'), child);
+              return wrap;
+            },
+          },
+        ],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      element.rows = [{ id: '1', name: 'Alice' }];
+      await waitUpgrade(element);
+      await waitUpgrade(child!);
+      element.querySelector<HTMLInputElement>('.tbw-editor-host input')!.focus();
+      child!.focus();
+      expect(document.activeElement).toBe(child);
+      element.updateRow('1', { name: 'Changed' }, 'sync');
+      element.focus();
+      element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(element.rows[0].name).toBe('Changed');
+    });
+
+    it('keeps the Escape snapshot while focus is in an ARIA-owned popup inside the grid (#651)', async () => {
+      const element = grid as DataGridElement<{ id: string; name: string }>;
+      element.gridConfig = {
+        getRowId: (row) => row.id,
+        columns: [{ field: 'name', editable: true }],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      element.rows = [{ id: '1', name: 'Alice' }];
+      await waitUpgrade(element);
+      element.focusCell(0, 'name');
+      const editor = element.querySelector<HTMLInputElement>('.tbw-editor-host input')!;
+      const popup = document.createElement('div');
+      popup.id = 'tbw-test-popup';
+      const option = document.createElement('button');
+      popup.appendChild(option);
+      editor.closest('.cell')!.appendChild(popup);
+      editor.setAttribute('aria-expanded', 'true');
+      editor.setAttribute('aria-controls', popup.id);
+      editor.focus();
+      option.focus();
+      expect(document.activeElement).toBe(option);
+      element.updateRow('1', { name: 'Draft' }, 'sync');
+      editor.focus();
+      editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(element.rows[0].name).toBe('Alice');
+    });
+
     it('renders all editable cells with editors immediately', async () => {
       grid.gridConfig = {
         columns: [
@@ -1805,6 +1949,200 @@ describe('EditingPlugin', () => {
       const emailInput = emailCell.querySelector('input') as HTMLInputElement;
       expect(document.activeElement).toBe(emailInput);
       expect(document.activeElement).not.toBe(grid);
+    });
+
+    it('Tab at the last editable grid-mode cell is not cancelled', async () => {
+      grid.gridConfig = {
+        columns: [
+          { field: 'id', header: 'ID' },
+          { field: 'name', header: 'Name', editable: true },
+        ],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      grid.rows = [{ id: 1, name: 'Alice' }];
+      await waitUpgrade(grid);
+
+      const internalGrid = grid as any;
+      internalGrid._focusRow = 0;
+      internalGrid._focusCol = 1;
+
+      const nameInput = grid.querySelector('.cell[data-col="1"] input') as HTMLInputElement;
+      nameInput.focus();
+      grid.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+
+      const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      grid.dispatchEvent(event);
+
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    it('Shift+Tab at the first editable grid-mode cell is not cancelled', async () => {
+      grid.gridConfig = {
+        columns: [
+          { field: 'name', header: 'Name', editable: true },
+          { field: 'email', header: 'Email', editable: true },
+        ],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      grid.rows = [{ id: 1, name: 'Alice', email: 'alice@test.com' }];
+      await waitUpgrade(grid);
+
+      const internalGrid = grid as any;
+      internalGrid._focusRow = 0;
+      internalGrid._focusCol = 0;
+
+      const event = new KeyboardEvent('keydown', {
+        key: 'Tab',
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      grid.dispatchEvent(event);
+
+      expect(event.defaultPrevented).toBe(false);
+    });
+
+    it('Tab on an empty grid or with no editable columns is not cancelled', async () => {
+      grid.gridConfig = {
+        columns: [{ field: 'id', header: 'ID' }],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      grid.rows = [];
+      await waitUpgrade(grid);
+
+      const emptyEvent = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      grid.dispatchEvent(emptyEvent);
+      expect(emptyEvent.defaultPrevented).toBe(false);
+
+      grid.columns = [{ field: 'name', header: 'Name' }];
+      grid.rows = [{ id: 1, name: 'Alice' }];
+      await nextFrame();
+      await nextFrame();
+
+      const noEditableEvent = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      grid.dispatchEvent(noEditableEvent);
+      expect(noEditableEvent.defaultPrevented).toBe(false);
+    });
+
+    it('Tab at the last editable cell does not step into a following read-only column', async () => {
+      grid.gridConfig = {
+        columns: [
+          { field: 'name', header: 'Name', editable: true },
+          { field: 'id', header: 'ID' },
+        ],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      grid.rows = [{ id: 1, name: 'Alice' }];
+      await waitUpgrade(grid);
+
+      const internalGrid = grid as any;
+      internalGrid._focusRow = 0;
+      internalGrid._focusCol = 0;
+
+      const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      grid.dispatchEvent(event);
+
+      expect(event.defaultPrevented).toBe(false);
+      expect(internalGrid._focusCol).toBe(0);
+    });
+
+    it('row mode commits and exits at a Tab boundary without core stepping onto a read-only column', async () => {
+      grid.gridConfig = {
+        columns: [
+          { field: 'id', header: 'ID' },
+          { field: 'name', header: 'Name', editable: true },
+          { field: 'note', header: 'Note' },
+        ],
+        plugins: [new EditingPlugin({ mode: 'row', editOn: 'dblclick' })],
+      };
+      grid.rows = [{ id: 1, name: 'Alice', note: 'x' }];
+      await waitUpgrade(grid);
+
+      const editingPlugin = grid.getPluginByName('editing') as EditingPlugin;
+      const internalGrid = grid as any;
+      // Host-targeted keys: core `navigateTab` would otherwise move onto the read-only column.
+      for (const shiftKey of [false, true]) {
+        editingPlugin.beginBulkEdit(0);
+        await nextFrame();
+        await nextFrame();
+        internalGrid._focusRow = 0;
+        internalGrid._focusCol = 1;
+
+        const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+        grid.dispatchEvent(event);
+
+        expect(event.defaultPrevented).toBe(false);
+        expect(internalGrid._activeEditRows).toBe(-1);
+        expect(internalGrid._focusCol).toBe(1);
+      }
+    });
+
+    it('a yielded boundary Tab hands a locked editor focus instead of bouncing it to the host (#882)', async () => {
+      grid.gridConfig = {
+        columns: [
+          { field: 'name', header: 'Name', editable: true },
+          { field: 'email', header: 'Email', editable: true },
+        ],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      grid.rows = [
+        { id: 1, name: 'Alice', email: 'alice@test.com' },
+        { id: 2, name: 'Bob', email: 'bob@test.com' },
+      ];
+      await waitUpgrade(grid);
+
+      const internalGrid = grid as any;
+      internalGrid._focusRow = 1;
+      internalGrid._focusCol = 1;
+      const lastInput = grid.querySelector('.cell[data-row="1"][data-col="1"] input') as HTMLInputElement;
+      lastInput.focus();
+      lastInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(document.activeElement).toBe(grid);
+
+      // The host precedes its descendants in tab order, so the browser moves a yielded Tab onto an
+      // editor. happy-dom does not traverse focus, so focus that editor the way the browser would.
+      const firstInput = grid.querySelector('.cell[data-row="0"][data-col="0"] input') as HTMLInputElement;
+      const pressTab = () => {
+        const event = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+        grid.dispatchEvent(event);
+        return event.defaultPrevented;
+      };
+
+      expect(pressTab()).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve));
+      firstInput.focus();
+      expect(document.activeElement, 'a later programmatic focus is still bounced').toBe(grid);
+
+      expect(pressTab()).toBe(false);
+      firstInput.focus();
+      expect(document.activeElement, 'the yielded Tab must not loop back to the host').toBe(firstInput);
+    });
+
+    it('Tab skips rows without an editable cell', async () => {
+      grid.gridConfig = {
+        columns: [{ field: 'name', header: 'Name', editable: (row: { id: number }) => row.id !== 2 }],
+        plugins: [new EditingPlugin({ mode: 'grid' })],
+      };
+      grid.rows = [
+        { id: 1, name: 'Alice' },
+        { id: 2, name: 'Bob' },
+        { id: 3, name: 'Carol' },
+      ];
+      await waitUpgrade(grid);
+
+      const internalGrid = grid as any;
+      internalGrid._focusRow = 0;
+      internalGrid._focusCol = 0;
+
+      const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      grid.dispatchEvent(tab);
+      expect(tab.defaultPrevented).toBe(true);
+      expect(internalGrid._focusRow).toBe(2);
+
+      const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+      grid.dispatchEvent(shiftTab);
+      expect(shiftTab.defaultPrevented).toBe(true);
+      expect(internalGrid._focusRow).toBe(0);
     });
 
     it('ArrowDown originating from a focused <select> editor does not navigate cells', async () => {
@@ -3624,12 +3962,8 @@ describe('EditingPlugin', () => {
         input.dispatchEvent(new Event('blur', { bubbles: true }));
         await nextFrame();
 
-        // No cell-commit since nullable is not set and we just left it empty
-        // The editor commits '' which differs from null, so cell-commit fires
-        // but the value should not be null
-        // Actually with nullable undefined, the text editor commits '' for non-null clearing
-        // and when original was null and input is empty, it commits '' too now
-        expect(committed).toBe(true);
+        // An untouched null value remains null for the default non-nullable text editor.
+        expect(committed).toBe(false);
       });
     });
 
@@ -4100,6 +4434,102 @@ describe('EditingPlugin', () => {
 
     // ---- Date editors ----
     describe('date editor', () => {
+      it.each([
+        ['Date', new Date(2026, 10, 30, 14, 25)],
+        ['ISO string', '2026-11-30T14:25:00Z'],
+      ])('does not commit an untouched %s on row close (#753)', async (_type, original) => {
+        const editingPlugin = new EditingPlugin({ editOn: 'dblclick', dirtyTracking: true });
+        const history = new UndoRedoPlugin();
+        grid.gridConfig = {
+          columns: [
+            { field: 'id', header: 'ID' },
+            { field: 'due', header: 'Due', type: 'date', editable: true },
+          ],
+          getRowId: (row: { id: number }) => String(row.id),
+          plugins: [editingPlugin, history],
+        };
+        grid.rows = [{ id: 1, due: original }];
+        await waitUpgrade(grid);
+
+        const commits = vi.fn();
+        grid.on('cell-commit', commits);
+        const cell = grid.querySelector('.data-grid-row .cell[data-col="1"]') as HTMLElement;
+        cell.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        await nextFrame(2);
+        expect(cell.querySelector('input[type="date"]')).toBeTruthy();
+
+        editingPlugin.commitActiveRowEdit();
+        await nextFrame();
+
+        expect(commits).not.toHaveBeenCalled();
+        expect(grid.rows[0].due).toBe(original);
+        expect(editingPlugin.isDirty('1')).toBe(false);
+        expect(history.canUndo()).toBe(false);
+      });
+
+      it('retains the current time after an external update and a date change (#753)', async () => {
+        const editingPlugin = new EditingPlugin({ editOn: 'dblclick' });
+        grid.gridConfig = {
+          columns: [
+            { field: 'id', header: 'ID' },
+            { field: 'due', header: 'Due', type: 'date', editable: true },
+          ],
+          getRowId: (row: { id: number }) => String(row.id),
+          plugins: [editingPlugin],
+        };
+        grid.rows = [{ id: 1, due: new Date(2026, 10, 30, 8, 15) }];
+        await waitUpgrade(grid);
+
+        const cell = grid.querySelector('.data-grid-row .cell[data-col="1"]') as HTMLElement;
+        cell.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+        await nextFrame(2);
+        const input = cell.querySelector('input[type="date"]') as HTMLInputElement;
+        grid.rows = [{ id: 1, due: new Date(2026, 10, 30, 8, 15) }];
+        await nextFrame(2);
+        const updated = new Date(2026, 11, 2, 17, 45, 30);
+        grid.updateRow('1', { due: updated }, 'sync');
+        expect(input.value).toBe('2026-12-02');
+
+        const commits = vi.fn();
+        grid.on('cell-commit', commits);
+        input.value = '2026-12-03';
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        expect(grid.rows[0].due).toEqual(new Date(2026, 11, 3, 17, 45, 30));
+        expect(commits).toHaveBeenCalledOnce();
+
+        editingPlugin.commitActiveRowEdit();
+        expect(commits).toHaveBeenCalledOnce();
+      });
+
+      it.each([
+        ['row', 'blur'],
+        ['grid', 'Enter'],
+      ] as const)('uses the externally updated date in a factory editor on %s-mode %s', async (mode, action) => {
+        const editingPlugin = new EditingPlugin({ mode, editOn: 'dblclick' });
+        grid.gridConfig = {
+          columns: [{ field: 'due', type: 'date', editable: true, editor: () => '<input type="date">' }],
+          getRowId: (row: { id: number }) => String(row.id),
+          plugins: [editingPlugin],
+        };
+        grid.rows = [{ id: 1, due: new Date(2026, 10, 30, 8, 15) }];
+        await waitUpgrade(grid);
+
+        const cell = grid.querySelector('.data-grid-row .cell') as HTMLElement;
+        if (mode === 'row') {
+          cell.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+          await nextFrame(2);
+        }
+        const input = cell.querySelector('input[type="date"]') as HTMLInputElement;
+        const updated = new Date(2026, 11, 2, 17, 45);
+        grid.updateRow('1', { due: updated }, 'sync');
+        expect(input.value).toBe('2026-12-02');
+        input.value = '2026-12-03';
+        input.dispatchEvent(
+          action === 'blur' ? new Event('blur') : new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+        );
+        expect(grid.rows[0].due).toEqual(new Date(2026, 11, 3, 17, 45));
+      });
+
       // #555: `String(date)` is not a valid date-input value — the push used to blank the
       // editor, and row close then committed null over the externally-set date.
       it('nullable: true — an external updateRow with a Date updates the open editor and survives row close', async () => {
@@ -4121,7 +4551,7 @@ describe('EditingPlugin', () => {
         await nextFrame();
         const input = dateCell.querySelector('input') as HTMLInputElement;
 
-        const next = new Date(Date.UTC(2026, 9, 23));
+        const next = new Date(2026, 9, 23);
         grid.updateRow('1', { startDate: next });
         await nextFrame();
         expect(input.value).toBe('2026-10-23');

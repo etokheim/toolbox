@@ -31,12 +31,14 @@ grid.columns = [
 
 ## Configuration
 
-| Option                | Type                  | Default | Description                                      |
-| --------------------- | --------------------- | ------- | ------------------------------------------------ |
-| `debounceMs`          | `number`              | `300`   | Debounce delay for filter input                  |
-| `caseSensitive`       | `boolean`             | `false` | Whether text filtering is case sensitive         |
-| `trackColumnState`    | `boolean`             | `false` | Include filter state in column state persistence |
-| `filterPanelRenderer` | `FilterPanelRenderer` | -       | Custom filter panel renderer                     |
+| Option                | Type                             | Default | Description                                                                                  |
+| --------------------- | -------------------------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `debounceMs`          | `number`                         | `300`   | Debounce delay for filter input                                                              |
+| `caseSensitive`       | `boolean`                        | `false` | Whether text filtering is case sensitive                                                     |
+| `trackColumnState`    | `boolean`                        | `false` | Include filter state in column state persistence                                             |
+| `filterPanelRenderer` | `FilterPanelRenderer`            | -       | Custom filter panel renderer                                                                 |
+| `valuesMode`          | `'all' \| 'cascading'`           | `'all'` | Use all loaded values or values left by the other active column filters                      |
+| `showInContextMenu`   | `boolean \| { header?, cells? }` | `false` | Context-menu `Filters ▸` panel (header) / `Filter ▸` quick filter (cells); needs ContextMenu |
 
 ## Column Options
 
@@ -72,6 +74,58 @@ import { BLANK_FILTER_VALUE } from '@toolbox-web/grid/plugins/filtering';
 
 True/false toggle filter.
 
+### Cascading Filter Values
+
+Set `valuesMode: 'cascading'` to derive each set filter panel from rows that match every
+other active column filter. The panel's own filter is excluded, so values unchecked in
+that column remain visible and hidden selections survive later panel changes.
+
+```typescript
+new FilteringPlugin({
+  valuesMode: 'cascading',
+});
+```
+
+For server-backed `valuesHandler` functions, the third argument receives the other active
+filters so the server can return the same cascaded value set:
+
+```typescript
+new FilteringPlugin({
+  valuesMode: 'cascading',
+  valuesHandler: async (field, column, context) => {
+    return fetchDistinctValues(field, context?.filters);
+  },
+});
+```
+
+For a filter drawer outside the built-in panel, use `getFilterPanelValues` to read the same
+current values. Unlike `getUniqueValues`, it reflects cascading filters and uses `valuesHandler`
+when configured.
+
+Local cascading is unavailable with a custom `filterHandler` or ServerSide `filterMode: 'server'`.
+Configure `valuesHandler` to derive values from the other-filter context.
+
+```typescript
+const filtering = grid.getPluginByName('filtering');
+if (!filtering) throw new Error('Filtering plugin is not enabled');
+
+const refreshGradeOptions = async () => {
+  renderGradeOptions(await filtering.getFilterPanelValues('grade'));
+};
+const onFilterChange = () => {
+  void refreshGradeOptions().catch((error: unknown) => console.error(error));
+};
+
+grid.addEventListener('filter-change', onFilterChange);
+
+// Refresh from the application's data-update flow as well.
+grid.rows = freshRows;
+onFilterChange();
+```
+
+`valuesHandler` errors reject the returned promise. `getUniqueValues(field)` remains an
+all-data snapshot.
+
 ## Column Formatters in Filter Panel
 
 When a column defines a `format` function, the built-in **set filter** panel automatically uses it to display formatted labels instead of raw values. This applies to:
@@ -104,7 +158,8 @@ grid.columns = [
 > `valuesHandler` to supply labels for those values instead.
 
 For fully custom filter UIs, use the `filterPanelRenderer` config option or a type-level
-`filterPanelRenderer` in `typeDefaults`.
+`filterPanelRenderer` in `typeDefaults` (`gridConfig.typeDefaults`, or app-wide through a framework
+adapter's `GridTypeProvider` / `provideGridTypeDefaults`).
 
 ## Custom Filter Panels
 
@@ -113,7 +168,7 @@ The `filterPanelRenderer` option receives a `FilterPanelParams` object with thes
 | Property         | Type           | Description                                                                        |
 | ---------------- | -------------- | ---------------------------------------------------------------------------------- |
 | `currentFilter`  | `FilterModel?` | The currently active filter for this field (if any)                                |
-| `uniqueValues`   | `unknown[]`    | All unique values for the column (includes `BLANK_FILTER_VALUE` for blank entries) |
+| `uniqueValues`   | `unknown[]`    | Values currently available in the panel (includes `BLANK_FILTER_VALUE` for blanks) |
 | `excludedValues` | `Set<unknown>` | Currently excluded values                                                          |
 
 Key methods:
@@ -163,6 +218,9 @@ filtering.clearFieldFilter('name');
 // Check if a field has an active filter
 filtering.isFieldFiltered('name');
 
+// Read the current filter-panel values (including cascading values)
+const gradeValues = await filtering.getFilterPanelValues('grade');
+
 // Silent mode: update filter state without re-rendering
 // Useful for setting multiple filters, then applying at once
 filtering.setFilter('name', { type: 'text', operator: 'contains', value: 'John' }, { silent: true });
@@ -172,6 +230,16 @@ filtering.setFilter('price', { type: 'number', operator: 'greaterThan', value: 1
 filtering.setFilterModel(filters, { silent: true });
 filtering.clearAllFilters({ silent: true });
 ```
+
+## Accessibility
+
+The filter button exposes `aria-expanded` and `aria-controls` for the open filter panel.
+Opening a panel moves focus to its first control; <kbd>Escape</kbd> closes the panel and
+returning from Apply, Clear, or the close path restores focus to the filter button.
+When the trigger is inside an open shadow root, the panel and its stylesheet stay in that root.
+This automatic behavior satisfies [SC 2.1.1 Keyboard](https://www.w3.org/WAI/WCAG22/Understanding/keyboard.html),
+[SC 2.4.3 Focus Order](https://www.w3.org/WAI/WCAG22/Understanding/focus-order.html),
+and [SC 4.1.2 Name, Role, Value](https://www.w3.org/WAI/WCAG22/Understanding/name-role-value.html).
 
 ### Stale Filter Detection
 

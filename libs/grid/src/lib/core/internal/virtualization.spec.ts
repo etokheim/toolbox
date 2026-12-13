@@ -375,6 +375,36 @@ describe('measureRenderedRowHeights', () => {
     expect(positionCache[1].measured).toBe(true);
   });
 
+  it('updates measured statistics in one pass over the position cache', () => {
+    let reads = 0;
+    const rows = [{ id: 1 }, { id: 2 }];
+    const positionCache: RowPosition[] = [
+      { offset: 0, height: 28, measured: false },
+      {
+        offset: 28,
+        height: 50,
+        get measured() {
+          reads++;
+          return true;
+        },
+      },
+    ];
+    const result = measureRenderedRowHeights(
+      {
+        positionCache,
+        heightCache: createHeightCache(),
+        rows,
+        defaultHeight: 28,
+        start: 0,
+        end: 1,
+      },
+      createMockRowElements([40], rows),
+    );
+
+    expect(result).toEqual({ hasChanges: true, measuredCount: 2, averageHeight: 45 });
+    expect(reads).toBe(1);
+  });
+
   it('skips rows outside the render window', () => {
     const positionCache: RowPosition[] = [
       { offset: 0, height: 28, measured: false },
@@ -424,7 +454,7 @@ describe('measureRenderedRowHeights', () => {
       createMockRowElements([40], rows), // DOM says 40px
     );
 
-    expect(result.hasChanges).toBe(true);
+    expect(result).toEqual({ hasChanges: true, measuredCount: 1, averageHeight: 100 });
     expect(positionCache[0].height).toBe(100); // Uses plugin height, not DOM
     expect(positionCache[0].measured).toBe(true);
   });
@@ -446,7 +476,7 @@ describe('measureRenderedRowHeights', () => {
       createMockRowElements([40], rows), // Same height as cached
     );
 
-    expect(result.hasChanges).toBe(false);
+    expect(result).toEqual({ hasChanges: false, measuredCount: 0, averageHeight: 0 });
   });
 
   it('latches measured when the DOM height already matches, so the next pass is a no-op', () => {

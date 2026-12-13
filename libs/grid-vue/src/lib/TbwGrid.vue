@@ -1,3 +1,23 @@
+<script lang="ts">
+import { DataGridElement as GridElement } from '@toolbox-web/grid';
+import { GridAdapter } from './vue-grid-adapter';
+
+// Must live in a plain <script> block: top-level statements in <script setup>
+// compile into setup() and would create + register a new adapter per <TbwGrid> (#835).
+let globalAdapter: GridAdapter | null = null;
+
+function ensureAdapterRegistered(): GridAdapter {
+  if (!globalAdapter) {
+    globalAdapter = new GridAdapter();
+    GridElement.registerAdapter(globalAdapter);
+  }
+  return globalAdapter;
+}
+
+// Register at module load so the adapter exists before any grid parses its light DOM.
+ensureAdapterRegistered();
+</script>
+
 <script setup lang="ts" generic="TRow = unknown">
 import type {
   BaseGridPlugin,
@@ -7,7 +27,6 @@ import type {
   FitMode,
   GridConfig,
 } from '@toolbox-web/grid';
-import { DataGridElement as GridElement } from '@toolbox-web/grid';
 import type {
   BaselinesCapturedDetail,
   BeforeEditCloseDetail,
@@ -36,8 +55,8 @@ import type {
   DetailLoadErrorDetail,
   DirtyChangeDetail,
   EditCloseDetail,
-  EditOpenDetail,
   EditingConfig,
+  EditOpenDetail,
   ExportCompleteDetail,
   ExportConfig,
   FilterChangeDetail,
@@ -89,41 +108,36 @@ import type {
   VisibilityConfig,
 } from '@toolbox-web/grid/all';
 import { createPluginsFromFeatures } from '@toolbox-web/grid/features/registry';
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch, type PropType } from 'vue';
+import {
+  computed,
+  inject,
+  nextTick,
+  onActivated,
+  onBeforeUnmount,
+  onBeforeUpdate,
+  onDeactivated,
+  onMounted,
+  provide,
+  ref,
+  shallowRef,
+  useAttrs,
+  watch,
+  type PropType,
+} from 'vue';
 import { applyColumnDefaults, normalizeColumns, type ColumnShorthand } from './column-shorthand';
 import { getFeaturePropKeys } from './feature-prop-keys';
 import { useGridIcons } from './grid-icon-registry';
 import { useGridTypeDefaults } from './grid-type-registry';
 import { setTeleportManager } from './teleport-bridge';
 import { TeleportManager, type TeleportManagerHandle } from './teleport-manager';
-import { GRID_ELEMENT_KEY } from './use-grid';
+import { GRID_ELEMENT_KEY, GRID_OWNER_KEY, registerOwnedGrid } from './use-grid';
 import { notifyPostMount } from './post-mount-refresh-hooks';
 import { computeRowDiff } from './row-diff';
-import { GridAdapter } from './vue-grid-adapter';
-
-// Track if adapter is registered
-let adapterRegistered = false;
-let globalAdapter: GridAdapter | null = null;
-
-/**
- * Ensure the Vue adapter is registered globally.
- */
-function ensureAdapterRegistered(): GridAdapter {
-  if (!adapterRegistered) {
-    globalAdapter = new GridAdapter();
-    GridElement.registerAdapter(globalAdapter);
-    adapterRegistered = true;
-  }
-  return globalAdapter as GridAdapter;
-}
-
-// Register adapter at module load
-ensureAdapterRegistered();
 
 // TbwGrid renders a fragment root (<TeleportManager> + <tbw-grid>). Disable
 // Vue's automatic attribute fallthrough — we forward `class`, `style` and any
-// other unknown attribute onto the inner `<tbw-grid>` custom element via
-// `v-bind="$attrs"` in the template instead. Without this, Vue logs an
+// other non-feature attributes onto the inner `<tbw-grid>` element instead.
+// Without this, Vue logs an
 // "Extraneous non-props attributes" warning whenever consumers add `class=`
 // or any custom attribute to the component.
 defineOptions({ inheritAttrs: false });
@@ -567,9 +581,131 @@ const teleportManagerRef = ref<TeleportManagerHandle | null>(null);
 // Provide grid element to descendants (for useGrid composable)
 provide(GRID_ELEMENT_KEY, gridRef);
 
+// Register with the nearest component that called a grid composable (#834);
+// shadow the key so grids placed directly in our slots never register with it.
+const gridOwner = inject(GRID_OWNER_KEY, null);
+provide(GRID_OWNER_KEY, null);
+let releaseOwner: (() => void) | undefined;
+const claimOwner = () => {
+  if (gridOwner && gridRef.value && !releaseOwner) {
+    releaseOwner = registerOwnedGrid(gridOwner, gridRef.value as DataGridElement);
+  }
+};
+const unclaimOwner = () => {
+  releaseOwner?.();
+  releaseOwner = undefined;
+};
+onMounted(claimOwner);
+onActivated(claimOwner);
+onDeactivated(unclaimOwner);
+onBeforeUnmount(unclaimOwner);
+
 // Get type defaults and icons from providers
 const typeDefaults = useGridTypeDefaults();
 const iconOverrides = useGridIcons();
+const attrs = useAttrs();
+
+const featureCallbackTokens = new WeakMap<Function, number>();
+const featureObjectTokens = new WeakMap<object, number>();
+let nextFeatureCallbackToken = 0;
+let nextFeatureObjectToken = 0;
+
+function featureValueSignature(value: unknown, seen: WeakMap<object, number>, circular: number[]): string {
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'undefined':
+      return 'undefined';
+    case 'string':
+      return `string:${JSON.stringify(value)}`;
+    case 'number':
+      return `number:${Object.is(value, -0) ? '-0' : String(value)}`;
+    case 'boolean':
+      return `boolean:${value}`;
+    case 'bigint':
+      return `bigint:${value.toString()}`;
+    case 'symbol':
+      return `symbol:${String(value)}`;
+    case 'function': {
+      let token = featureCallbackTokens.get(value);
+      if (token === undefined) {
+        token = ++nextFeatureCallbackToken;
+        featureCallbackTokens.set(value, token);
+      }
+      return `function:${token}`;
+    }
+  }
+
+  if (typeof value !== 'object') return String(value);
+
+  let seenId = seen.get(value);
+  if (seenId === undefined) {
+    seenId = circular.length;
+    circular.push(seenId);
+    seen.set(value, seenId);
+  } else {
+    return `cycle:${seenId}`;
+  }
+
+  if (Array.isArray(value)) {
+    return `array:[${value.map((item) => featureValueSignature(item, seen, circular)).join(',')}]`;
+  }
+  if (value instanceof Map) {
+    return `map:{${Array.from(
+      value.entries(),
+      ([key, item]) => `${featureValueSignature(key, seen, circular)}=>${featureValueSignature(item, seen, circular)}`,
+    ).join(',')}}`;
+  }
+  if (value instanceof Set) {
+    return `set:{${Array.from(value, (item) => featureValueSignature(item, seen, circular)).join(',')}}`;
+  }
+  if (value instanceof Date) return `date:${value.getTime()}`;
+  if (value instanceof RegExp) return `regexp:${value.toString()}`;
+
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    let token = featureObjectTokens.get(value);
+    if (token === undefined) {
+      token = ++nextFeatureObjectToken;
+      featureObjectTokens.set(value, token);
+    }
+    return `instance:${token}`;
+  }
+
+  const entries = Object.keys(value)
+    .sort()
+    .map(
+      (key) =>
+        `${JSON.stringify(key)}:${featureValueSignature((value as Record<string, unknown>)[key], seen, circular)}`,
+    );
+  return `object:{${entries.join(',')}}`;
+}
+
+function splitFeatureAttrs() {
+  const keys = new Set<string>(getFeaturePropKeys());
+  const features: Record<string, unknown> = {};
+  const forwarded: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(attrs)) {
+    const feature = key.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+    if (keys.has(feature)) features[feature] = value;
+    else forwarded[key] = value;
+  }
+  return { features, forwarded };
+}
+
+// Vue attributes are not watchable, so snapshot feature values on component updates.
+const featureAttrs = shallowRef(splitFeatureAttrs().features);
+const featureAttrsVersion = ref(0);
+watch(featureAttrs, () => featureAttrsVersion.value++, { deep: true });
+onBeforeUpdate(() => {
+  const next = splitFeatureAttrs().features;
+  const previous = featureAttrs.value;
+  if (
+    Object.keys(next).length !== Object.keys(previous).length ||
+    Object.keys(next).some((key) => !Object.is(next[key], previous[key]))
+  ) {
+    featureAttrs.value = next;
+  }
+});
 
 /**
  * Create plugins from feature props. Delegates to the core registry's
@@ -582,29 +718,44 @@ const iconOverrides = useGridIcons();
  * features can extend the recognised prop set via `registerFeaturePropKey`
  * without forking `<TbwGrid>`.
  */
-function createFeaturePlugins(): BaseGridPlugin[] {
+function createFeaturePlugins(featureProps: Record<string, unknown>): BaseGridPlugin[] {
   // Manual `plugins` prop is an escape hatch: when present it takes over
   // entirely, matching `<DataGrid plugins={...}>` in the React adapter.
   if (props.plugins) return [];
-  const featureProps: Record<string, unknown> = {};
+  return createPluginsFromFeatures(featureProps) as BaseGridPlugin[];
+}
+
+let cachedFeatureKey: string | undefined;
+let cachedFeaturePlugins: BaseGridPlugin[] = [];
+
+const featurePlugins = computed(() => {
+  if (props.plugins) return [] as BaseGridPlugin[];
+
+  const featureProps: Record<string, unknown> = { ...featureAttrs.value };
   for (const feature of getFeaturePropKeys()) {
     const propValue = props[feature as keyof typeof props];
     if (propValue !== undefined) {
       featureProps[feature] = propValue;
     }
   }
-  return createPluginsFromFeatures(featureProps) as BaseGridPlugin[];
-}
+
+  void featureAttrsVersion.value;
+  const key = featureValueSignature(featureProps, new WeakMap(), []);
+  if (key !== cachedFeatureKey) {
+    cachedFeatureKey = key;
+    cachedFeaturePlugins = createFeaturePlugins(featureProps);
+  }
+  return cachedFeaturePlugins;
+});
 
 // Merged config with feature plugins
 const mergedConfig = computed<GridConfig<TRow> | undefined>(() => {
   const baseConfig = props.gridConfig ?? {};
-  const featurePlugins = createFeaturePlugins();
   const configPlugins = (baseConfig.plugins as BaseGridPlugin[]) ?? [];
   const manualPlugins = props.plugins ?? [];
 
   // Merge: manual plugins first, then feature plugins, then config plugins
-  const mergedPlugins = [...manualPlugins, ...featurePlugins, ...configPlugins];
+  const mergedPlugins = [...manualPlugins, ...featurePlugins.value, ...configPlugins];
 
   // Apply icon overrides if provided
   const icons = iconOverrides ? { ...baseConfig.icons, ...iconOverrides } : baseConfig.icons;
@@ -668,7 +819,7 @@ onMounted(() => {
   }
 
   // Pass type defaults to the adapter
-  adapter.setTypeDefaults(typeDefaults ?? null);
+  adapter.setTypeDefaults(typeDefaults ?? null, grid);
 
   // Subscribe to grid events and store unsubscribe functions
   // Subscribe to all grid events and forward as Vue emits
@@ -856,8 +1007,9 @@ watch(
 watch(
   () => typeDefaults,
   (newTypeDefaults) => {
-    const adapter = ensureAdapterRegistered();
-    adapter.setTypeDefaults(newTypeDefaults ?? null);
+    const grid = gridRef.value;
+    if (!grid) return;
+    ensureAdapterRegistered().setTypeDefaults(newTypeDefaults ?? null, grid);
   },
   { deep: true },
 );
@@ -890,7 +1042,7 @@ defineExpose({
     `tbw-grid-v2-11-0`); `GridElement.activeTag` reflects whichever tag
     THIS bundle actually owns. See issue #339.
   -->
-  <component :is="gridTag" ref="gridRef" v-bind="$attrs">
+  <component :is="gridTag" ref="gridRef" v-bind="splitFeatureAttrs().forwarded">
     <slot></slot>
   </component>
 </template>

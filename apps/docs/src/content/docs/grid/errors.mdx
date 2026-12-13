@@ -15,7 +15,7 @@ Every warning and error in `@toolbox-web/grid` includes a **diagnostic code** (e
 
 ### TBW001 — Missing Plugin (Column Property)
 
-A column uses a property (like `editable`, `editor`, `pinned`, or `group`) that requires a plugin, but that plugin isn't loaded.
+A column uses a property (like `editable`, `editor`, `pinned`, or `group`) that requires a plugin, but that plugin isn't loaded. Columns marked `utility: true` (system columns, including the ones plugins generate) are exempt — their plugin-owned properties are ignored instead.
 
 **Fix:** Import and add the required plugin:
 
@@ -161,6 +161,35 @@ plugins: [
 plugins: [
   new RowDragDropPlugin({ animation: 'flip' }),
 ]
+```
+
+<div id="tbw026" />
+
+### TBW026 — Context Menu Slot Overflow
+
+*Development only.* A plugin answered the `getContextMenuItems` query with more than one top-level item. Each plugin gets **one** slot per context menu, so the menu stays short however many plugins are installed. Every item is still rendered; the warning lists their ids so you can find the plugin.
+
+**Fix:** Return a single item and nest the other actions in its `subMenu` (a list flyout) or `subPanel` (rich content). See [Plugin Contributions](/grid/plugins/context-menu/#plugin-contributions).
+
+```ts
+// ❌ Two top-level items
+return [
+  { id: 'my/csv', label: 'Export CSV', action: exportCsv },
+  { id: 'my/json', label: 'Export JSON', action: exportJson },
+];
+
+// ✅ One slot, actions nested
+return [
+  {
+    id: 'my/export',
+    label: 'Export',
+    action: () => undefined,
+    subMenu: [
+      { id: 'my/csv', label: 'As CSV', action: exportCsv },
+      { id: 'my/json', label: 'As JSON', action: exportJson },
+    ],
+  },
+];
 ```
 
 ---
@@ -319,6 +348,24 @@ The `mount-external-view` event dispatch failed for a cell.
 **Fix:** Check event listeners attached to the `mount-external-view` event on the grid.
 
 <LinkCard title="Core Features — Rendering" href="/grid/core/" />
+
+---
+
+<div id="tbw065" />
+
+### TBW065 — Sort Handler Rejected
+
+An async `gridConfig.sortHandler` rejected, or resolved with something that is not an array. The grid keeps the previous sort: the rows, the sort indicator and `sortModel` are unchanged.
+
+**Fix:** Handle the failure in your handler if you want to show it to the user, then rethrow or return a sorted array. See [`GridConfig.sortHandler`](/grid/api/core/interfaces/gridconfig/) for the async contract.
+
+<div id="tbw066" />
+
+### TBW066 — Control Render Error
+
+A plugin control hook (for example a checkbox, disclosure or tree control renderer) returned an invalid output, threw, or a bound listener threw. The control slot stays empty — the grid never falls back to a default control.
+
+**Fix:** Return an `HTMLElement`, a `ControlView` or `null` from the hook, and handle errors inside your listeners.
 
 ---
 
@@ -574,9 +621,9 @@ grid.gridConfig = { columns: [...], ... };
 
 ### TBW140 — DataSource Fetch Error
 
-The `getRows()` call on the data source threw an error or returned a rejected promise.
+The `getRows()` call on the data source threw an error, returned a rejected promise, or resolved without a `rows` array (for example an API error body passed straight through `res.json()`). The failed block is not cached: scroll frames skip it for a backoff period, it is retried once when scrolling stops, and `reloadBlocks([blockIndex])` retries it on demand — see [Failed Requests](/grid/plugins/server-side/#failed-requests).
 
-**Fix:** Check your data source implementation for network errors, malformed responses, or server-side failures. The error detail is included in the diagnostic message and in the `datasource:error` event.
+**Fix:** Check your data source implementation for network errors, malformed responses, or server-side failures. Make sure `getRows()` resolves to `{ rows: [...], totalNodeCount }` and rejects on non-OK HTTP responses. The error detail is included in the diagnostic message and in the `datasource:error` event.
 
 <div id="tbw141" />
 

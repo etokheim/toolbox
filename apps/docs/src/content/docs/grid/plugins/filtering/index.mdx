@@ -6,6 +6,7 @@ pluginKinds: [functional]
 
 import { TabItem, Tabs } from '@astrojs/starlight/components';
 import FilteringAsyncFilteringDemo from '@components/demos/filtering/FilteringAsyncFilteringDemo.astro';
+import FilteringContextMenuDemo from '@components/demos/filtering/FilteringContextMenuDemo.astro';
 import FilteringCustomFilterPanelDemo from '@components/demos/filtering/FilteringCustomFilterPanelDemo.astro';
 import FilteringDefaultDemo from '@components/demos/filtering/FilteringDefaultDemo.astro';
 import FilteringFilterEventsDemo from '@components/demos/filtering/FilteringFilterEventsDemo.astro';
@@ -155,6 +156,66 @@ You can instead import `GridFilteringDirective` and bind `[filtering]` directly 
 
 Type in column header filter inputs to filter rows. The plugin debounces input to avoid excessive re-filtering while typing.
 
+## Cascading Filter Values
+
+Use `valuesMode: 'cascading'` when filter panels should show only values that remain available
+after the other active column filters are applied. This is the same faceted behaviour as
+Excel AutoFilters:
+
+```ts
+grid.gridConfig = {
+  features: {
+    filtering: {
+      valuesMode: 'cascading',
+    },
+  },
+};
+```
+
+For example, filtering `Country` to `Norway` makes the `Grade` panel show only grades found
+in Norwegian rows. The current column's own filter is not included, so its unchecked values
+remain visible. Hidden selections are preserved if another filter is changed and the panel
+is reopened.
+
+The default is `valuesMode: 'all'`, which keeps the existing full-dataset behaviour.
+
+For server-backed distinct values, `valuesHandler` receives a third `context` argument:
+
+```ts
+valuesHandler: async (field, column, context) => {
+  return fetchDistinctValues(field, context?.filters);
+}
+```
+
+Use `context.filters` to apply the other active filters server-side. ServerSide
+`filterMode: 'server'` and custom `filterHandler` implementations cannot be cascaded locally;
+provide `valuesHandler` with `context.filters` when the values need to match server filtering.
+
+For a filter drawer outside the built-in panel, call `getFilterPanelValues(field)` to get the
+same current values. It applies the local cascade and custom extractor, or uses `valuesHandler`
+when configured. `getUniqueValues(field)` continues to return all-data values.
+
+```ts
+const filtering = grid.getPluginByName('filtering');
+if (!filtering) throw new Error('Filtering plugin is not enabled');
+
+const refreshGradeOptions = async () => {
+  const values = await filtering.getFilterPanelValues('grade');
+  renderGradeOptions(values);
+};
+const onFilterChange = () => {
+  void refreshGradeOptions().catch((error: unknown) => console.error(error));
+};
+
+grid.addEventListener('filter-change', onFilterChange);
+
+// Also refresh after updating data from the application's data flow.
+grid.rows = freshRows;
+onFilterChange();
+```
+
+The method returns a promise; errors from `valuesHandler` reject it. Refresh on `filter-change`
+and again whenever your application replaces the grid's data.
 
 
 
@@ -172,7 +233,7 @@ When the renderer returns `undefined`, the default panel is used for that column
 #### FilterPanelParams
 
 Your custom renderer receives a `params` object carrying the field being filtered, its column
-config, the available values (`uniqueValues`, `excludedValues`, `searchText`), the active
+config, the available panel values (`uniqueValues`, `excludedValues`, `searchText`), the active
 `currentFilter` model to pre-populate your UI from, and four callbacks to write back:
 `applySetFilter`, `applyTextFilter`, `clearFilter` and `closePanel`.
 
@@ -421,6 +482,10 @@ The Filtering plugin automatically displays appropriate filter UIs based on colu
 | `date` | **Date Range Picker** | From/to date inputs with range selection. Includes a **"Show only blank" checkbox** for empty dates. |
 | (other) | **Checkbox Set** | Standard multi-select with search. Rows with `null`/`undefined`/empty values appear as a **(Blank)** entry. |
 
+The number and date panels can only show range (`between`, `>=`, `<=`) and `blank` filters, at day granularity for dates. Other filters, such as `notBlank` from `toggleBlankFilter()` or `notEquals` from the context-menu quick filter, open with the default bounds. Clicking **Apply** without changing anything keeps the active filter. Editing the panel replaces it.
+
+Date bounds are whole days in the user's time zone, the same day the grid displays. **From** includes its whole day, and so does **To**: `From = To = Jan 15` keeps every row on Jan 15, whatever its time of day. The same applies to filters you set yourself with a `YYYY-MM-DD` string value (`>`, `>=`, `<`, `<=`, `between`). Date-only cell strings such as `'2024-01-15'` count as that calendar day. A `Date` or epoch-millisecond value is compared as an exact instant.
+
 Configure bounds and step via `filterParams` on the column:
 
 ```ts
@@ -441,6 +506,46 @@ const columns = [
 ```
 
 If `filterParams` is not provided, the plugin auto-detects min/max from the data.
+
+### Filtering from the Context Menu
+
+<ShowSource file="demos/filtering/FilteringContextMenuDemo.astro">
+  <FilteringContextMenuDemo />
+</ShowSource>
+
+With the [Context Menu](/grid/plugins/context-menu/) loaded, `showInContextMenu` adds filtering
+to it (one item per menu):
+
+- **Header → `Filters ▸`** opens the column's filter panel as a flyout — the same panel as the
+  header filter button, custom renderers included. Use it when columns are too narrow to show
+  the button, or on touch devices, where a long-press on a header opens the context menu.
+  Applying or clearing the filter closes the menu.
+- **Cell → `Filter ▸`** filters by the right-clicked cell's value: **Show only "value"** and
+  **Exclude "value"**, plus **Clear Column Filter** / **Clear All Filters** when a filter is
+  active. The value is shown formatted (long values are shortened; hover for the full text).
+
+```ts
+grid.gridConfig = {
+  features: {
+    contextMenu: true,
+    filtering: { showInContextMenu: true }, // or { header: true } / { cells: true }
+  },
+};
+```
+
+The quick filters produce the same filter the panel would:
+
+| Column filter UI | Show only | Exclude |
+| --- | --- | --- |
+| Checkbox set (default) | `in [value]` — replaces the column's filter | adds `value` to the unticked values (`notIn`), keeping the rest |
+| Number / date | `between value value` | `notEquals value` |
+| Blank cell | `in [BLANK_FILTER_VALUE]` (number/date: `blank`) | `notIn [BLANK_FILTER_VALUE]` (number/date: `notBlank`) |
+
+Cells whose `filterValue` returns several values (an array) offer only the clear actions.
+Both items show the grid's `filter` icon, so an override (`gridConfig.icons.filter`, an adapter
+icon registry, or the `--tbw-icon-filter[-mask]` theme variables) applies to the menu as well.
+Without `showInContextMenu`, the header menu still lists the applicable clear actions.
+Setting `showInContextMenu` without the context menu logs a development warning (`TBW021`).
 
 
 
@@ -486,7 +591,7 @@ grid.gridConfig = {
 
 | Handler         | Signature                                                                       | Returns                                     |
 | --------------- | ------------------------------------------------------------------------------- | ------------------------------------------- |
-| `valuesHandler` | `(field: string, column: ColumnConfig) => Promise<T[] \| FilterValueOption[]>` | Unique values (optionally `{ value, label }`) |
+| `valuesHandler` | `(field: string, column: ColumnConfig, context?: FilterValuesContext) => Promise<unknown[] \| FilterValueOption[]>` | Values (optionally `{ value, label }`) |
 | `filterHandler` | `(filters: FilterModel[], rows: T[]) => T[] \| Promise<T[]>`                    | Filtered rows                               |
 
 When `valuesHandler` is provided, the filter panel shows a loading indicator while fetching values.
@@ -590,6 +695,7 @@ When enabled:
 - Filter state is included in `getColumnState()` / `columnState` snapshots
 - Filter changes fire the `column-state-change` event (debounced)
 - `applyColumnState()` / `columnState` restores filter state
+- With [server-side data](/grid/plugins/server-side/#server-side-sorting--filtering), restored filters are sent with the first `getRows()` request, and a restore that changes them triggers a refetch
 
 This is useful when you want to persist and restore the full grid state (including active filters)
 via `localStorage` or a server:
@@ -627,8 +733,21 @@ apply filters to see the events:
 ```ts
 interface FilterChangeDetail {
   filters: FilterModel[];  // Active filter configurations
+  filteredRowCount: number; // Rows left after filtering (computed synchronously, also for local filtering;
+                            // filters on Pivot output fields are not reflected)
+  selected?: Record<string, unknown[]>; // Set filters only: field → checked values
 }
 ```
+
+## Accessibility
+
+The filter button exposes `aria-expanded` and `aria-controls` for the open filter panel.
+Opening a panel moves focus to its first control. <kbd>Escape</kbd> closes the panel,
+and closing it restores focus to the filter button after Apply, Clear, or an explicit close.
+
+This behavior supports [SC 2.1.1 Keyboard](https://www.w3.org/WAI/WCAG22/Understanding/keyboard.html),
+[SC 2.4.3 Focus Order](https://www.w3.org/WAI/WCAG22/Understanding/focus-order.html),
+and [SC 4.1.2 Name, Role, Value](https://www.w3.org/WAI/WCAG22/Understanding/name-role-value.html).
 
 ## Styling
 
@@ -660,7 +779,9 @@ The filter panel and inputs support CSS custom properties for theming. Override 
 
 ### Theming Filter Panels
 
-The filter panel is rendered in `document.body` for proper z-index stacking. To apply theme CSS variables:
+The header filter panel is rendered in `document.body` for light-DOM grids and grids inside closed
+shadow roots. For grids inside an open shadow root, it is rendered in the trigger's root with its
+stylesheet installed there. To apply theme CSS variables:
 
 1. **Add a theme class to the grid** (e.g., `tbw-grid.eds-theme`)
 2. **The class is automatically copied** to the filter panel
@@ -749,6 +870,7 @@ the filter re-apply.
 
 ## See Also
 
+- **[Pivot](/grid/plugins/pivot/#filtering)** — Filters on pivot columns apply to the aggregated rows
 - **[Multi-Sort](/grid/plugins/multi-sort/)** — Multi-column sorting
 - **[Server-Side Data](../server-side/)** — Server-side filtering via `filterHandler`
 - **[Selection](/grid/plugins/selection/)** — Row and cell selection

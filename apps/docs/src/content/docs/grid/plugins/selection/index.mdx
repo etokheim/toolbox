@@ -75,7 +75,7 @@ Core callbacks return an `HTMLElement`, a persistent `ControlView<Context>`, or
 optional `dispose()`; initialise it with the first context before returning it.
 State changes call `update` without remounting, preserving focus. Plain element
 outputs call the renderer again and replace its previous output. Invalid returns
-or thrown callbacks report `TBW065` and leave the slot empty, never a default fallback.
+or thrown callbacks report `TBW066` and leave the slot empty, never a default fallback.
 
 Row contexts include the row, processed `rowIndex`, optional `rowId`, `checked`,
 `selectable`, `disabled`, localised `ariaLabel`, owning `grid`, and stable `host`.
@@ -154,7 +154,7 @@ The lifecycle is **pending → active → retired**. Pending hosts are inert and
 nothing. After DOM commit, microtask-batched notifications publish the current
 context. A discarded host, row reassignment, cell cleanup, plugin detach or grid
 disconnect retires the binding and publishes one terminal `null`; handle this by
-disabling/removing the control. A listener that throws reports `TBW065`, retires and
+disabling/removing the control. A listener that throws reports `TBW066`, retires and
 is not called again. Reentrant update/dispose revokes queued obsolete publications.
 Do not attach cleanup to the old cell while constructing replacement output.
 
@@ -545,6 +545,8 @@ plugin.clearSelection();
 ```
 
 `selectAll()` selects every selectable row in row mode, or one range over all rows and every non-hidden column in range mode. With a combined mode (`['row', 'column']`, `['range', 'column']`) it acts on the row/range axis. It does nothing in cell mode, in pure `'column'` mode (use `selectAllColumns()`), or with `multiSelect: false`. The adapters' `selectAll` (`useGridSelection`, `injectGridSelection`) calls this method.
+
+Column indices in ranges (`CellRange.col`, `setRanges()`, `isCellSelected()`, the `isSelectable` callback's `colIndex`) count the grid's non-hidden columns in display order. With [Column Virtualization](/grid/plugins/column-virtualization/#selection-and-focus), they still count every column, not only the rendered ones, so a selection stays on its columns while the grid scrolls horizontally.
 
 :::tip
 Use `getSelectedRows()` to retrieve actual row data objects rather than resolving indices manually. Row indices refer to positions in the grid's current (sorted/filtered) row array, which may differ from your original data array.

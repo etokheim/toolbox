@@ -39,7 +39,7 @@ If the answer to all three is **no**, the method/feature likely belongs in consu
 
 > **Saving mode (`ai_mode: saving`) — defer credit-heavy steps to the user.** When the `ai_mode` flag (the active source of truth is `.github/instructions/ai-mode.instructions.md`, auto-loaded every session) is `saving`, still create the todo list and implement the change, but do **not** execute the credit-heavy steps yourself:
 >
-> - **Step 3 (Test)** and **Step 4 (Build & lint)** — do not run them. Instead, give the user the exact command to run (e.g. `bun nx run-many -t lint test build --projects=<project>`) and mark each step **completed with a "deferred to user (saving mode)"** note. This is an additional allowed reason to mark these steps without executing them, beyond the N/A cases listed in Rule 2.
+> - **Step 3 (Test)** and **Step 4 (Build & lint)** — do not run them. Instead, hand off `bun run check` and mark each step **completed with a "deferred to user (saving mode)"** note. This is an additional allowed reason to mark these steps without executing them, beyond the N/A cases listed in Rule 2.
 > - **Debugging / profiling / e2e** — do not initiate autonomously; hand off with the command.
 > - **Steps 1, 5, 6** — keep them lightweight: read only the knowledge files strictly needed for the edit, and state "no new knowledge" / "no user-visible change" rather than spending tokens to confirm.
 > - Do not expand scope beyond the literal request. Still end with the Step 7 commit suggestion.
@@ -50,22 +50,28 @@ If the answer to all three is **no**, the method/feature likely belongs in consu
 
 ### Quick reference
 
-| #   | Step                                   | Default action                                                                                                                                                    | Skip allowed only when…                                                |
-| --- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| 1   | Read knowledge files                   | Load relevant `.github/knowledge/*.md` files for the affected domain.                                                                                             | Pure typo / comment / formatting edit.                                 |
-| 2   | Implement                              | Write the code change.                                                                                                                                            | Never.                                                                 |
-| 3   | Test                                   | Add/update co-located unit and integration tests; rerun the suite.                                                                                                | Change is purely non-functional (comment-only, formatting, docs-only). |
-| 4   | Build & lint                           | Run all three targets in parallel: `bun nx run-many -t lint test build --projects=<project>` (or `bun nx affected -t lint test build` for cross-project changes). | Docs-only changeset — run the docs gates instead (see below).          |
-| 5   | Docs update                            | Apply the `docs-update` skill (MDX, READMEs, llms.txt, llms-full.txt, copilot-instructions, TypeDoc).                                                             | Change has zero user-visible impact.                                   |
-| 6   | Retrospective + knowledge/skill update | Apply the `retrospective` skill; record any new INVARIANT/DECIDED/etc., **and** promote any reusable procedure or script into a new or updated skill.             | No new lesson emerged — state "no new knowledge" explicitly.           |
-| 7   | Suggest commit                         | End the final message with `📦 **Good commit point:** type(scope): … (#issue)` (drop `(#issue)` when there is no issue).                                          | Never.                                                                 |
+| #   | Step                                   | Default action                                                                                                                                        | Skip allowed only when…                                                |
+| --- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| 1   | Read knowledge files                   | Load relevant `.github/knowledge/*.md` files for the affected domain.                                                                                 | Pure typo / comment / formatting edit.                                 |
+| 2   | Implement                              | Write the code change.                                                                                                                                | Never.                                                                 |
+| 3   | Test                                   | Add/update co-located unit and integration tests; rerun the suite.                                                                                    | Change is purely non-functional (comment-only, formatting, docs-only). |
+| 4   | Build & lint                           | Run `bun run check`: change-scoped local validation, Nx cache on; full affected validation stays in CI.                                               | No code changes — run only applicable docs/formatting checks.          |
+| 5   | Docs update                            | Apply the `docs-update` skill (MDX, READMEs, llms.txt, llms-full.txt, copilot-instructions, TypeDoc).                                                 | Change has zero user-visible impact.                                   |
+| 6   | Retrospective + knowledge/skill update | Apply the `retrospective` skill; record any new INVARIANT/DECIDED/etc., **and** promote any reusable procedure or script into a new or updated skill. | No new lesson emerged — state "no new knowledge" explicitly.           |
+| 7   | Suggest commit                         | End the final message with `📦 **Good commit point:** type(scope): … (#issue)` (drop `(#issue)` when there is no issue).                              | Never.                                                                 |
 
 Every feature, fix, or refactor must complete **all seven steps** before it is considered done. The detailed expectations for each step follow.
 
 1. **Read knowledge files** — Before editing grid or adapter code, read the relevant `.github/knowledge/*.md` files (`grid-core`, `grid-plugins`, `grid-features`, `adapters`, `build-and-deploy`, `data-flow-traces`). Rebuild the mental model and check for `DECIDED` entries that might be contradicted by the proposed change. Exempt only for typo/comment/formatting edits.
 2. **Implement the code** — Write the feature or fix following the project's architecture and conventions.
 3. **Write/update tests** — If the change **can** be tested, it **must** be tested. Add unit tests (co-located) and integration tests as needed; ensure all existing tests still pass. The only valid reason to skip tests is when the change is purely non-functional (e.g., comment-only, formatting, or documentation-only changes).
-4. **Verify the build** — Run lint, test, and build **in parallel** with a single command: `bun nx run-many -t lint test build --projects=grid` (or `bun nx affected -t lint test build` when the change spans multiple projects). Nx parallelizes the targets, attributes each line of output to its project (`grid: …`), and returns one authoritative exit code plus an explicit `Failed tasks:` list — so you still get real, per-target results while overlapping the wall-clock time. The build target hard-enforces the bundle budget. Fix any failures. Do **not** pipe this command through `| tail`/`| head`/`2>&1` (it hangs the terminal here); let the tool capture output, then read the captured file if needed. **Exception:** for a docs-only changeset, skip this command entirely and run the docs gates instead — see [Docs-only changesets](#docs-only-changesets).
+4. **Verify locally** — Run `bun run check` (preview with `bun run check --dry-run`). The script compares the merge base with `origin/main` plus staged, unstaged, deleted, and untracked files; use `--base <ref>` for another review base. It applies these independent gates:
+
+   - **Code changes:** Nx affected lint with ESLint's content cache, Vitest changed/related tests, and cached whole-project builds with their required dependencies. The `docs` project is excluded from this code gate. Dependency/config changes use full affected test suites because import-based selection is insufficient.
+   - **Docs changes:** docs gates run only for files changed under `apps/docs/`; generate gitignored TypeDoc pages before audits. Prose needs the link audit; executable docs also need related tests and docs lint/build. A core code edit alone must **not** pull a docs build into the local gate.
+   - **Other markdown:** check formatting of existing changed files; do not run code suites for agent instructions, knowledge files, or READMEs.
+
+   Full affected lint/test/build remains a **CI** responsibility; do not automatically repeat it locally before QA, a commit, or a review reply. Explicit full validation is still available with `bun nx affected -t lint test build`. Nx caches complete tasks; ESLint caches individual files, Vitest selects related tests, and builds remain project-level (not changed-file-only). Do **not** add `--skip-nx-cache`, and do not pipe Nx commands through `| tail`/`| head`/`2>&1`. Fix failures before proceeding.
 
    **Lint warnings are not covered by the exit code.** `lint` passes with 0 errors even though `grid` carries ~200 pre-existing warnings, so a refactor can add dead imports or fresh `any`s and still look green. For any change touching more than a couple of files, apply the `lint-baseline` skill — it diffs your warnings against the pre-change baseline. Every new warning must be fixed or explicitly justified in the self-audit.
 
@@ -78,9 +84,11 @@ Every feature, fix, or refactor must complete **all seven steps** before it is c
 
    If neither produced anything, state "no new knowledge" explicitly rather than skipping the step.
 
-7. **Suggest a commit** — End the final message with the `📦 **Good commit point:** ...` line described in the Commit Hygiene section. Do not run `git commit` yourself unless the user explicitly asked in the current turn.
+7. **Suggest a commit** — End the final message with the `📦 **Good commit point:** ...` line described in the Commit Hygiene section. Do not run `git commit` yourself unless the user explicitly asked in the current turn (exceptions: the amend in a `/qa-pr` review loop and the commit/amend in `/next`, see "Standing consent: `/qa-pr`" / "Standing consent: `/next`").
 
 **Bugs found but not fixed → file a GitHub issue.** If the task uncovers a real bug outside its scope, do not leave it as a line in the summary or a `TENSION` in a knowledge file. File it with `gh issue create --label bug`, following `.github/ISSUE_TEMPLATE/bug_report.md`. Title it `fix(<scope>): …` like recent bug issues, and search for duplicates first (`gh issue list --state all --search …`). Include a reproduction with measured evidence, plus the root-cause location if known. Reference the issue number from any knowledge entry. This is standing consent for creating bug issues only. It does not cover PRs, pushes, or any other remote mutation. Not a bug: local-environment leftovers (stale `node_modules`, gitignored generated files, a missing browser build). Mention those to the user instead.
+
+**Performance improvements → file a GitHub issue first.** Any performance improvement you identify (memory, CPU, latency, scroll feel) gets an issue **before** any implementation, whether it is in scope or not. Use `gh issue create --label enhancement --label Core` (or `Plugin`), title it `perf(<scope>): …`, and search for duplicates first. The body carries measured evidence (setup, numbers, a comparison baseline), the root-cause location, a proposal, and constraints/acceptance criteria, including the bench to run. Do not file speculation: measure first, and judge ideas against the "perceived vs. measured" rule in `development-principles.instructions.md`. This is standing consent for creating perf issues only.
 
 Do **not** consider work complete until all seven steps are finished. Skipping steps is not acceptable. When in doubt about whether tests or docs are needed, **default to including them**.
 
@@ -89,9 +97,9 @@ Do **not** consider work complete until all seven steps are finished. Skipping s
 A changeset is **docs-only** when every modified file is prose or agent-knowledge markdown and **no executable source ships differently as a result**:
 
 - ✅ `apps/docs/src/content/**/*.{md,mdx}`, `**/README.md`, `CONTRIBUTING.md`, `.github/{instructions,skills,knowledge}/**/*.md`
-- ❌ any `.ts`/`.tsx`/`.vue`/`.css` under `libs/**` or `demos/**` — **not** docs-only, run the full gates
+- ❌ any `.ts`/`.tsx`/`.vue`/`.css` under `libs/**` or `demos/**` — **not** docs-only, run the local code gate
 - ❌ JSDoc/comment edits inside `libs/**` source files — the file is rebuilt and TypeDoc regenerates, so treat as a code change (lint + build still apply; tests may be N/A)
-- ⚠️ `.astro` demo components, `apps/docs/astro.config.mjs`, or `apps/docs/src/pages/**/*.ts` — these are executable docs-app code: skip the **library** suites, but still run `bun nx run-many -t lint test build --projects=docs`
+- ⚠️ `.astro` demo components, `apps/docs/astro.config.mjs`, or `apps/docs/src/pages/**/*.ts` — these are executable docs-app code: run the docs related-test and lint/build checks selected by `bun run check`, not the library suites.
 
 For a docs-only changeset:
 
@@ -99,12 +107,13 @@ For a docs-only changeset:
 - **Step 4 (Build & lint)** — do **not** run `bun nx run-many -t lint test build --projects=<lib>`. Run the docs gates from the `docs-update` skill instead:
 
   ```bash
+  bun nx run-many -t typedoc --projects=grid,grid-angular,grid-react,grid-vue --parallel=2
   bun tools/docs-link-audit.ts     # must print "Total issues: 0"
   bun tools/docs-api-coverage.ts   # only when API-reference pages changed
   bun nx build docs                # only when .astro/.ts/config under apps/docs changed
   ```
 
-  For a pure prose/MDX edit, `docs-link-audit.ts` alone is a sufficient gate. For markdown outside `apps/docs/` (READMEs, `.github/**`), run `bunx prettier --check --end-of-line auto <files>` and nothing else (`--end-of-line auto`: with `core.autocrlf=true` the Windows working tree is CRLF, and a plain `--check` flags every touched file even though the committed LF blobs are clean).
+  For a pure prose/MDX edit, TypeDoc generation followed by `docs-link-audit.ts` is sufficient; no docs-site build is needed. For markdown outside `apps/docs/` (READMEs, `.github/**`), run `bunx prettier --check --end-of-line auto <files>` and nothing else (`--end-of-line auto`: with `core.autocrlf=true` the Windows working tree is CRLF, and a plain `--check` flags every touched file even though the committed LF blobs are clean).
 
 If you are unsure whether a changeset is docs-only, run `git status --short` and check the file list against the rules above before deciding.
 
@@ -114,12 +123,12 @@ If you are unsure whether a changeset is docs-only, run `git status --short` and
 
 #### Rule 1 — Todo list is a hard precondition
 
-**Before calling any file-editing or code-running tool** (including `create_file`, `replace_string_in_file`, `multi_replace_string_in_file`, `edit_notebook_file`, `run_in_terminal` for code execution), you **MUST** first call `manage_todo_list` with the seven delivery steps:
+**Before calling any file-editing or code-running tool** (including `create_file`, `replace_string_in_file`, `multi_replace_string_in_file`, `edit_notebook_file`, `run_in_terminal` for code execution), you **MUST** first call `manage_todo_list` (or any other `todo` equivalent) with the seven delivery steps:
 
 1. **Read knowledge files** — load the `.github/knowledge/*.md` files covering the affected domain (grid-core, grid-plugins, grid-features, adapters, build-and-deploy, data-flow-traces). Skip only for pure typo/comment/formatting edits.
 2. Implement
 3. Test (write/update + run) — N/A for docs-only changesets
-4. Build & lint — run in parallel: `bun nx run-many -t lint test build --projects=<project>` (or `bun nx affected -t lint test build`). For docs-only changesets, run the docs gates instead (see [Docs-only changesets](#docs-only-changesets)).
+4. Build & lint — `bun run check` (cached, change-scoped local checks; full affected validation stays in CI). Code and docs gates apply independently; see Step 4 and [Docs-only changesets](#docs-only-changesets).
 5. Docs check (apply `docs-update` skill, or explicitly note "no user-visible change")
 6. **Retrospective + knowledge/skill update** — apply the `retrospective` skill. Record any new invariant / design decision in the matching knowledge file, and promote any reusable procedure or script into a new or existing skill. Explicitly state "no new knowledge" if nothing emerged.
 7. Suggest commit
@@ -171,6 +180,14 @@ The following commands are **forbidden** unless the user has, in the current tur
 
 "Implicit consent" does not exist. A request like _"finish this work"_ or _"commit this"_ is **only** consent for local commits. It is **not** consent to push or open a PR. If you are unsure, **stop and ask** with a one-line confirmation prompt before running the command.
 
+### Standing consent: `/qa-pr`
+
+Invoking `/qa-pr <PR>` is explicit consent, for that PR only and until its review loop ends, to: `git add` + `git commit --amend --no-edit` on the PR's checked-out head branch (tip commit only, never `main`), `git push --force-with-lease=<branch>:<sha before amend> origin HEAD:<branch>` to that same branch, `gh pr edit <PR> --add-reviewer @copilot`, and replying to / resolving its review threads. It does not cover a bare `--force`, any other branch, tags, merging, closing, approving, or creating PRs. The procedure and its preflight checks live in `.github/skills/qa-pr/SKILL.md` → "Review loop".
+
+### Standing consent: `/next`
+
+Invoking `/next [issue]` is explicit consent, for the one issue it selects and the PR it opens, to: assign the accepted, previously unassigned issue to the authenticated GitHub user; `git switch main` + `git pull --ff-only`; create a local topic branch; `git add` + **one** `git commit` on that branch; a plain `git push -u origin <branch>` of that new branch; `gh pr create --base main` for it; and then everything in "Standing consent: `/qa-pr`" for that PR. It does not cover a bare `--force`, pushing to `main` or any other branch, tags, merging, closing, approving, or any other issue edits/comments (filing new bug/perf issues stays under its own standing consent). The procedure lives in `.github/skills/next/SKILL.md`.
+
 ### Always allowed (read-only)
 
 - `git status`, `git log`, `git diff`, `git show`, `git branch -v`
@@ -181,14 +198,14 @@ The following commands are **forbidden** unless the user has, in the current tur
 
 ### Always allowed (local writes)
 
-- `git add`, `git restore`, `git stash`
+- `git add`, `git restore`, `git stash` — but the stash stack is **shared by every worktree** of this repo, and parallel agent sessions use it. Never `git stash pop` / bare `git stash drop`: another session's entry may now be `stash@{0}`. Prefer copying files aside (`git show HEAD:<path>` for a red-check). If you must stash, record `git rev-parse stash@{0}` right after the push, `git stash apply <sha>`, then drop the ref whose SHA matches.
 - `git checkout <existing-local-branch>`, `git switch -c <new-local-branch>`
 - `git merge` / `git rebase` between **local** branches when the user asked
 - `git branch -d <local-branch>` (only if the user asked for the cleanup)
 
 ### Requires explicit user request
 
-- **`git commit`** — Do **not** run `git commit` on the user's behalf. The delivery checklist's final step is to **suggest** a commit message (`📦 **Good commit point:** ...`), not to execute it. The user runs the commit. Only run `git commit` yourself when the user has explicitly asked in the current turn (e.g. _"commit this"_, _"go ahead and commit"_). A user request to "finish the work" or "fix the failing test" is **not** consent to commit.
+- **`git commit`** — Do **not** run `git commit` on the user's behalf. The delivery checklist's final step is to **suggest** a commit message (`📦 **Good commit point:** ...`), not to execute it. The user runs the commit. Only run `git commit` yourself when the user has explicitly asked in the current turn (e.g. _"commit this"_, _"go ahead and commit"_), or for the amend inside a `/qa-pr` review loop or the commit/amend inside `/next` (see "Standing consent: `/qa-pr`" and "Standing consent: `/next`"). A user request to "finish the work" or "fix the failing test" is **not** consent to commit.
 
 ### Branch discipline
 

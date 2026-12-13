@@ -1,17 +1,19 @@
 /// <reference types="vitest" />
 import { copyFileSync, mkdirSync, readdirSync, readFileSync } from 'fs';
-import { Features } from 'lightningcss';
+import { browserslistToTargets, Features } from 'lightningcss';
 import { dirname, resolve } from 'path';
 import cleanup from 'rollup-plugin-cleanup';
-import { build, BuildOptions, defineConfig, LibraryOptions, Plugin } from 'vite';
+import { build, type BuildOptions, defineConfig, type LibraryOptions, type Plugin } from 'vite';
 import dts from 'vite-plugin-dts';
 import { gzipSync } from 'zlib';
-import { bundleBudget } from '../../tools/vite-bundle-budget';
+import { bundleBudget } from '../../tools/vite-bundle-budget.mts';
 import { CORE_BUNDLE_BUDGET } from '../../tools/core-bundle-budget';
-import { assertSingleStateCopy, coreImports } from '../../tools/vite-core-imports';
+import { assertSingleStateCopy, coreImports } from '../../tools/vite-core-imports.mts';
+import { rewriteDtsSpecifiers } from '../../tools/vite-dts-esm-specifiers.mts';
+import { hoistCoreStyles, oxcPostMinify } from '../../tools/vite-post-minify.mts';
 
 // Read package.json version for build-time injection
-const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf-8'));
+const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, 'package.json'), 'utf-8'));
 const gridVersion = pkg.version;
 
 // Build-time defines. MUST be applied to the main config AND every nested
@@ -38,14 +40,51 @@ const gridDefine = { __GRID_VERSION__: JSON.stringify(gridVersion) };
  * browsers that support it natively (it also relies on CSS anchor positioning /
  * `@position-try`, which cannot be polyfilled anyway).
  */
+/**
+ * Browser floor for CSS output — MUST match the "Browser Support" table in
+ * `apps/docs/src/content/docs/grid/platform.mdx` (raising it is a breaking change).
+ *
+ * Vite's default `cssTarget` (Chrome 87 / Safari 14) made lightningcss emit
+ * `-webkit-mask-*` etc. for browsers the grid never supported — and Vite runs
+ * lightningcss twice (transform, then `cssMinify`), so each pass re-prefixed the
+ * previous output (`-webkit-mask-image` ×3 in `index.js`). Declaring the real
+ * floor ships exactly the prefixes the supported browsers need. Both knobs are
+ * required: `css.lightningcss.targets` drives the transform pass and
+ * `build.cssTarget` the minify pass.
+ */
+const cssBrowserTargets = ['chrome123', 'edge123', 'firefox121', 'safari17.5'];
+
 const cssConfig = {
   transformer: 'lightningcss' as const,
-  lightningcss: { exclude: Features.LightDark },
+  lightningcss: {
+    exclude: Features.LightDark,
+    // Native nesting increases style recalculation cost for wide grids.
+    include: Features.Nesting,
+    targets: browserslistToTargets(cssBrowserTargets.map((t) => t.replace(/^([a-z]+)/, '$1 '))),
+  },
 };
 
-const outDir = resolve(__dirname, '../../dist/libs/grid');
-const pluginsDir = resolve(__dirname, 'src/lib/plugins');
-const featuresDir = resolve(__dirname, 'src/lib/features');
+/**
+ * Shared terser options for the main build AND every nested `build()` below.
+ *
+ * `passes: 3` lets terser re-run its compressor over its own output; the second
+ * and third passes fold inlined constants, collapse the now-single-use
+ * temporaries that pass 1 created, and drop branches that only became dead
+ * after inlining. Measured on core `index.js`: −0.9 kB raw / −0.3 kB gz versus
+ * the default single pass, with no semantic change (no `unsafe_*` flags). Passes
+ * beyond 3 did not move the size.
+ */
+const terserOptions = { compress: { passes: 3 } };
+
+/**
+ * Post-terser passes for EVERY build (main + nested): oxc re-minify, then lift the
+ * core stylesheet string to the top of the ES module. See `tools/vite-post-minify.mts`.
+ */
+const postMinify = (): Plugin[] => [oxcPostMinify(), hoistCoreStyles()];
+
+const outDir = resolve(import.meta.dirname, '../../dist/libs/grid');
+const pluginsDir = resolve(import.meta.dirname, 'src/lib/plugins');
+const featuresDir = resolve(import.meta.dirname, 'src/lib/features');
 
 /** Auto-discover plugin names from filesystem */
 const pluginNames = readdirSync(pluginsDir, { withFileTypes: true })
@@ -85,6 +124,7 @@ const libBuild = (opts: { entry: string; outDir: string; lib: LibraryOptions } &
     logLevel: 'warn',
     define: gridDefine,
     css: cssConfig,
+    plugins: postMinify(),
     build: { emptyOutDir: false, sourcemap: true, ...opts },
   });
 
@@ -119,15 +159,15 @@ function externalizeCore(): Plugin {
 /**
  * Per-symbol core import routing for per-plugin bundles (ESM + UMD): public API
  * comes from `@toolbox-web/grid` (one shared instance), internal helpers inline.
- * See tools/vite-core-imports.ts.
+ * See tools/vite-core-imports.mts.
  */
 const pluginCoreImports = (group: string, allowedExternals?: (id: string) => boolean) =>
   coreImports({
-    publicEntry: resolve(__dirname, 'src/index.ts'),
+    publicEntry: resolve(import.meta.dirname, 'src/index.ts'),
     publicId: '@toolbox-web/grid',
-    srcRoot: resolve(__dirname, 'src'),
-    coreRoot: resolve(__dirname, 'src/lib/core'),
-    tsconfig: resolve(__dirname, 'tsconfig.lib.json'),
+    srcRoot: resolve(import.meta.dirname, 'src'),
+    coreRoot: resolve(import.meta.dirname, 'src/lib/core'),
+    tsconfig: resolve(import.meta.dirname, 'tsconfig.lib.json'),
     coreBundle: resolve(outDir, 'index.js'),
     group,
     allowedExternals,
@@ -138,7 +178,7 @@ function copyThemes(): Plugin {
   return {
     name: 'copy-themes',
     writeBundle() {
-      const src = resolve(__dirname, '../../libs/themes');
+      const src = resolve(import.meta.dirname, '../../libs/themes');
       const dest = resolve(outDir, 'themes');
       try {
         mkdirSync(dest, { recursive: true });
@@ -158,7 +198,7 @@ function copyReadme(): Plugin {
     name: 'copy-readme',
     writeBundle() {
       try {
-        copyFileSync(resolve(__dirname, 'README.md'), resolve(outDir, 'README.md'));
+        copyFileSync(resolve(import.meta.dirname, 'README.md'), resolve(outDir, 'README.md'));
       } catch {
         /* ignore */
       }
@@ -171,7 +211,7 @@ function copyLicense(): Plugin {
   return {
     name: 'copy-license',
     writeBundle() {
-      copyFileSync(resolve(__dirname, 'LICENSE'), resolve(outDir, 'LICENSE'));
+      copyFileSync(resolve(import.meta.dirname, 'LICENSE'), resolve(outDir, 'LICENSE'));
     },
   };
 }
@@ -186,7 +226,7 @@ function copyPackageJson(): Plugin {
     name: 'copy-package-json',
     writeBundle() {
       try {
-        copyFileSync(resolve(__dirname, 'package.json'), resolve(outDir, 'package.json'));
+        copyFileSync(resolve(import.meta.dirname, 'package.json'), resolve(outDir, 'package.json'));
       } catch {
         /* ignore */
       }
@@ -223,12 +263,15 @@ function buildPluginModules(): Plugin {
             plugins: [
               pluginCoreImports('esm-plugins', (id) => id.startsWith('@toolbox-web/grid/plugins/')),
               externalizeCore(),
+              ...postMinify(),
             ],
             build: {
               outDir: dir,
               emptyOutDir: false,
               sourcemap: true,
               minify: 'terser',
+              terserOptions,
+              cssTarget: cssBrowserTargets,
               lib: {
                 entry: resolve(pluginsDir, `${name}/index.ts`),
                 formats: ['es'],
@@ -299,12 +342,14 @@ function buildFeatureModules(): Plugin {
         logLevel: 'silent',
         define: gridDefine,
         css: cssConfig,
-        plugins: [externalizeForFeatures()],
+        plugins: [externalizeForFeatures(), ...postMinify()],
         build: {
           outDir: featDir,
           emptyOutDir: false,
           sourcemap: true,
           minify: 'terser',
+          terserOptions,
+          cssTarget: cssBrowserTargets,
           lib: {
             entry: resolve(featuresDir, 'registry.ts'),
             formats: ['es'],
@@ -321,12 +366,14 @@ function buildFeatureModules(): Plugin {
             logLevel: 'silent',
             define: gridDefine,
             css: cssConfig,
-            plugins: [externalizeForFeatures()],
+            plugins: [externalizeForFeatures(), ...postMinify()],
             build: {
               outDir: featDir,
               emptyOutDir: false,
               sourcemap: true,
               minify: 'terser',
+              terserOptions,
+              cssTarget: cssBrowserTargets,
               lib: {
                 entry: resolve(featuresDir, `${name}.ts`),
                 formats: ['es'],
@@ -372,9 +419,11 @@ function buildUmdBundles(): Plugin {
       await libBuild({
         outDir: umd,
         minify: 'terser',
+        terserOptions,
+        cssTarget: cssBrowserTargets,
         entry: '',
         lib: {
-          entry: resolve(__dirname, 'src/index.ts'),
+          entry: resolve(import.meta.dirname, 'src/index.ts'),
           name: 'TbwGrid',
           formats: ['umd'],
           fileName: () => 'grid.umd.js',
@@ -383,9 +432,11 @@ function buildUmdBundles(): Plugin {
       await libBuild({
         outDir: umd,
         minify: 'terser',
+        terserOptions,
+        cssTarget: cssBrowserTargets,
         entry: '',
         lib: {
-          entry: resolve(__dirname, 'src/all.ts'),
+          entry: resolve(import.meta.dirname, 'src/all.ts'),
           name: 'TbwGrid',
           formats: ['umd'],
           fileName: () => 'grid.all.umd.js',
@@ -405,12 +456,14 @@ function buildUmdBundles(): Plugin {
             logLevel: 'silent',
             define: gridDefine,
             css: cssConfig,
-            plugins: [pluginCoreImports('umd-plugins')],
+            plugins: [pluginCoreImports('umd-plugins'), ...postMinify()],
             build: {
               outDir: umdPlugins,
               emptyOutDir: false,
               sourcemap: true,
               minify: 'terser',
+              terserOptions,
+              cssTarget: cssBrowserTargets,
               lib: {
                 entry: resolve(pluginsDir, `${name}/index.ts`),
                 name: toUmdGlobal(name),
@@ -447,7 +500,7 @@ function buildUmdBundles(): Plugin {
       }
 
       // Copy CDN usage README
-      copyFileSync(resolve(__dirname, 'src/umd-readme.md'), resolve(umd, 'README.md'));
+      copyFileSync(resolve(import.meta.dirname, 'src/umd-readme.md'), resolve(umd, 'README.md'));
     },
   };
 }
@@ -473,13 +526,16 @@ function buildAllBundle(): Plugin {
         logLevel: 'warn',
         define: gridDefine,
         css: cssConfig,
+        plugins: postMinify(),
         build: {
           outDir,
           emptyOutDir: false,
           sourcemap: true,
           minify: 'terser',
+          terserOptions,
+          cssTarget: cssBrowserTargets,
           lib: {
-            entry: resolve(__dirname, 'src/all.ts'),
+            entry: resolve(import.meta.dirname, 'src/all.ts'),
             formats: ['es'],
             fileName: () => 'all.js',
           },
@@ -501,16 +557,17 @@ function buildAllBundle(): Plugin {
 }
 
 export default defineConfig(({ command }) => ({
-  root: __dirname,
+  root: import.meta.dirname,
   cacheDir: '../../node_modules/.vite/libs/grid',
   define: gridDefine,
   css: cssConfig,
   plugins: [
     dts({
       entryRoot: 'src',
-      tsconfigPath: resolve(__dirname, 'tsconfig.lib.json'),
+      tsconfigPath: resolve(import.meta.dirname, 'tsconfig.lib.json'),
       rollupTypes: false, // Disable type bundling to avoid import() resolution errors
       skipDiagnostics: false, // Fail build on TypeScript errors
+      afterBuild: rewriteDtsSpecifiers, // ESM-valid `.js` specifiers for node16/nodenext consumers (#659)
     }),
     // Only run build-specific plugins during actual build, not during tests
     ...(command === 'build'
@@ -519,6 +576,7 @@ export default defineConfig(({ command }) => ({
           copyReadme(),
           copyLicense(),
           copyPackageJson(),
+          ...postMinify(),
           buildPluginModules(),
           buildFeatureModules(),
           buildAllBundle(),
@@ -529,10 +587,12 @@ export default defineConfig(({ command }) => ({
               CORE_BUNDLE_BUDGET,
               // Default 55 KiB; Selection's checkbox lifecycle needs 60 KiB; Editing's
               // identity-safe validation plus animated editor expansion
-              // (editorWidth/editorHeight) needs 64 KiB.
+              // (editorWidth/editorHeight) needs 64 KiB; the 2026-11 upstream merge (async sort, rollback sessions) raised it to 68 KiB.
+              // RowDragDrop (planMove/commitMove, cross-window channel, live preview) needs 62 KiB.
               ...pluginNames.map((name) => ({
                 path: `lib/plugins/${name}/index.js`,
-                maxSize: (name === 'selection' ? 60 : name === 'editing' ? 64 : 55) * 1024,
+                maxSize:
+                  (name === 'selection' ? 60 : name === 'editing' ? 68 : name === 'row-drag-drop' ? 62 : 55) * 1024,
               })),
             ],
             // #259/#370 v3: the shell is opt-in and MUST tree-shake out of core.
@@ -540,15 +600,31 @@ export default defineConfig(({ command }) => ({
             // on the public ShellPlugin method names — terser preserves property/
             // method names (only `mangle.properties` would rename them, which is off),
             // so these survive minification and uniquely identify the shell bundle.
-            // Note: do NOT use `tbw-shell-header` (core dom-builder always emits that
-            // structural placeholder div), the `ShellController`/`ShellPlugin` class
-            // names (mangled away in both chunks), or `getToolPanels` (substring also
+            // Note: do NOT use `tbw-shell-header` (the core `--tbw-shell-header-*` CSS
+            // tokens still ship in index.js), the `ShellController`/`ShellPlugin` class names
+            // (mangled away in both chunks), or `getToolPanels` (substring also
             // present in core) — all give false readings. See vite.config build proof.
+            // #721 extended the list with the shell's DOM-builder markup and state/config
+            // property names (verified absent from index.js): the builders still live
+            // in core `dom-builder.ts` but must stay tree-shaken out of the core chunk.
             forbiddenSymbols: [
               {
                 path: 'index.js',
-                symbols: ['openToolPanel', 'registerHeaderContent', 'unregisterHeaderContent'],
-                reason: 'shell must tree-shake out of core index.js (#259/#370)',
+                symbols: [
+                  'openToolPanel',
+                  'registerHeaderContent',
+                  'unregisterHeaderContent',
+                  'registerToolPanel',
+                  'toggleToolPanel',
+                  'registerToolbarContent',
+                  'isToolPanelOpen',
+                  'closeOnClickOutside',
+                  'lightDomTitle',
+                  'tbw-accordion',
+                  'tbw-toolbar-btn',
+                  'data-panel-toggle',
+                ],
+                reason: 'shell must tree-shake out of core index.js (#259/#370/#721)',
               },
             ],
           }),
@@ -566,7 +642,7 @@ export default defineConfig(({ command }) => ({
       // symbol checks on it stay meaningful. The `all` bundle is built separately
       // (buildAllBundle) for the same self-containment reason.
       entry: {
-        index: resolve(__dirname, 'src/index.ts'),
+        index: resolve(import.meta.dirname, 'src/index.ts'),
       },
       formats: ['es'],
       fileName: (_format, name) => `${name}.js`,
@@ -589,6 +665,8 @@ export default defineConfig(({ command }) => ({
     },
     sourcemap: true,
     minify: 'terser',
+    terserOptions,
+    cssTarget: cssBrowserTargets,
     target: 'es2022',
   },
   test: {

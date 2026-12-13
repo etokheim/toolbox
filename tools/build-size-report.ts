@@ -11,7 +11,7 @@ import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { measureBundles, type BundleSize } from './bundle-size.ts';
 import { CORE_BUNDLE_BUDGET } from './core-bundle-budget.ts';
-import { checkSizeBudget } from './vite-bundle-budget.ts';
+import { checkSizeBudget } from './vite-bundle-budget.mts';
 
 const distArg = process.argv.indexOf('--dist');
 if (distArg !== -1 && (!process.argv[distArg + 1] || process.argv[distArg + 1].startsWith('--'))) {

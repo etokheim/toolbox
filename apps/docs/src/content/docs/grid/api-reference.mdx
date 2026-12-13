@@ -125,8 +125,8 @@ Define column configuration declaratively.
 | `type`         | `string`  | Column type. Built-ins: `'string'`, `'number'`, `'boolean'`, `'date'`, `'select'`. Any custom/plugin-registered type string is also accepted. |
 | `width`        | `string`  | Column width as a CSS grid track — `"120"` (px), `"100px"`, `"20%"`, `"2fr"`, `"minmax(120px, 1fr)"`, `"max-content"` |
 | `min-width`    | `number`  | Minimum column width in pixels (pixels only). Applies when `width` is omitted, and floors drag-resize. |
-| `sortable`     | `boolean` | Enable sorting (presence = true)                                 |
-| `resizable`    | `boolean` | Enable resizing (presence = true)                                |
+| `sortable`     | `boolean` | Enable sorting by presence; `"false"` disables it. When omitted, the column inherits its configured or type default, then defaults to true. |
+| `resizable`    | `boolean` | Enable resizing by presence; `"false"` disables it. When omitted, the column inherits its configured or type default, then defaults to true. |
 | `order`        | `number`  | Initial column position (0-based index; must be non-negative integer). Columns without `order` fill positions in declaration order. Only affects initial render; user reorder takes precedence. |
 | `editable`     | `boolean` | Enable editing (presence = true, requires EditingPlugin)         |
 | `options`      | `string`  | Select options: `"value1:Label1,value2:Label2"` or `"val1,val2"` |
@@ -501,6 +501,8 @@ actions. Native action and snapshot APIs reject this mode. See
 | `getPlugin(PluginClass)` | `P \| undefined`               | Get plugin instance by class (requires import)         |
 
 `getPluginByName` is type-safe for all built-in plugins via the `PluginNameMap` interface — TypeScript automatically returns the correct plugin type (e.g., `SelectionPlugin` for `'selection'`).
+Plugin-specific methods are documented on their plugin pages, including [ServerSidePlugin.reloadBlocks()](/grid/plugins/server-side/#programmatic-api).
+For an external filter drawer, [FilteringPlugin.getFilterPanelValues()](/grid/plugins/filtering/#cascading-filter-values) returns the current panel values.
 
 ```typescript
 // Preferred — type-safe, no import needed
@@ -549,6 +551,8 @@ grid.unregisterStyles('my-id');
 // List currently registered style IDs
 const styleIds = grid.getRegisteredStyles();
 ```
+
+Registered styles belong to the grid. They are adopted while it is in the document, removed when it is detached, and restored if it is re-inserted.
 
 :::caution
 Do not place `<style>` elements as **children of `<tbw-grid>`** — the grid calls `replaceChildren()` during renders, which removes child nodes. This only affects `<style>` tags placed *inside* the grid element itself. External stylesheets, `<style>` in `<head>`, and `<link>` tags are completely unaffected.

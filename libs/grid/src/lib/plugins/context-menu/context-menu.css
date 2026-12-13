@@ -32,8 +32,19 @@
     gap: var(--tbw-context-menu-item-gap, var(--tbw-menu-item-gap));
   }
 
-  .tbw-context-menu-item:hover:not(.disabled) {
+  .tbw-context-menu-item:hover:not(.disabled),
+  .tbw-context-menu-item[aria-expanded='true']:not(.disabled) {
     background: var(--tbw-context-menu-hover, var(--tbw-color-row-hover));
+  }
+
+  /*
+   * Rich-content flyout (`subPanel`). Deliberately chrome-less — the contributed
+   * content brings its own background, border and padding — and it resets the
+   * pointer cursor it would otherwise inherit from its parent item.
+   */
+  .tbw-context-menu-subpanel {
+    z-index: 1;
+    cursor: auto;
   }
 
   .tbw-context-menu-item.disabled {
@@ -59,7 +70,12 @@
     font-size: var(--tbw-context-menu-shortcut-size, var(--tbw-font-size-xs));
   }
 
+  /* Flex-centre the glyph: an inline `vertical-align: middle` icon sits on the inherited
+     line box's x-height, below the row's centre (#935). */
   .tbw-context-menu-arrow {
+    display: flex;
+    align-items: center;
+    line-height: 1;
     font-size: var(--tbw-context-menu-arrow-size, var(--tbw-font-size-2xs));
     color: var(--tbw-context-menu-muted, var(--tbw-color-fg-muted));
   }
@@ -69,4 +85,56 @@
     background: var(--tbw-context-menu-border, var(--tbw-color-border));
     margin: var(--tbw-spacing-xs) 0;
   }
+
+  /* Group header: a separator with its label inline (`-- Label -------`). */
+  .tbw-context-menu-group-header {
+    display: flex;
+    align-items: center;
+    gap: var(--tbw-spacing-sm);
+    height: auto;
+    background: none;
+    color: var(--tbw-context-menu-group-header-fg, var(--tbw-context-menu-muted, var(--tbw-color-fg-muted)));
+    font-size: var(--tbw-context-menu-group-header-size, var(--tbw-font-size-xs));
+    line-height: 1.4;
+    white-space: nowrap;
+    cursor: default;
+    user-select: none;
+
+    &::before,
+    &::after {
+      content: '';
+      height: 1px;
+      background: var(--tbw-context-menu-border, var(--tbw-color-border));
+    }
+
+    &::before {
+      flex: 0 0 var(--tbw-spacing-sm);
+    }
+
+    &::after {
+      flex: 1;
+    }
+  }
 } /* End @layer tbw-plugins */
+
+/* Menu icons. The menu lives on document.body, outside tbw-grid, so it gets neither
+   core's `tbw-grid [data-icon]` mask defaults nor the grid's `--tbw-icon-*` values —
+   `copyGridStyles` copies those inline. `--tbw-icon-submenu-arrow[-mask]` has no
+   declared default: it falls back to the expand icon (#938), so one chevron
+   override applies to both. A theme switching a menu icon to mask mode adds
+   `background: currentColor` on `.tbw-context-menu [data-icon='<key>']:empty::before`. */
+@layer tbw-plugins {
+  .tbw-context-menu [data-icon]:empty::before {
+    display: inline-block;
+    width: 1em;
+    height: 1em;
+    vertical-align: middle;
+    mask-size: contain;
+    mask-repeat: no-repeat;
+    mask-position: center;
+  }
+  .tbw-context-menu [data-icon='submenu-arrow']:empty::before {
+    content: var(--tbw-icon-submenu-arrow, var(--tbw-icon-expand, '▶'));
+    mask-image: var(--tbw-icon-submenu-arrow-mask, var(--tbw-icon-expand-mask, none));
+  }
+}

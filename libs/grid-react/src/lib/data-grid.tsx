@@ -13,9 +13,16 @@ import {
   type ReactNode,
 } from 'react';
 import '../jsx.d.ts';
-import { detectChildFeatures, registerChildFeatureDetector } from './child-feature-detector';
+import { childFeatureRecordsEqual, detectChildFeatures, registerChildFeatureDetector } from './child-feature-detector';
 import { applyColumnDefaults, normalizeColumns, type ColumnShorthand } from './column-shorthand';
 import { EVENT_PROP_MAP, type EventProps } from './event-props';
+import {
+  collectFeatureCallbacks,
+  getRefToken,
+  updateFeatureCallbackSlots,
+  wrapFeatureCallback,
+  type FeatureCallbackSlot,
+} from './feature-callback-slots';
 import { getFeaturePropKeys } from './feature-prop-keys';
 import { type AllFeatureProps, type FeatureProps } from './feature-props';
 import {
@@ -64,17 +71,14 @@ function ensureAdapterRegistered(): GridAdapter {
 // This ensures the adapter is available when grids parse their light DOM columns
 ensureAdapterRegistered();
 
-// Opaque DOM nodes retain reference identity without traversing framework
-// metadata. Also used for non-serializable third-party option fallbacks.
-const refTokens = new WeakMap<object, number>();
-let nextRefToken = 0;
-function getRefToken(value: object): number {
-  let id = refTokens.get(value);
-  if (id === undefined) {
-    id = ++nextRefToken;
-    refTokens.set(value, id);
-  }
-  return id;
+let rowsChangeWarned = false;
+function warnRowsChangeDeprecated(): void {
+  if (rowsChangeWarned) return;
+  rowsChangeWarned = true;
+  console.warn(
+    '[tbw-grid:react] `onRowsChange` is deprecated and never fires (the grid emits no `rows-change` event). ' +
+      'Use `onDataChange` to react to row-data changes, or `onCellCommit` / `onRowCommit` to persist edits.',
+  );
 }
 
 // Pre-register the built-in child-component detectors at module load so the
@@ -302,7 +306,15 @@ export interface DataGridProps<TRow = unknown> extends AllFeatureProps<TRow>, Ev
   plugins?: BaseGridPlugin[];
 
   // Legacy event handlers (kept for backwards compatibility)
-  /** Fired when rows change (sorting, editing, etc.) */
+  /**
+   * Never fired: the grid emits no `rows-change` event, so this callback has
+   * never run. Setting it only logs a warning.
+   *
+   * Use `onDataChange` to react to row-data changes, and `onCellCommit` /
+   * `onRowCommit` to persist edits.
+   *
+   * @deprecated Has no effect. Will be removed in v4.
+   */
   onRowsChange?: (rows: TRow[]) => void;
 }
 
@@ -354,7 +366,6 @@ export interface DataGridRef<TRow = unknown> {
  *         { field: 'name', header: 'Name' },
  *         { field: 'age', header: 'Age', type: 'number' },
  *       ]}
- *       onRowsChange={setRows}
  *     />
  *   );
  * }
@@ -474,62 +485,83 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
 
   // Create a stable key from feature prop values to detect actual changes
   // This avoids infinite loops from `rest` object reference changing each render.
+  // Record function identities separately because JSON normally omits them.
   // `JSON.stringify` is wrapped because third-party features registered via
   // `registerFeaturePropKey` may pass non-serializable values (BigInt, cycles)
   // — falling back to a reference-token keeps render from throwing. Cache
   // misses on the fallback path mean the memo re-runs whenever the prop's
   // reference changes, which matches React's normal expectation for opaque
   // values.
-  const featurePropsKey = useMemo(() => {
-    return getFeaturePropKeys()
-      .map((key) => {
-        const value = (rest as Record<string, unknown>)[key];
-        if (value === undefined) return '';
-        const liveKeys = getLiveFeatureConfigKeys(key);
-        const comparable =
-          value && typeof value === 'object' && liveKeys.length
-            ? Object.fromEntries(Object.entries(value).filter(([key]) => !liveKeys.includes(key)))
-            : value;
-        let serialized: string;
-        try {
-          // Only registered live setters bypass reconfiguration. Other callbacks
-          // and opaque DOM owners retain identity without traversing framework metadata.
-          serialized =
-            JSON.stringify(comparable, (_key: string, nested: unknown) => {
-              if (typeof nested === 'function') return `callback#${getRefToken(nested)}`;
-              return typeof Node !== 'undefined' && nested instanceof Node ? `node#${getRefToken(nested)}` : nested;
-            }) ?? 'undefined';
-        } catch {
-          // Non-serializable (cycle / BigInt / etc.) — use a per-reference
-          // token. Primitive fallback via String() handles BigInt; objects
-          // get a stable ref-id via a WeakMap-backed counter.
-          serialized =
-            typeof value === 'object' && value !== null ? `ref#${getRefToken(value)}` : `prim:${String(value)}`;
-        }
-        return `${key}:${serialized}`;
-      })
-      .filter(Boolean)
-      .join('|');
+  const featureInput = useMemo(() => {
+    const stablePaths = new Map<string, string[][]>();
+    const key = JSON.stringify(
+      getFeaturePropKeys()
+        .map((key) => {
+          const value = (rest as Record<string, unknown>)[key];
+          if (value === undefined) return undefined;
+          const liveKeys = getLiveFeatureConfigKeys(key);
+          const comparable =
+            value && typeof value === 'object' && liveKeys.length
+              ? Object.fromEntries(Object.entries(value).filter(([property]) => !liveKeys.includes(property)))
+              : value;
+          const callbacks: Array<[string[], number]> = [];
+          let serialized: string;
+          try {
+            collectFeatureCallbacks(comparable, key, stablePaths, callbacks);
+            // Opaque DOM nodes retain reference identity without traversing framework metadata.
+            serialized =
+              JSON.stringify(comparable, (_property, item: unknown) => {
+                if (typeof item === 'function') return null;
+                return typeof Node !== 'undefined' && item instanceof Node ? `node#${getRefToken(item)}` : item;
+              }) ?? 'undefined';
+          } catch {
+            // Non-serializable (cycle / BigInt / etc.) — use a per-reference
+            // token. Primitive fallback via String() handles BigInt; objects
+            // get a stable ref-id via a WeakMap-backed counter.
+            serialized =
+              typeof value === 'object' && value !== null ? `ref#${getRefToken(value)}` : `prim:${String(value)}`;
+          }
+          return [key, serialized, callbacks];
+        })
+        .filter(Boolean),
+    );
+    return { key, stablePaths };
   }, [rest]);
 
   // Extract feature props - only recalculate when the stable key changes
-  const featureProps = useMemo(() => {
+  const { featureProps, callbackSlots } = useMemo(() => {
     const features: Record<string, unknown> = {};
+    const slots: FeatureCallbackSlot[] = [];
     const restRecord = rest as Record<string, unknown>;
 
     for (const key of getFeaturePropKeys()) {
       const value = restRecord[key];
       if (value !== undefined) {
-        features[key] = value;
+        let config: unknown = value;
+        for (const path of featureInput.stablePaths.get(key) ?? []) {
+          config = wrapFeatureCallback(config, key, path, slots);
+        }
+        features[key] = config;
       }
     }
 
-    return features as FeatureProps<TRow>;
+    return { featureProps: features as FeatureProps<TRow>, callbackSlots: slots };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [featurePropsKey]);
+  }, [featureInput.key]);
+
+  useLayoutEffect(() => {
+    if (updateFeatureCallbackSlots(callbackSlots, rest as Record<string, unknown>))
+      gridRef.current?.requestAfterRender();
+  });
 
   // Detect child components (GridDetailPanel, GridResponsiveCard) and merge with feature props
-  const childFeatures = useMemo(() => detectChildFeatures<FeatureProps>(children), [children]);
+  const childFeaturesRef = useRef<Partial<FeatureProps>>({});
+  const childFeatures = useMemo(() => {
+    const detected = detectChildFeatures<FeatureProps>(children);
+    if (childFeatureRecordsEqual(childFeaturesRef.current, detected)) return childFeaturesRef.current;
+    childFeaturesRef.current = detected;
+    return detected;
+  }, [children]);
 
   // Merge explicit feature props with child-detected features.
   // Priority: explicit props > child-detected props.
@@ -586,12 +618,14 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
   // COLUMN PROCESSING (shorthand + defaults)
   // ═══════════════════════════════════════════════════════════════════
 
-  // Normalize column shorthands and apply column defaults
+  // Normalize column shorthands, apply column defaults, then wrap React
+  // renderers/editors as DOM functions — the grid's `columns` setter does not
+  // run the adapter's processConfig (unlike `gridConfig`).
   const processedColumns = useMemo(() => {
-    if (!columns) return columns;
-    // First, normalize any shorthand strings to ColumnConfig objects, then
-    // merge in any per-grid column defaults. Individual column props always win.
-    return applyColumnDefaults(normalizeColumns(columns), columnDefaults);
+    if (!columns) return undefined;
+    // Individual column props always win over columnDefaults.
+    const normalized = applyColumnDefaults(normalizeColumns(columns), columnDefaults);
+    return processGridConfig({ columns: normalized } as GridConfig<TRow>, () => gridRef.current ?? null)?.columns;
   }, [columns, columnDefaults]);
 
   // Process gridConfig to convert React renderers/editors to DOM functions
@@ -673,10 +707,11 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
     getRowIdRef.current = processedGridConfig?.getRowId as ((row: TRow) => string) | undefined;
   }, [processedGridConfig]);
 
-  // Sync type defaults to the global adapter
+  // Sync this grid's type defaults to the shared adapter
   useEffect(() => {
-    const adapter = ensureAdapterRegistered();
-    adapter.setTypeDefaults(typeDefaults);
+    const grid = gridRef.current;
+    if (!grid) return;
+    ensureAdapterRegistered().setTypeDefaults(typeDefaults, grid);
   }, [typeDefaults]);
 
   // Sync rows — with smart diffing when getRowId is configured.
@@ -760,8 +795,7 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
   // Sync columns (with defaults applied)
   useEffect(() => {
     if (gridRef.current && processedColumns) {
-      // Cast through any because React renderers are not assignable to base DOM types
-      gridRef.current.columns = processedColumns as any;
+      gridRef.current.columns = processedColumns;
     }
   }, [processedColumns]);
 
@@ -857,21 +891,11 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
     };
   }, [customStyles]);
 
-  // Event handlers - legacy (onRowsChange)
+  // `onRowsChange` is deprecated and inert (no `rows-change` event exists in core).
+  const hasRowsChangeHandler = !!onRowsChange;
   useEffect(() => {
-    const grid = gridRef.current;
-    if (!grid) return;
-
-    const unsubs: Array<() => void> = [];
-
-    if (onRowsChange) {
-      unsubs.push(grid.on('rows-change' as string, (detail: any) => onRowsChange(detail.rows)));
-    }
-
-    return () => {
-      unsubs.forEach((fn) => fn());
-    };
-  }, [onRowsChange]);
+    if (hasRowsChangeHandler) warnRowsChangeDeprecated();
+  }, [hasRowsChangeHandler]);
 
   // Create stable key for event handlers to prevent infinite loops
   // We only need to know which handlers are defined, not their identity
@@ -1001,6 +1025,12 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
             if (el && !initialSyncDoneRef.current) {
               initialSyncDoneRef.current = true;
               const grid = el as ExtendedGridElement;
+              // Attach the adapter and its type defaults before the first config lands, so
+              // the grid's first merge already inherits them (#942). The mount effect below
+              // re-asserts the adapter; a later attach would rebuild populated columns.
+              const adapter = ensureAdapterRegistered();
+              adapter.setTypeDefaults(typeDefaults, grid);
+              (grid as any).__frameworkAdapter = adapter;
               if (processedGridConfig) {
                 syncGridConfig(grid);
               }
@@ -1008,7 +1038,7 @@ export const DataGrid = forwardRef<DataGridRef, DataGridProps>(function DataGrid
                 grid.rows = rows;
               }
               if (processedColumns) {
-                grid.columns = processedColumns as any;
+                grid.columns = processedColumns;
               }
             }
           },

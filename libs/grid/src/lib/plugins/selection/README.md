@@ -63,7 +63,7 @@ Pending hosts are inert. Notifications are microtask-batched after commit; retir
 publishes one `null`. Initialise controls disabled, apply each context's localised
 label/checked/disabled state, and disable/remove them on null. Update/disposal revoke
 old actions synchronously, including same-ID refresh. Throwing listeners report
-`TBW065` and retire without another call. Cell teardown cleans up automatically.
+`TBW066` and retire without another call. Cell teardown cleans up automatically.
 Active actions republish canonical state even when unchanged (for example, Shift
 on an already selected row). Apply checked/disabled on every notification; do not
 deduplicate only by selection value. Disposal during `selection-change` revokes

@@ -1,3 +1,5 @@
+import { parseDateOnly } from './date-only';
+
 // #region Environment Helpers
 
 /**
@@ -36,11 +38,20 @@ export function booleanCellHTML(value: boolean): string {
  * Format a date value for display.
  * Handles Date objects, timestamps, and date strings.
  * Returns empty string for invalid dates.
+ * @internal Reused by core and plugins for civil date-only formatting.
  */
 export function formatDateValue(value: unknown): string {
   if (value == null || value === '') return '';
   if (value instanceof Date) {
     return isNaN(value.getTime()) ? '' : value.toLocaleDateString();
+  }
+  if (typeof value === 'string') {
+    const dateOnly = parseDateOnly(value);
+    if (dateOnly !== undefined) {
+      return dateOnly
+        ? (utcDateFormatter ??= new Intl.DateTimeFormat(undefined, { timeZone: 'UTC' })).format(dateOnly)
+        : '';
+    }
   }
   if (typeof value === 'number' || typeof value === 'string') {
     const d = new Date(value);
@@ -48,6 +59,8 @@ export function formatDateValue(value: unknown): string {
   }
   return '';
 }
+
+let utcDateFormatter: Intl.DateTimeFormat | undefined;
 
 /**
  * Get the row index from a cell element's data-row attribute.
@@ -66,19 +79,39 @@ export function getRowIndexFromCell(cell: Element | null): number {
   if (attr) return parseInt(attr, 10);
 
   const rowEl = cell.closest('.data-grid-row');
-  if (!rowEl) return -1;
+  return rowEl ? getRowIndexFromRow(rowEl) : -1;
+}
+
+/**
+ * Get the data row index of a rendered `.data-grid-row` element.
+ *
+ * Reads the first cell's `data-row`, else decodes the row's `aria-rowindex`
+ * (see {@link getRowIndexFromCell} for the precedence and the caveats).
+ * Stable across a header-row count change, unlike `aria-rowindex` itself.
+ * Returns -1 if no valid row index is found.
+ */
+export function getRowIndexFromRow(rowEl: Element): number {
   const sibling = rowEl.querySelector(':scope > .cell[data-row]');
   if (sibling) return parseInt(sibling.getAttribute('data-row') ?? '-1', 10);
+  return decodeAriaRowIndex(rowEl);
+}
 
+/**
+ * Decode the data row index from the `aria-rowindex` the grid stamped on a row,
+ * ignoring any `data-row` in the row's content. Use this when the content is
+ * consumer-authored (Responsive `cardRenderer` cards) and a `data-row` there
+ * belongs to the renderer, not the grid. Returns -1 without `aria-rowindex`.
+ */
+export function decodeAriaRowIndex(rowEl: Element): number {
   // aria-rowindex is 1-based and offset by the header-row count `renderVisibleRows`
   // used when it stamped the attribute. Decode with the SAME cached value
-  // (`__cachedHeaderRowCount` on the host): it is computed once, before
-  // GroupingColumns inserts its `.header-group-row`, so a fresh DOM count can
-  // disagree with it by one. The DOM derivation is only a fallback for hosts
+  // (`__cachedHeaderRowCount` on the host) — `syncHeaderRowCount` keeps it and
+  // the stamped rows in lockstep after GroupingColumns inserts/removes its
+  // `.header-group-row` (#583). The DOM derivation is only a fallback for hosts
   // that never rendered (test mocks).
   const ariaIndex = rowEl.getAttribute('aria-rowindex');
   if (!ariaIndex) return -1;
-  const host = rowEl.closest('tbw-grid, [data-tbw-grid]');
+  const host = rowEl.closest(GRID_HOST_SELECTOR);
   const cached = host && '__cachedHeaderRowCount' in host ? host.__cachedHeaderRowCount : undefined;
   const headerRowCount =
     typeof cached === 'number'
@@ -100,12 +133,115 @@ export function getColIndexFromCell(cell: Element | null): number {
 }
 
 /**
- * Clear all cell-focus styling from a root element.
- * Used when changing focus or when selection plugin takes over focus management.
+ * Whether a keyboard event comes from a control rendered in the grid's header (a `headerRenderer`
+ * input or button, in light DOM or an open shadow root) rather than from a header cell. Such
+ * controls own their keys: column navigation from them would re-render the header (a column
+ * window reveal, #640) and detach them mid-key. Resolved from `composedPath()`, which crosses
+ * shadow roots where `closest()` stops.
  */
-export function clearCellFocus(root: Element | null): void {
-  if (!root) return;
-  root.querySelectorAll('.cell-focus').forEach((el) => el.classList.remove('cell-focus'));
+export function isHeaderControlEvent(e: Event): boolean {
+  const path = e.composedPath?.() ?? [];
+  const target = (path[0] ?? e.target) as Element | null;
+  if (!target || target.classList?.contains('cell')) return false;
+  if (path.length === 0) return !!target.closest?.('.header');
+  return path.some((node) => (node as Element).classList?.contains('header'));
+}
+
+/**
+ * Index of a column in `list`: by object identity (columns sharing a field stay distinct), else by
+ * field — a config re-merge clones column objects, and a string target is a field (#633, #640).
+ */
+export function indexOfColumn(list: readonly { field: string }[], column: string | { field: string }): number {
+  if (typeof column !== 'string') {
+    const index = list.indexOf(column);
+    if (index >= 0) return index;
+    column = column.field;
+  }
+  return list.findIndex((c) => c.field === column);
+}
+
+/**
+ * Clear cell-focus styling from the grid's own data cells.
+ *
+ * `body` is the grid's `.rows` container (`grid._bodyEl`). Only cells of rows
+ * that are DIRECT children of it are touched: the grid renders in light DOM,
+ * so a nested `<tbw-grid>` (master-detail panel, cell renderer) lives inside
+ * this container and a descendant query would strip ITS focus marker (#581).
+ */
+export function clearCellFocus(body: Element | null): void {
+  if (!body) return;
+  body
+    .querySelectorAll(':scope > .data-grid-row > .cell.cell-focus')
+    .forEach((el) => el.classList.remove('cell-focus'));
+}
+
+/**
+ * The focused element, descending through open shadow roots — `document.activeElement`
+ * stops at the outermost shadow host.
+ */
+export function getDeepActiveElement(): Element | null {
+  let active = document.activeElement;
+  while (active instanceof HTMLElement && active.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+// #endregion
+
+// #region Ownership Helpers
+
+/**
+ * Selector matching any grid host element, including version-suffixed tags
+ * (`tbw-grid-v…`), which all carry `data-tbw-grid` (#339).
+ */
+export const GRID_HOST_SELECTOR = 'tbw-grid, [data-tbw-grid]';
+
+/**
+ * Whether an event — or an element such as an `elementFromPoint` result or a
+ * row — belongs to `host` rather than to a grid nested inside it.
+ *
+ * The grid renders in light DOM, so every event inside a nested `<tbw-grid>`
+ * (master-detail panel, cell renderer) bubbles through the parent's delegated
+ * listeners. Those listeners resolve their element with `closest()` and would
+ * otherwise read the CHILD's `data-row`/`data-col` as if they were their own
+ * (#585). Call this first in every delegated handler, passing the EVENT.
+ *
+ * Ownership is decided by the NEAREST grid on the way up: with none at all
+ * (detached fixtures, unit-test mocks, a not-yet-dispatched event) the subject
+ * is accepted so that a listener on a bare container keeps working; the host
+ * itself is always its own.
+ *
+ * An event is resolved from `composedPath()` — the path as it was at dispatch
+ * — not from the target's current ancestry: a listener earlier in the bubble
+ * (the child grid's own handler) may have detached the target already, in
+ * which case `closest()` would find no grid and wrongly accept it. The path
+ * also crosses shadow roots, where `closest()` stops. The element form keeps
+ * the ancestry walk (through shadow hosts) for subjects that have no event.
+ */
+export function isOwnTarget(
+  host: Element | null | undefined,
+  subject: EventTarget | Event | null | undefined,
+): boolean {
+  if (!subject || subject === host) return true;
+
+  if (typeof (subject as Event).composedPath === 'function') {
+    for (const node of (subject as Event).composedPath()) {
+      if (node === host) return true;
+      const el = node as Element;
+      if (typeof el.matches === 'function' && el.matches(GRID_HOST_SELECTOR)) return false;
+    }
+    return true;
+  }
+
+  let el: Element | null = subject as Element;
+  if (typeof el.closest !== 'function') return true;
+  while (el) {
+    const owner = el.closest(GRID_HOST_SELECTOR);
+    if (owner) return owner === host;
+    const root: Node = el.getRootNode();
+    el = 'host' in root ? (root as ShadowRoot).host : null;
+  }
+  return true;
 }
 // #endregion
 
@@ -136,6 +272,7 @@ export function getDirection(element: Element): TextDirection {
   try {
     const computedDir = getComputedStyle(element).direction;
     if (computedDir === 'rtl') return 'rtl';
+    if (computedDir === 'ltr') return 'ltr';
   } catch {
     // getComputedStyle may fail in some test environments
   }

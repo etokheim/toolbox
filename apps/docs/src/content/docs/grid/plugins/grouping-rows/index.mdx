@@ -411,6 +411,11 @@ export class MyGridComponent {
 
 See [`GroupingRowsConfig`](./interfaces/groupingrowsconfig/) for the full list of options and their defaults.
 
+To sort groups from a column header, the group values must correspond to that column's
+values and identify it uniquely. For collisions, GroupingRows checks the first grouped
+row and up to eight following sibling rows. It leaves the depth unmapped if those rows
+disagree or multiple columns still match.
+
 ### Default Expanded Options
 
 The `defaultExpanded` option controls which groups are expanded on initial render:
@@ -686,6 +691,13 @@ features: {
     groupOn: (row) => [row.region, row.department, row.team],
   },
 },
+```
+
+Paths may differ in length. A row whose path stops early is listed directly under its last group, ahead of that group's sub-groups. A row whose path is `null`, `false` or `[]` belongs to no group: it renders without a header, ahead of the top-level groups.
+
+```ts
+// Rows without a department sit directly under their region
+groupOn: (row) => (row.department ? [row.region, row.department] : [row.region]),
 ```
 
 ## Grouping Tree Children

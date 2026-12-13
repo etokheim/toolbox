@@ -224,6 +224,10 @@ export function makeFlushFocusedInput(container: HTMLElement): () => void {
  * inside the cell. If not, synchronously unmount the stale React root
  * (`removeFromContainer(..., { sync: true })` so it tears down before any
  * batched user setState runs against it) and create a fresh container.
+ *
+ * A renderer that returns an `HTMLElement` (vanilla DOM renderer) is passed
+ * through unchanged — React cannot mount DOM nodes as children. Strings are
+ * still mounted as React text, matching React semantics.
  */
 export function wrapReactRenderer<TRow>(
   renderFn: (ctx: CellRenderContext<TRow>) => ReactNode,
@@ -234,12 +238,25 @@ export function wrapReactRenderer<TRow>(
 
   return (ctx: CellRenderContext<TRow>) => {
     const cellEl = (ctx as any).cellEl as HTMLElement | undefined;
+    // Pass the owning grid so the portal mounts under ITS PortalManager (and
+    // React providers) — the fresh container is detached, so closest() fails.
+    const gridEl = ctx.grid;
+    const content: unknown = renderFn(ctx);
+
+    if (content instanceof HTMLElement) {
+      const cached = cellEl ? cellCache.get(cellEl) : undefined;
+      if (cached && cellEl) {
+        removeFromContainer(cached.portalKey, { sync: true });
+        cellCache.delete(cellEl);
+      }
+      return content;
+    }
 
     if (cellEl) {
       const cached = cellCache.get(cellEl);
       if (cached) {
         if (cellEl.contains(cached.container)) {
-          renderToContainer(cached.container, renderFn(ctx), cached.portalKey, owner?.() ?? undefined);
+          renderToContainer(cached.container, content as ReactNode, cached.portalKey, gridEl ?? owner?.() ?? undefined);
           return cached.container;
         }
         // Cached container was detached (typically by editor-injection's
@@ -253,7 +270,7 @@ export function wrapReactRenderer<TRow>(
 
     const container = createPortalContainer('react-cell-renderer');
 
-    const portalKey = renderToContainer(container, renderFn(ctx), undefined, owner?.() ?? undefined);
+    const portalKey = renderToContainer(container, content as ReactNode, undefined, gridEl ?? owner?.() ?? undefined);
 
     if (cellEl) {
       cellCache.set(cellEl, { portalKey, container });
@@ -274,7 +291,7 @@ export function wrapReactEditor<TRow>(
   return (ctx: ColumnEditorContext<TRow>) => {
     const container = createPortalContainer('react-cell-editor');
 
-    const portalKey = renderToContainer(container, editorFn(ctx));
+    const portalKey = renderToContainer(container, editorFn(ctx), undefined, ctx.grid);
     const entry: MountedEntry = { key: portalKey };
     mountedPortals.set(container, entry);
 
@@ -303,11 +320,11 @@ export function wrapReactHeaderRenderer<TRow>(
   renderFn: (ctx: HeaderCellContext<TRow>) => ReactNode,
 ): (ctx: HeaderCellContext<TRow>) => HTMLElement {
   return (ctx: HeaderCellContext<TRow>) => {
+    const content: unknown = renderFn(ctx);
+    // Vanilla DOM output is passed through; React cannot mount DOM nodes as children.
+    if (content instanceof HTMLElement) return content;
     const container = createPortalContainer('react-header-renderer');
-
-    const portalKey = renderToContainer(container, renderFn(ctx));
-    mountedPortals.set(container, { key: portalKey });
-
+    mountWhenAttached(container, content as ReactNode);
     return container;
   };
 }
@@ -320,13 +337,33 @@ export function wrapReactHeaderLabelRenderer<TRow>(
   renderFn: (ctx: HeaderLabelContext<TRow>) => ReactNode,
 ): (ctx: HeaderLabelContext<TRow>) => HTMLElement {
   return (ctx: HeaderLabelContext<TRow>) => {
+    const content: unknown = renderFn(ctx);
+    // Vanilla DOM output is passed through; React cannot mount DOM nodes as children.
+    if (content instanceof HTMLElement) return content;
     const container = createPortalContainer('react-header-label-renderer');
-
-    const portalKey = renderToContainer(container, renderFn(ctx));
-    mountedPortals.set(container, { key: portalKey });
-
+    mountWhenAttached(container, content as ReactNode);
     return container;
   };
+}
+
+let deferredPortalSeq = 0;
+
+/**
+ * Mounts `node` into `container` once core has attached it. Header contexts
+ * carry no grid reference and core calls header renderers before appending
+ * the header cell, so the owning grid — and with it the React providers of
+ * its PortalManager — only resolves via `closest()` after attachment. With a
+ * single grid the bridge's fallback would find it anyway; with two or more it
+ * would mount into an isolated root.
+ */
+function mountWhenAttached(container: HTMLElement, node: ReactNode): void {
+  const key = `deferred-${++deferredPortalSeq}`;
+  mountedPortals.set(container, { key });
+  queueMicrotask(() => {
+    // Header rebuilt within the same tick — this container was discarded.
+    if (!container.isConnected) return;
+    renderToContainer(container, node, key);
+  });
 }
 
 /**
@@ -336,6 +373,7 @@ export function wrapReactHeaderLabelRenderer<TRow>(
  */
 export function wrapReactLoadingRenderer(
   renderFn: (ctx: LoadingContext) => ReactNode,
+  getGrid?: () => HTMLElement | undefined,
 ): (ctx: LoadingContext) => HTMLElement | string {
   return (ctx: LoadingContext) => {
     // Call the function to see what it returns
@@ -349,7 +387,7 @@ export function wrapReactLoadingRenderer(
     // Otherwise, mount as React JSX
     const container = createPortalContainer('react-loading-renderer');
 
-    const portalKey = renderToContainer(container, result);
+    const portalKey = renderToContainer(container, result, undefined, getGrid?.());
     mountedPortals.set(container, { key: portalKey });
 
     return container;
@@ -364,6 +402,7 @@ export function wrapReactLoadingRenderer(
  */
 export function wrapReactEmptyRenderer(
   renderFn: (ctx: EmptyContext) => ReactNode,
+  getGrid?: () => HTMLElement | undefined,
 ): (ctx: EmptyContext) => HTMLElement | string {
   return (ctx: EmptyContext) => {
     const result = renderFn(ctx);
@@ -373,7 +412,7 @@ export function wrapReactEmptyRenderer(
     }
 
     const container = createPortalContainer('react-empty-renderer');
-    const portalKey = renderToContainer(container, result);
+    const portalKey = renderToContainer(container, result, undefined, getGrid?.());
     mountedPortals.set(container, { key: portalKey });
 
     return container;
@@ -384,6 +423,8 @@ export function wrapReactEmptyRenderer(
  * Processes a GridConfig, converting React renderer/editor functions
  * to DOM-returning functions that the grid core understands.
  *
+ * @param owner - Resolves the owning grid for renderers whose context
+ *   carries none (loading, empty state), so they portal into its React tree.
  * @internal Used by DataGrid component
  */
 export function processGridConfig<TRow>(
@@ -396,13 +437,17 @@ export function processGridConfig<TRow>(
   if ((config as any)[REACT_PROCESSED]) return config as BaseGridConfig<TRow>;
 
   if (config.features) config = { ...config, features: normalizeFeatureRenderers(config.features, owner) };
+  const getGrid = owner && (() => owner() ?? undefined);
 
   // Process loadingRenderer at grid config level
   if (config.loadingRenderer && typeof config.loadingRenderer === 'function') {
     const originalRenderer = config.loadingRenderer as (ctx: LoadingContext) => ReactNode;
     config = {
       ...config,
-      loadingRenderer: wrapReactLoadingRenderer(originalRenderer) as unknown as BaseGridConfig<TRow>['loadingRenderer'],
+      loadingRenderer: wrapReactLoadingRenderer(
+        originalRenderer,
+        getGrid,
+      ) as unknown as BaseGridConfig<TRow>['loadingRenderer'],
     };
   }
 
@@ -412,7 +457,7 @@ export function processGridConfig<TRow>(
     const originalEmptyRenderer = config.emptyRenderer as (ctx: EmptyContext) => ReactNode;
     config = {
       ...config,
-      emptyRenderer: wrapReactEmptyRenderer(originalEmptyRenderer),
+      emptyRenderer: wrapReactEmptyRenderer(originalEmptyRenderer, getGrid),
     };
   }
 

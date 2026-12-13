@@ -2,6 +2,7 @@ import { expect, test } from '@playwright/test';
 import {
   DEMOS,
   expectScreenshotIfBaselineExists,
+  getExpectedFrameworkLabel,
   getMaskLocators,
   REFERENCE_DEMO,
   SELECTORS,
@@ -34,6 +35,10 @@ import {
 test.describe('Cross-Framework Visual Parity', () => {
   // Disable retries — visual tests are deterministic; retrying masks real bugs
   test.describe.configure({ mode: 'serial', retries: 0 });
+
+  test('returns the Vue framework label', () => {
+    expect(getExpectedFrameworkLabel('vue')).toBe('(Vue)');
+  });
 
   test.describe('Initial Grid Render', () => {
     for (const [demoName, url] of Object.entries(DEMOS)) {
@@ -379,29 +384,59 @@ test.describe('Cross-Framework Functional Parity', () => {
         await page.goto(url);
         await waitForGridReady(page);
 
-        // Find resize handle
-        const resizeHandle = page.locator('.dg-resize-handle').first();
-        const handleExists = (await resizeHandle.count()) > 0;
+        // #599: measure the header that owns the handle — `headerCell.first()` is
+        // the zero-width master-detail expander column.
+        const headerCell = page
+          .locator(SELECTORS.headerCell)
+          .filter({ has: page.locator(SELECTORS.resizeHandle) })
+          .first();
+        await expect(headerCell, 'demo must keep at least one resizable column').toBeVisible();
+        const resizeHandle = headerCell.locator(SELECTORS.resizeHandle);
 
-        if (handleExists) {
-          const headerCell = page.locator(SELECTORS.headerCell).first();
-          const initialWidth = await headerCell.evaluate((el) => el.getBoundingClientRect().width);
+        const initialWidth = (await headerCell.boundingBox())!.width;
+        const handleBox = (await resizeHandle.boundingBox())!;
+        const cx = handleBox.x + handleBox.width / 2;
+        const cy = handleBox.y + handleBox.height / 2;
 
-          // Drag resize handle
-          const handleBox = await resizeHandle.boundingBox();
-          if (handleBox) {
-            await page.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
-            await page.mouse.down();
-            await page.mouse.move(handleBox.x + 50, handleBox.y + handleBox.height / 2);
-            await page.mouse.up();
-            await page.waitForTimeout(200);
+        await page.mouse.move(cx, cy);
+        await page.mouse.down();
+        await page.mouse.move(cx + 60, cy, { steps: 10 });
+        await page.mouse.up();
 
-            // Verify width changed
-            const newWidth = await headerCell.evaluate((el) => el.getBoundingClientRect().width);
-            // Width should have changed (either increased or hit min-width)
-            expect(newWidth).not.toEqual(initialWidth);
-          }
-        }
+        await expect.poll(async () => (await headerCell.boundingBox())?.width ?? 0).toBeGreaterThan(initialWidth + 20);
+      });
+
+      // #597: the last column's handle is inset fully inside the cell, so both
+      // pseudo-elements must be re-pinned to the cell edge. Layout-only — happy-dom
+      // cannot catch it, so compare the resolved x of `::before` and `::after`.
+      test('last column resize indicator lines up with its header bar', async ({ page }) => {
+        await page.goto(url);
+        await waitForGridReady(page);
+
+        const lastHandle = page.locator(`.header-row > .cell:last-child > ${SELECTORS.resizeHandle}`);
+        await expect(lastHandle, 'demo must keep a resizable last column for this check').toHaveCount(1);
+
+        await lastHandle.scrollIntoViewIfNeeded();
+        await lastHandle.hover();
+
+        const geom = await lastHandle.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const centerX = (pseudo: '::before' | '::after') => {
+            const cs = getComputedStyle(el, pseudo);
+            const tx = cs.transform === 'none' ? 0 : new DOMMatrixReadOnly(cs.transform).m41;
+            return box.left + parseFloat(cs.left) + tx + parseFloat(cs.width) / 2;
+          };
+          return {
+            cellRight: (el.parentElement as HTMLElement).getBoundingClientRect().right,
+            bar: centerX('::before'),
+            line: centerX('::after'),
+          };
+        });
+
+        expect(Math.abs(geom.line - geom.bar), `bar=${geom.bar} line=${geom.line}`).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(geom.bar - geom.cellRight), `bar=${geom.bar} cellRight=${geom.cellRight}`).toBeLessThanOrEqual(
+          2,
+        );
       });
     });
   }

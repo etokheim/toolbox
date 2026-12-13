@@ -57,7 +57,9 @@ export class ExternalHistoryBridge {
       if (this.#pending && this.#active) this.#flush();
     } catch (error) {
       if (!outcome.ok)
-        throw new AggregateError([outcome.error, error], 'External history callback and notification failed.');
+        throw new AggregateError([outcome.error, error], 'External history callback and notification failed.', {
+          cause: error,
+        });
       throw error;
     }
     if (!outcome.ok) throw outcome.error;
@@ -107,7 +109,9 @@ export class ExternalHistoryBridge {
       try {
         this.detach();
       } catch (cleanupError) {
-        throw new AggregateError([error, cleanupError], 'External history attachment and cleanup failed.');
+        throw new AggregateError([error, cleanupError], 'External history attachment and cleanup failed.', {
+          cause: cleanupError,
+        });
       }
       throw error;
     }
@@ -133,7 +137,9 @@ export class ExternalHistoryBridge {
         try {
           this.#call(() => this.owner.endGroup(token, 'error'));
         } catch (cleanupError) {
-          throw new AggregateError([error, cleanupError], 'External history group and cleanup failed.');
+          throw new AggregateError([error, cleanupError], 'External history group and cleanup failed.', {
+            cause: cleanupError,
+          });
         }
       }
       throw error;

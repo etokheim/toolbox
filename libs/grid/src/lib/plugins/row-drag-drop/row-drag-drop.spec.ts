@@ -2,12 +2,14 @@
  * @vitest-environment happy-dom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ColumnConfig } from '../../core/types';
+import { decodePayload, getCurrentDragSession, TBW_ROW_DRAG_MIME } from '../shared/drag-drop-protocol';
 import { ROW_DRAG_HANDLE_FIELD, RowDragDropPlugin } from './row-drag-drop-plugin';
 import type { RowMoveDetail } from './types';
 
 // Helper to create a minimal grid mock
 function createGridMock(rows: any[] = []) {
-  const bodyEl = document.createElement('div');
+  const bodyEl: HTMLElement = document.createElement('div');
   const mock = {
     rows,
     sourceRows: rows, // sourceRows returns the original rows
@@ -15,13 +17,19 @@ function createGridMock(rows: any[] = []) {
     _focusCol: 0,
     _columns: [] as any[],
     _bodyEl: bodyEl,
-    _virtualization: { enabled: false, start: 0, end: rows.length },
+    getPluginByName: (_name: string): { getSelectedRowIndices?: () => number[] } | undefined => undefined,
+    _virtualization: {
+      enabled: false,
+      start: 0,
+      end: rows.length,
+      container: null as HTMLElement | null,
+    },
     gridConfig: {},
     getPlugin: () => undefined,
     queryPlugins: () => [],
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
-    dispatchEvent: vi.fn(() => true),
+    dispatchEvent: vi.fn((_event: Event) => true),
     requestRender: vi.fn(),
     refreshVirtualWindow: vi.fn(),
     children: [document.createElement('div')],
@@ -29,6 +37,7 @@ function createGridMock(rows: any[] = []) {
     querySelector: () => null,
     clientWidth: 800,
     classList: { add: vi.fn(), remove: vi.fn() },
+    focus: vi.fn(),
   };
   return mock;
 }
@@ -90,6 +99,29 @@ describe('RowDragDropPlugin', () => {
       expect(result.length).toBe(2);
       expect(result[0].field).toBe('id');
       expect(result[1].field).toBe('name');
+    });
+
+    it('should not stack handles when fed its own output (core re-feeds every COLUMNS pass)', () => {
+      const plugin = new RowDragDropPlugin({ dragHandlePosition: 'right' });
+      const grid = createGridMock();
+      plugin.attach(grid as any);
+
+      const once = plugin.processColumns([{ field: 'id' }, { field: 'name' }]);
+      const twice = plugin.processColumns(once);
+
+      expect(twice.map((c) => c.field)).toEqual(['id', 'name', ROW_DRAG_HANDLE_FIELD]);
+    });
+
+    it('should keep a runtime pin and position when rebuilding its handle', () => {
+      const plugin = new RowDragDropPlugin();
+      const grid = createGridMock();
+      plugin.attach(grid as any);
+
+      const [handle, ...rest] = plugin.processColumns([{ field: 'id' }, { field: 'name' }]);
+      const result = plugin.processColumns([...rest, { ...handle, pinned: 'right' } as ColumnConfig]);
+
+      expect(result.map((c) => c.field)).toEqual(['id', 'name', ROW_DRAG_HANDLE_FIELD]);
+      expect((result[2] as ColumnConfig & { pinned?: string }).pinned).toBe('right');
     });
 
     it('should mark drag handle column as utility column', () => {
@@ -912,8 +944,10 @@ describe('RowDragDropPlugin', () => {
       }
       document.body.appendChild(gridEl);
 
-      // Set _hostElement so the plugin finds the real DOM for drag delegation
+      // Set _hostElement so the plugin finds the real DOM for drag delegation;
+      // `_bodyEl` is the `.rows` container the plugin scopes its row queries to.
       (grid as any)._hostElement = gridEl;
+      grid._bodyEl = gridEl;
 
       plugin.attach(grid as any);
     });
@@ -947,18 +981,219 @@ describe('RowDragDropPlugin', () => {
       });
       handle.dispatchEvent(startEvent);
 
-      gridEl.dispatchEvent(new Event('dragend', { bubbles: true }));
+      handle.dispatchEvent(new Event('dragend', { bubbles: true }));
 
       const rows = gridEl.querySelectorAll('.data-grid-row.dragging');
       expect(rows.length).toBe(0);
+    });
+
+    it('ends a drag when its detached source receives dragend', () => {
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const row = handle.closest('.data-grid-row')!;
+      const startEvent = new Event('dragstart', { bubbles: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn() },
+        writable: true,
+      });
+      handle.dispatchEvent(startEvent);
+      handle.remove();
+
+      handle.dispatchEvent(new Event('dragend', { bubbles: true }));
+
+      expect(row.classList.contains('dragging')).toBe(false);
+      expect(gridEl.classList.contains('tbw-grid--drag-source')).toBe(false);
+      expect(grid.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'row-drag-end' }));
+    });
+
+    it('ends a row drag when a detached draggable child receives dragend', () => {
+      plugin.detach();
+      plugin = new RowDragDropPlugin({ dragFrom: 'row' });
+      plugin.attach(grid as any);
+      const row = gridEl.querySelector('.data-grid-row')!;
+      const source = document.createElement('img');
+      source.draggable = true;
+      row.querySelector('.cell')!.append(source);
+      const startEvent = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn(), setDragImage: vi.fn() },
+      });
+
+      source.dispatchEvent(startEvent);
+      expect(row.classList.contains('dragging')).toBe(true);
+      source.remove();
+      source.dispatchEvent(new Event('dragend', { bubbles: true }));
+
+      expect(row.classList.contains('dragging')).toBe(false);
+      expect(gridEl.classList.contains('tbw-grid--drag-source')).toBe(false);
+      expect(grid.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'row-drag-end' }));
+    });
+
+    it('ends a detached-source drag on pointerdown elsewhere in the document', () => {
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const row = handle.closest('.data-grid-row')!;
+      const startEvent = new Event('dragstart', { bubbles: true, cancelable: true });
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn(), setDragImage: vi.fn() },
+      });
+      handle.dispatchEvent(startEvent);
+      handle.remove();
+
+      const outside = document.createElement('button');
+      document.body.appendChild(outside);
+      outside.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+
+      expect(row.classList.contains('dragging')).toBe(false);
+      expect(gridEl.classList.contains('tbw-grid--drag-source')).toBe(false);
+      expect(grid.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'row-drag-end' }));
+    });
+
+    it('allows same-window drops when row data cannot be JSON-encoded', () => {
+      const rows = [{ id: 1n }, { id: 2n }, { id: 3n }];
+      grid.rows = rows;
+      grid.sourceRows = rows;
+      Object.assign(grid, { _rows: rows });
+      const types: string[] = [];
+      const dataTransfer = {
+        effectAllowed: '',
+        dropEffect: '',
+        types,
+        setData: vi.fn((type: string) => {
+          if (!types.includes(type)) types.push(type);
+        }),
+        setDragImage: vi.fn(),
+        getData: vi.fn(() => ''),
+      };
+      const startEvent = new Event('dragstart', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', { value: dataTransfer });
+      gridEl.querySelector('.dg-row-drag-handle')!.dispatchEvent(startEvent);
+
+      const cell = gridEl.querySelectorAll('.data-grid-row')[2].querySelector('.cell')!;
+      const overEvent = new Event('dragover', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(overEvent, 'dataTransfer', { value: dataTransfer });
+      cell.dispatchEvent(overEvent);
+      const dropEvent = new Event('drop', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(dropEvent, 'dataTransfer', { value: dataTransfer });
+      cell.dispatchEvent(dropEvent);
+
+      expect(overEvent.defaultPrevented).toBe(true);
+      expect(dropEvent.defaultPrevented).toBe(true);
+    });
+
+    it('does not accept a foreign drag while stale row-drag state remains', () => {
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const startEvent = new Event('dragstart', { bubbles: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn() },
+        writable: true,
+      });
+      handle.dispatchEvent(startEvent);
+      handle.remove();
+
+      const foreignDataTransfer = { types: ['text/plain'], dropEffect: '', getData: vi.fn(() => '') };
+      const row2Cell = gridEl.querySelectorAll('.data-grid-row')[2].querySelector('.cell')!;
+      const overEvent = new Event('dragover', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(overEvent, 'dataTransfer', { value: foreignDataTransfer });
+      row2Cell.dispatchEvent(overEvent);
+
+      const dropEvent = new Event('drop', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(dropEvent, 'dataTransfer', { value: foreignDataTransfer });
+      row2Cell.dispatchEvent(dropEvent);
+
+      expect(overEvent.defaultPrevented).toBe(false);
+      expect(dropEvent.defaultPrevented).toBe(false);
+      expect(grid.rows).toEqual([{ id: 1 }, { id: 2 }, { id: 3 }]);
+
+      row2Cell.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      expect(gridEl.classList.contains('tbw-grid--drag-source')).toBe(false);
+    });
+
+    it('uses the owning grid scrollbar instead of a nested grid scrollbar', () => {
+      const childScrollbar = document.createElement('div');
+      childScrollbar.className = 'faux-vscroll';
+      Object.defineProperty(childScrollbar, 'scrollTop', { value: 100, writable: true });
+      gridEl.appendChild(childScrollbar);
+
+      const ownerScrollbar = document.createElement('div');
+      ownerScrollbar.className = 'faux-vscroll';
+      Object.defineProperty(ownerScrollbar, 'scrollTop', { value: 100, writable: true });
+      document.body.appendChild(ownerScrollbar);
+      grid._virtualization.container = ownerScrollbar;
+
+      const viewport = document.createElement('div');
+      viewport.className = 'rows-viewport';
+      viewport.getBoundingClientRect = () =>
+        ({
+          top: 0,
+          bottom: 200,
+        }) as DOMRect;
+      gridEl.appendChild(viewport);
+
+      const holder: { current: FrameRequestCallback | null } = { current: null };
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        holder.current = cb;
+        return 1;
+      });
+
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const startEvent = new Event('dragstart', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn() },
+        writable: true,
+      });
+      handle.dispatchEvent(startEvent);
+
+      const overEvent = new Event('dragover', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(overEvent, 'clientY', { value: 180 });
+      overEvent.preventDefault = vi.fn();
+      Object.defineProperty(overEvent, 'dataTransfer', {
+        value: { types: [TBW_ROW_DRAG_MIME], dropEffect: '' },
+        writable: true,
+      });
+      gridEl.dispatchEvent(overEvent);
+      holder.current?.(performance.now());
+
+      expect(ownerScrollbar.scrollTop).toBeGreaterThan(100);
+      expect(childScrollbar.scrollTop).toBe(100);
+    });
+
+    it('dragend also clears drag classes on StickyRows clones in the own overlay (#581)', () => {
+      // `.tbw-sticky-rows` is a `.rows` sibling; its clones keep the source row's classes.
+      const viewport = document.createElement('div');
+      viewport.className = 'rows-viewport';
+      const sticky = document.createElement('div');
+      sticky.className = 'tbw-sticky-rows';
+      const clone = document.createElement('div');
+      clone.className = 'data-grid-row tbw-sticky-row dragging drop-target drop-before';
+      sticky.appendChild(clone);
+      gridEl.replaceWith(viewport);
+      viewport.append(sticky, gridEl);
+
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const startEvent = new Event('dragstart', { bubbles: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn() },
+        writable: true,
+      });
+      handle.dispatchEvent(startEvent);
+      handle.dispatchEvent(new Event('dragend', { bubbles: true }));
+
+      expect(clone.classList.contains('dragging')).toBe(false);
+      expect(clone.classList.contains('drop-target')).toBe(false);
+      expect(clone.classList.contains('drop-before')).toBe(false);
     });
 
     it('should handle drop to execute row move', () => {
       const handle = gridEl.querySelector('.dg-row-drag-handle')!;
 
       const startEvent = new Event('dragstart', { bubbles: true }) as any;
+      const dataTransfer = {
+        effectAllowed: '',
+        types: [TBW_ROW_DRAG_MIME],
+        setData: vi.fn(),
+        getData: vi.fn(() => ''),
+      };
       Object.defineProperty(startEvent, 'dataTransfer', {
-        value: { effectAllowed: '', setData: vi.fn() },
+        value: dataTransfer,
         writable: true,
       });
       handle.dispatchEvent(startEvent);
@@ -968,14 +1203,102 @@ describe('RowDragDropPlugin', () => {
       const overEvent = new Event('dragover', { bubbles: true, cancelable: true }) as any;
       Object.defineProperty(overEvent, 'clientY', { value: 9999 });
       overEvent.preventDefault = vi.fn();
+      Object.defineProperty(overEvent, 'dataTransfer', { value: dataTransfer });
       row2Cell.dispatchEvent(overEvent);
 
       // Drop
       const dropEvent = new Event('drop', { bubbles: true, cancelable: true }) as any;
       dropEvent.preventDefault = vi.fn();
+      Object.defineProperty(dropEvent, 'dataTransfer', { value: dataTransfer });
       gridEl.dispatchEvent(dropEvent);
 
+      expect(getCurrentDragSession()).toBeNull();
       expect(grid.dispatchEvent).toHaveBeenCalled();
+    });
+
+    it('finalizes an intra-grid drop when the detached source omits dragend', () => {
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const types: string[] = [];
+      const payloads = new Map<string, string>();
+      const dataTransfer = {
+        effectAllowed: '',
+        dropEffect: '',
+        types,
+        setData: vi.fn((type: string, value: string) => {
+          if (!types.includes(type)) types.push(type);
+          payloads.set(type, value);
+        }),
+        setDragImage: vi.fn(),
+        getData: (type: string) => payloads.get(type) ?? '',
+      };
+      const startEvent = new Event('dragstart', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', { value: dataTransfer });
+      handle.dispatchEvent(startEvent);
+      handle.remove();
+
+      const cell = gridEl.querySelectorAll('.data-grid-row')[2].querySelector('.cell')!;
+      const dropEvent = new Event('drop', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(dropEvent, 'clientY', { value: 9999 });
+      Object.defineProperty(dropEvent, 'dataTransfer', { value: dataTransfer });
+      cell.dispatchEvent(dropEvent);
+
+      expect(dropEvent.defaultPrevented).toBe(true);
+      expect(gridEl.classList.contains('tbw-grid--drag-source')).toBe(false);
+      expect(gridEl.querySelectorAll('.data-grid-row.dragging')).toHaveLength(0);
+      expect(grid.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'row-drag-end' }));
+    });
+
+    it('finalizes a no-op intra-grid drop when the detached source omits dragend', () => {
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const dataTransfer = {
+        effectAllowed: '',
+        types: [TBW_ROW_DRAG_MIME],
+        setData: vi.fn(),
+        setDragImage: vi.fn(),
+        getData: vi.fn(() => ''),
+      };
+      const startEvent = new Event('dragstart', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', { value: dataTransfer });
+      handle.dispatchEvent(startEvent);
+      handle.remove();
+
+      const cell = gridEl.querySelector('.data-grid-row .cell')!;
+      const dropEvent = new Event('drop', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(dropEvent, 'clientY', { value: 0 });
+      Object.defineProperty(dropEvent, 'dataTransfer', { value: dataTransfer });
+      cell.dispatchEvent(dropEvent);
+
+      expect(dropEvent.defaultPrevented).toBe(true);
+      expect(gridEl.classList.contains('tbw-grid--drag-source')).toBe(false);
+      expect(gridEl.querySelectorAll('.data-grid-row.dragging')).toHaveLength(0);
+      expect(grid.dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'row-drag-end' }));
+    });
+
+    it('clears cached drop position on virtual-window scroll', () => {
+      const handle = gridEl.querySelector('.dg-row-drag-handle')!;
+      const startEvent = new Event('dragstart', { bubbles: true }) as any;
+      Object.defineProperty(startEvent, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn() },
+        writable: true,
+      });
+      handle.dispatchEvent(startEvent);
+
+      const row2Cell = gridEl.querySelectorAll('.data-grid-row')[1].querySelector('.cell')!;
+      const overEvent = new Event('dragover', { bubbles: true, cancelable: true }) as any;
+      Object.defineProperty(overEvent, 'clientY', { value: 9999 });
+      overEvent.preventDefault = vi.fn();
+      Object.defineProperty(overEvent, 'dataTransfer', {
+        value: { types: [TBW_ROW_DRAG_MIME], dropEffect: '' },
+        writable: true,
+      });
+      row2Cell.dispatchEvent(overEvent);
+
+      expect(Reflect.get(plugin, 'dropRowIndex')).not.toBeNull();
+      expect(Reflect.get(plugin, 'dropTarget')).not.toBeNull();
+      plugin.onScrollRender();
+
+      expect(Reflect.get(plugin, 'dropRowIndex')).toBeNull();
+      expect(Reflect.get(plugin, 'dropTarget')).toBeNull();
     });
 
     it('should handle dragleave to clean up target classes', () => {
@@ -1165,6 +1488,7 @@ describe('RowDragDropPlugin', () => {
       document.body.appendChild(gridEl);
       grid = createGridMock([{ id: 1 }, { id: 2 }, { id: 3 }]);
       (grid as any)._hostElement = gridEl;
+      grid._bodyEl = gridEl;
       grid.dispatchEvent = vi.fn(() => true);
     });
 
@@ -1254,7 +1578,7 @@ describe('RowDragDropPlugin', () => {
       dispatchDragStartFrom(cell);
       expect(gridEl.querySelector('.data-grid-row.dragging')).toBeTruthy();
 
-      gridEl.dispatchEvent(new Event('dragend', { bubbles: true }));
+      cell.dispatchEvent(new Event('dragend', { bubbles: true }));
       expect(gridEl.querySelector('.data-grid-row.dragging')).toBeNull();
 
       // From handle (added inside the row):
@@ -1391,7 +1715,9 @@ describe('RowDragDropPlugin', () => {
     });
 
     afterEach(() => {
+      for (const plugin of mounted.splice(0)) plugin.detach();
       document.body.innerHTML = '';
+      vi.useRealTimers();
       if (originalBC === undefined) {
         delete (globalThis as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel;
       } else {
@@ -1399,66 +1725,102 @@ describe('RowDragDropPlugin', () => {
       }
     });
 
-    it('source plugin removes rows and emits row-transfer when a remote target broadcasts', () => {
-      const sourceRows: { id: number; name: string }[] = [
-        { id: 1, name: 'Alice' },
-        { id: 2, name: 'Bob' },
-        { id: 3, name: 'Carol' },
-      ];
-      const sourcePlugin = new RowDragDropPlugin<{ id: number; name: string }>({
-        dropZone: 'employees',
-        operation: 'move',
+    type Row = { id: string };
+    /** Sources mounted by `mountSource`, detached in `afterEach` even when a test fails (the channel is module-level). */
+    const mounted: RowDragDropPlugin<Row>[] = [];
+
+    /** A source grid in a `move` drop zone with one DOM row (handle + `data-row` cell) per row. */
+    function mountSource(id: string, rows: Row[], selectedIndices?: number[]) {
+      const grid = createGridMock(rows);
+      const host = document.createElement('div');
+      host.id = id;
+      rows.forEach((_, i) => {
+        const row = document.createElement('div');
+        row.className = 'data-grid-row';
+        row.innerHTML = `<div class="cell" data-row="${i}"></div><div class="dg-row-drag-handle"></div>`;
+        host.appendChild(row);
       });
-      const sourceGrid = createGridMock(sourceRows);
-      // Real DOM host so the plugin assigns a stable id and registers a listener.
-      const hostEl = document.createElement('div');
-      hostEl.id = 'src-grid';
-      document.body.appendChild(hostEl);
-      (sourceGrid as unknown as { _hostElement: HTMLElement })._hostElement = hostEl;
-      // Wire `rows` setter so the plugin's `this.grid.rows = newRows` actually mutates.
-      Object.defineProperty(sourceGrid, 'rows', {
-        get() {
-          return sourceRows;
-        },
-        set(v: typeof sourceRows) {
-          sourceRows.length = 0;
-          sourceRows.push(...v);
-        },
+      document.body.appendChild(host);
+      Object.defineProperty(grid, '_hostElement', { value: host });
+      grid._bodyEl = host;
+      if (selectedIndices) {
+        grid.getPluginByName = () => ({ getSelectedRowIndices: () => selectedIndices });
+      }
+      // Wire `rows` so the plugin's `this.grid.rows = next` mutates the shared array.
+      Object.defineProperty(grid, 'rows', {
+        get: () => rows,
+        set: (v: Row[]) => rows.splice(0, rows.length, ...v),
         configurable: true,
       });
-      sourcePlugin.attach(sourceGrid as never);
+      const transfers = captureTransfers(grid);
+      const plugin = new RowDragDropPlugin<Row>({ dropZone: 'employees', operation: 'move' });
+      plugin.attach(grid as never);
+      mounted.push(plugin);
+      return { host, grid, plugin, transfers };
+    }
 
+    function captureTransfers(grid: ReturnType<typeof createGridMock>): unknown[] {
       const transfers: unknown[] = [];
-      sourceGrid.dispatchEvent = vi.fn((event: Event) => {
+      grid.dispatchEvent = vi.fn((event: Event) => {
         if (event.type === 'row-transfer') transfers.push((event as CustomEvent).detail);
         return true;
       });
+      return transfers;
+    }
 
-      // Simulate a target window broadcasting a successful 'move' transfer of
-      // rows [0, 2] (Alice + Carol) into another grid at index 0.
-      const fake = channels[0];
-      fake.listeners.forEach((l) =>
+    /** Starts a drag of display row `index`; returns its session id. */
+    function startDrag(host: HTMLElement, plugin: RowDragDropPlugin<Row>, index: number): string {
+      const event = new Event('dragstart', { bubbles: true });
+      const payloads = new Map<string, string>();
+      Object.defineProperty(event, 'dataTransfer', {
+        value: { effectAllowed: '', setData: vi.fn((type: string, value: string) => payloads.set(type, value)) },
+      });
+      host.querySelectorAll('.dg-row-drag-handle')[index].dispatchEvent(event);
+      const payload = decodePayload(payloads.get(TBW_ROW_DRAG_MIME) ?? '');
+      if (!payload) throw new Error('dragstart did not set a row drag payload');
+      return payload.sessionId;
+    }
+
+    function endDrag(host: HTMLElement) {
+      const row = host.querySelector('.data-grid-row.dragging');
+      const source = row?.querySelector('.dg-row-drag-handle') ?? row;
+      if (!source) throw new Error('drag source was not found');
+      source.dispatchEvent(new Event('dragend', { bubbles: true }));
+    }
+
+    /** What a target window broadcasts after accepting a `move` of `rows` (dragstart `rowIndices`). */
+    function broadcastMove(sessionId: string, sourceGridId: string, rowIndices: number[], rows: Row[]) {
+      channels[0].listeners.forEach((l) =>
         l({
           data: {
             type: 'tbw-row-drag-drop:transfer',
-            sessionId: 'sess-1',
-            sourceGridId: 'src-grid',
+            sessionId,
+            sourceGridId,
             toGridId: 'remote-grid',
             dropZone: 'employees',
-            rowIndices: [0, 2],
+            rowIndices,
             toIndex: 0,
             operation: 'move',
-            serializedRows: [
-              { id: 1, name: 'Alice' },
-              { id: 3, name: 'Carol' },
-            ],
+            serializedRows: rows,
           },
         } as MessageEvent),
       );
+    }
 
-      // Source rows shrunk to just Bob.
-      expect(sourceRows.map((r) => r.id)).toEqual([2]);
-      // row-transfer was emitted on the source grid with the full detail.
+    function pressMoveDown(plugin: RowDragDropPlugin<Row>) {
+      plugin.onKeyDown(new KeyboardEvent('keydown', { key: 'ArrowDown', ctrlKey: true }));
+    }
+
+    it('source plugin removes rows and emits row-transfer when a remote target broadcasts', () => {
+      const [alice, bob, carol] = [{ id: 'alice' }, { id: 'bob' }, { id: 'carol' }];
+      const rows = [alice, bob, carol];
+      const { host, plugin, transfers } = mountSource('src-grid', rows, [0, 2]);
+      const sessionId = startDrag(host, plugin, 0);
+      endDrag(host);
+
+      broadcastMove(sessionId, 'src-grid', [0, 2], [alice, carol]);
+
+      expect(rows).toEqual([bob]);
       expect(transfers).toHaveLength(1);
       expect(transfers[0]).toMatchObject({
         fromGridId: 'src-grid',
@@ -1467,10 +1829,248 @@ describe('RowDragDropPlugin', () => {
         toIndex: 0,
         operation: 'move',
       });
-      // dragAccepted flipped so a subsequent dragend reports accepted=true.
-      expect((sourcePlugin as unknown as { dragAccepted: boolean }).dragAccepted).toBe(true);
+    });
 
-      sourcePlugin.detach();
+    describe('removes the dragged rows, not the rows at the echoed dragstart indices (#666)', () => {
+      const [p, q, r, x] = [{ id: 'p' }, { id: 'q' }, { id: 'r' }, { id: 'x' }];
+
+      it('keeps a detached-source move available for a delayed acknowledgement', () => {
+        const rows = [p, q, r];
+        const { host, plugin } = mountSource('src-666-detached', rows);
+        const sessionId = startDrag(host, plugin, 1);
+        const handle = host.querySelectorAll('.dg-row-drag-handle')[1];
+        handle.remove();
+        handle.dispatchEvent(new Event('dragend', { bubbles: true }));
+
+        broadcastMove(sessionId, 'src-666-detached', [1], [q]);
+
+        expect(rows).toEqual([p, r]);
+      });
+
+      it.each([
+        ['after dragend', true],
+        ['before dragend', false],
+      ])('when the broadcast arrives %s', (_, endFirst) => {
+        const rows = [p, q, r];
+        const { host, plugin } = mountSource('src-666', rows);
+        const sessionId = startDrag(host, plugin, 1);
+        rows.splice(1, 0, x); // mid-drag re-render: a lazy child lands above Q → [P, x, Q, R]
+        plugin.afterRender();
+        if (endFirst) endDrag(host);
+
+        broadcastMove(sessionId, 'src-666', [1], [q]);
+
+        expect(rows).toEqual([p, x, r]);
+      });
+
+      it('ignores a move whose session it cannot resolve', () => {
+        const rows = [p, q, r];
+        const { host, plugin, transfers } = mountSource('src-666b', rows);
+        startDrag(host, plugin, 1);
+        endDrag(host);
+
+        broadcastMove('stale-session', 'src-666b', [1], [q]);
+
+        expect(rows).toEqual([p, q, r]);
+        expect(transfers).toHaveLength(0);
+      });
+
+      it('acts on an acknowledgement once', () => {
+        const rows = [p, q, r];
+        const { host, plugin, transfers } = mountSource('src-666c', rows);
+        const sessionId = startDrag(host, plugin, 1);
+        endDrag(host);
+
+        broadcastMove(sessionId, 'src-666c', [1], [q]);
+        broadcastMove(sessionId, 'src-666c', [1], [q]);
+
+        expect(rows).toEqual([p, r]);
+        expect(transfers).toHaveLength(1);
+      });
+
+      it('tracks a duplicate dragged occurrence across pending keyboard moves', () => {
+        vi.useFakeTimers();
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, a, c];
+        const { host, grid, plugin } = mountSource('src-666e', rows);
+        const sessionId = startDrag(host, plugin, 2);
+        endDrag(host);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        broadcastMove(sessionId, 'src-666e', [2], [a]);
+
+        expect(rows).toEqual([b, c, a]);
+      });
+
+      it('settles an active keyboard reorder before retaining the dragged occurrence at dragend', () => {
+        vi.useFakeTimers();
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, a, c];
+        const { host, grid, plugin } = mountSource('src-666i', rows);
+        const sessionId = startDrag(host, plugin, 2);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        endDrag(host);
+        broadcastMove(sessionId, 'src-666i', [2], [a]);
+
+        expect(rows).toEqual([b, c, a]);
+      });
+
+      it('reverts a cancelled keyboard reorder before retaining the dragged occurrence at dragend', () => {
+        vi.useFakeTimers();
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, a, c];
+        const { host, grid, plugin } = mountSource('src-666k', rows);
+        const dispatchEvent = grid.dispatchEvent;
+        grid.dispatchEvent = vi.fn((event: Event) => {
+          if (event.type === 'row-move') {
+            event.preventDefault();
+            return false;
+          }
+          return dispatchEvent(event);
+        });
+        const sessionId = startDrag(host, plugin, 2);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        endDrag(host);
+        broadcastMove(sessionId, 'src-666k', [2], [a]);
+
+        expect(rows).toEqual([a, b, c]);
+      });
+
+      it('emits dragstart indices when a keyboard move occurs before dragend', () => {
+        vi.useFakeTimers();
+        const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const { host, grid, plugin } = mountSource('src-666l', rows);
+        const dispatchEvent = grid.dispatchEvent;
+        let endedIndices: number[] | undefined;
+        grid.dispatchEvent = vi.fn((event: Event) => {
+          if (event.type === 'row-drag-end') {
+            endedIndices = (event as CustomEvent<{ indices: number[] }>).detail.indices;
+          }
+          return dispatchEvent(event);
+        });
+        const sessionId = startDrag(host, plugin, 0);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+        endDrag(host);
+
+        expect(endedIndices).toEqual([0]);
+        broadcastMove(sessionId, 'src-666l', [0], [rows[0]]);
+      });
+
+      it('keeps row-drag-end indices unchanged by later keyboard moves', () => {
+        vi.useFakeTimers();
+        const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const { host, grid, plugin } = mountSource('src-666j', rows);
+        const dispatchEvent = grid.dispatchEvent;
+        let endedIndices: number[] | undefined;
+        grid.dispatchEvent = vi.fn((event: Event) => {
+          if (event.type === 'row-drag-end') {
+            endedIndices = (event as CustomEvent<{ indices: number[] }>).detail.indices;
+          }
+          return dispatchEvent(event);
+        });
+        const sessionId = startDrag(host, plugin, 0);
+        endDrag(host);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+
+        expect(endedIndices).toEqual([0]);
+        broadcastMove(sessionId, 'src-666j', [0], [rows[0]]);
+      });
+
+      it('tracks a duplicate dragged occurrence when a pending keyboard move is cancelled', () => {
+        vi.useFakeTimers();
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, a, c];
+        const { host, grid, plugin } = mountSource('src-666f', rows);
+        const dispatchEvent = grid.dispatchEvent;
+        grid.dispatchEvent = vi.fn((event: Event) => {
+          if (event.type === 'row-move') {
+            event.preventDefault();
+            return false;
+          }
+          return dispatchEvent(event);
+        });
+        const sessionId = startDrag(host, plugin, 2);
+        endDrag(host);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        broadcastMove(sessionId, 'src-666f', [2], [a]);
+
+        expect(rows).toEqual([a, b, c]);
+      });
+
+      it('uses the current active drag snapshot after a cancelled keyboard move', () => {
+        vi.useFakeTimers();
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, a, c];
+        const { host, grid, plugin } = mountSource('src-666h', rows);
+        const dispatchEvent = grid.dispatchEvent;
+        grid.dispatchEvent = vi.fn((event: Event) => {
+          if (event.type === 'row-move') {
+            event.preventDefault();
+            return false;
+          }
+          return dispatchEvent(event);
+        });
+        const sessionId = startDrag(host, plugin, 2);
+
+        grid._focusRow = 0;
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        pressMoveDown(plugin);
+        broadcastMove(sessionId, 'src-666h', [2], [a]);
+
+        expect(rows).toEqual([a, b, c]);
+      });
+
+      it('ignores a repeated move acknowledgement before dragend', () => {
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, a, c];
+        const { host, plugin, transfers } = mountSource('src-666g', rows);
+        const sessionId = startDrag(host, plugin, 2);
+
+        broadcastMove(sessionId, 'src-666g', [2], [a]);
+        broadcastMove(sessionId, 'src-666g', [2], [a]);
+
+        expect(rows).toEqual([a, b, c]);
+        expect(transfers).toHaveLength(1);
+      });
+
+      it('settles a pending keyboard move before removing the remotely acknowledged selection', () => {
+        vi.useFakeTimers();
+        const [a, b, c] = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+        const rows = [a, b, c];
+        const { host, plugin, grid } = mountSource('src-666d', rows);
+        const sessionId = startDrag(host, plugin, 0);
+        endDrag(host);
+
+        grid._focusRow = 1;
+        const keyboardMove = new KeyboardEvent('keydown', { key: 'ArrowDown', ctrlKey: true });
+        Object.defineProperty(keyboardMove, 'preventDefault', { value: vi.fn() });
+        Object.defineProperty(keyboardMove, 'stopPropagation', { value: vi.fn() });
+        plugin.onKeyDown(keyboardMove);
+
+        broadcastMove(sessionId, 'src-666d', [0], [a]);
+
+        expect(rows).toEqual([c, b]);
+      });
     });
 
     it('source plugin ignores broadcasts with mismatched gridId', () => {
@@ -1546,11 +2146,7 @@ describe('RowDragDropPlugin', () => {
       (grid as unknown as { _hostElement: HTMLElement })._hostElement = hostEl;
       plugin.attach(grid as never);
 
-      const transfers: unknown[] = [];
-      grid.dispatchEvent = vi.fn((event: Event) => {
-        if (event.type === 'row-transfer') transfers.push((event as CustomEvent).detail);
-        return true;
-      });
+      const transfers = captureTransfers(grid);
 
       const fake = channels[0];
       fake.listeners.forEach((l) =>
@@ -1596,7 +2192,7 @@ describe('RowDragDropPlugin', () => {
       const rows = [{ id: 1 }];
       const plugin = new RowDragDropPlugin<{ id: number; computed: string }>({
         dropZone: 'employees',
-        operation: 'move',
+        operation: 'copy',
         deserializeRow: (raw) => ({ ...(raw as { id: number }), computed: 'rehydrated' }),
       });
       const grid = createGridMock(rows);
@@ -1606,11 +2202,7 @@ describe('RowDragDropPlugin', () => {
       (grid as unknown as { _hostElement: HTMLElement })._hostElement = hostEl;
       plugin.attach(grid as never);
 
-      const transfers: unknown[] = [];
-      grid.dispatchEvent = vi.fn((event: Event) => {
-        if (event.type === 'row-transfer') transfers.push((event as CustomEvent).detail);
-        return true;
-      });
+      const transfers = captureTransfers(grid);
 
       channels[0].listeners.forEach((l) =>
         l({
@@ -1622,7 +2214,7 @@ describe('RowDragDropPlugin', () => {
             dropZone: 'employees',
             rowIndices: [0],
             toIndex: 0,
-            operation: 'move',
+            operation: 'copy',
             serializedRows: [{ id: 1 }],
           },
         } as MessageEvent),

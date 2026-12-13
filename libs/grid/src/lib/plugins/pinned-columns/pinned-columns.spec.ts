@@ -202,6 +202,21 @@ describe('sticky-columns', () => {
       expect(bodyCell.classList.contains('sticky-right')).toBe(true);
     });
 
+    it('replaces a stale opposite side on header and body cells (#619)', () => {
+      const cells = [...host.querySelectorAll<HTMLElement>('.cell[data-field="c"]')];
+      for (const cell of cells) {
+        cell.classList.add('sticky-left');
+        cell.style.left = '40px';
+      }
+
+      applyStickyOffsets(host, [{ field: 'a' }, { field: 'b' }, { field: 'c', pinned: 'right' }]);
+
+      expect(cells.map((c) => [c.className, c.style.left, c.style.right])).toEqual([
+        ['cell sticky-right', '', '0px'],
+        ['cell sticky-right', '', '0px'],
+      ]);
+    });
+
     it('does nothing if no header cells found', () => {
       const emptyHost = document.createElement('div');
       // With light DOM, an empty element has no cells
@@ -545,38 +560,57 @@ describe('PinnedColumnsPlugin.handleQuery (CAN_MOVE_COLUMN)', async () => {
 describe('PinnedColumnsPlugin.handleQuery (getContextMenuItems)', async () => {
   const { PinnedColumnsPlugin } = await import('./pinned-columns-plugin');
 
-  it('returns pin-left and pin-right items for unpinned column', () => {
+  /** The single `Pin Column` slot's flyout children, as `id → disabled`. */
+  function pinFlyout(column: Record<string, unknown>) {
     const plugin = new PinnedColumnsPlugin();
     const result = plugin.handleQuery({
+      type: 'getContextMenuItems',
+      context: { isHeader: true, column, field: column.field },
+    }) as Array<{ id: string; label: string; subMenu: Array<{ id: string; label: string; disabled?: boolean }> }>;
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({ id: 'pinned/pin', label: 'Pin Column' });
+    return Object.fromEntries(result[0].subMenu.map((i) => [i.id, i.disabled ?? false]));
+  }
+
+  it('contributes one Pin Column slot with Left / Right / Unpin for an unpinned column', () => {
+    expect(pinFlyout({ field: 'name' })).toEqual({
+      'pinned/pin-left': false,
+      'pinned/pin-right': false,
+      'pinned/unpin': true,
+    });
+  });
+
+  it('disables the current side for a column with pinned: left', () => {
+    expect(pinFlyout({ field: 'id', pinned: 'left' })).toEqual({
+      'pinned/pin-left': true,
+      'pinned/pin-right': false,
+      'pinned/unpin': false,
+    });
+  });
+
+  it('resolves logical pinned: end to the physical side it disables', () => {
+    expect(pinFlyout({ field: 'actions', pinned: 'end' })).toEqual({
+      'pinned/pin-left': false,
+      'pinned/pin-right': true,
+      'pinned/unpin': false,
+    });
+  });
+
+  it("uses the grid's pin / pinLeft / pinRight icons (#938)", () => {
+    const plugin = new PinnedColumnsPlugin();
+    const el = document.createElement('i');
+    el.className = 'pin';
+    plugin.attach({ gridConfig: { icons: { pin: el, pinRight: '<b>R</b>' } } } as never);
+    const [slot] = plugin.handleQuery({
       type: 'getContextMenuItems',
       context: { isHeader: true, column: { field: 'name' }, field: 'name' },
-    }) as unknown[];
-
-    expect(result).toHaveLength(2);
-    expect(result[0]).toMatchObject({ id: 'pinned/pin-left', label: 'Pin Left' });
-    expect(result[1]).toMatchObject({ id: 'pinned/pin-right', label: 'Pin Right' });
-  });
-
-  it('returns unpin item for column with pinned: left', () => {
-    const plugin = new PinnedColumnsPlugin();
-    const result = plugin.handleQuery({
-      type: 'getContextMenuItems',
-      context: { isHeader: true, column: { field: 'id', pinned: 'left' }, field: 'id' },
-    }) as unknown[];
-
-    expect(result).toHaveLength(1);
-    expect(result[0]).toMatchObject({ id: 'pinned/unpin', label: 'Unpin Column' });
-  });
-
-  it('returns unpin item for column with pinned: right', () => {
-    const plugin = new PinnedColumnsPlugin();
-    const result = plugin.handleQuery({
-      type: 'getContextMenuItems',
-      context: { isHeader: true, column: { field: 'actions', pinned: 'right' }, field: 'actions' },
-    }) as unknown[];
-
-    expect(result).toHaveLength(1);
-    expect(result[0]).toMatchObject({ id: 'pinned/unpin', label: 'Unpin Column' });
+    }) as Array<{ icon: string; subMenu: Array<{ icon?: string }> }>;
+    expect([slot.icon, ...slot.subMenu.map((i) => i.icon)]).toEqual([
+      '<i class="pin"></i>',
+      '<span data-icon="pin-left"></span>',
+      '<b>R</b>',
+      undefined,
+    ]);
   });
 
   it('returns undefined for non-header context', () => {
@@ -1059,6 +1093,82 @@ describe('setPinPosition with reordering', () => {
     // Verify no errors and columns are restored
     expect(grid._processed.map((c: any) => c.field)).toEqual(['a', 'b']);
   });
+
+  describe('column set changes under a pin (#615)', () => {
+    const order = (grid: any) => grid._processed.map((c: any) => c.field);
+
+    it('restores a column after the snapshotted columns were replaced', () => {
+      const grid = attachWithColumns([{ field: 'x' }, { field: 'y' }]);
+      plugin.setPinPosition('y', 'left');
+      grid.columns = [{ field: 'a' }, { field: 'b' }, { field: 'c' }];
+
+      plugin.setPinPosition('c', 'left');
+      plugin.setPinPosition('c', undefined);
+
+      expect(order(grid)).toEqual(['a', 'b', 'c']);
+    });
+
+    it('keeps a surviving pin restorable and slots a new column by its unpinned neighbour', () => {
+      const grid = attachWithColumns([{ field: 'a' }, { field: 'b' }, { field: 'c' }]);
+      plugin.setPinPosition('b', 'left');
+      grid.columns = [{ field: 'n' }, ...grid._processed.filter((c: any) => c.field !== 'c'), { field: 'd' }];
+      expect(order(grid)).toEqual(['b', 'n', 'a', 'd']);
+
+      plugin.setPinPosition('d', 'right');
+      plugin.setPinPosition('b', undefined);
+      plugin.setPinPosition('d', undefined);
+
+      expect(order(grid)).toEqual(['n', 'a', 'b', 'd']);
+    });
+
+    it('takes the order of a columns replacement that dropped every pin', () => {
+      const grid = attachWithColumns([{ field: 'a' }, { field: 'b' }, { field: 'c' }]);
+      plugin.setPinPosition('c', 'left');
+      grid.columns = [{ field: 'c' }, { field: 'b' }, { field: 'a' }];
+
+      plugin.setPinPosition('a', 'left');
+      plugin.setPinPosition('a', undefined);
+
+      expect(order(grid)).toEqual(['c', 'b', 'a']);
+    });
+
+    it('unpins after its original predecessor when the unpinned columns were reordered', () => {
+      const grid = attachWithColumns([{ field: 'a' }, { field: 'b' }, { field: 'c' }, { field: 'd' }]);
+      plugin.setPinPosition('c', 'left');
+      const [pinnedC, a, b, d] = grid._processed;
+      grid.columns = [pinnedC, d, a, b];
+
+      plugin.setPinPosition('c', undefined);
+
+      expect(order(grid)).toEqual(['d', 'a', 'b', 'c']);
+    });
+
+    it.each([
+      ['no pin', [], 5],
+      ['a persistent visible pin', [{ field: 'actions', pinned: 'right' }], 6],
+    ])(
+      'drops absent fields from the snapshot once no pin needs them, with %s (PR #625 review)',
+      (_name, extra, size) => {
+        const layout = (k: number) => [...Array.from({ length: 5 }, (_, i) => ({ field: `l${k}c${i}` })), ...extra];
+        const grid = attachWithColumns(layout(0));
+        for (let k = 1; k <= 20; k++) {
+          grid.columns = layout(k);
+          plugin.setPinPosition(`l${k}c1`, 'left');
+          plugin.setPinPosition(`l${k}c1`, undefined);
+        }
+
+        // The unpin scan calls `indexOf` on the snapshot, so its receivers expose the snapshot size.
+        const indexOf = vi.spyOn(Array.prototype, 'indexOf');
+        plugin.setPinPosition('l20c3', 'left');
+        plugin.setPinPosition('l20c3', undefined);
+        const sizes = indexOf.mock.contexts.map((arr) => (arr as unknown[]).length);
+        indexOf.mockRestore();
+
+        expect(order(grid).slice(0, 5)).toEqual(['l20c0', 'l20c1', 'l20c2', 'l20c3', 'l20c4']);
+        expect(Math.max(...sizes)).toBe(size);
+      },
+    );
+  });
 });
 
 describe('RTL support', () => {
@@ -1158,6 +1268,7 @@ describe('RTL support', () => {
     beforeEach(() => {
       host = document.createElement('div');
       host.setAttribute('dir', 'rtl');
+      host.style.direction = 'rtl';
       host.innerHTML = `
         <div class="header-row">
           <div class="cell" data-field="a">A</div>

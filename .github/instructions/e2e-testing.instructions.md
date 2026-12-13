@@ -111,6 +111,9 @@ test('SelectionDemo — drag selects a range of cells', async ({ page }) => {
 
 Use ARIA roles and data attributes for robustness:
 
+- Own body rows are direct children of `.rows`, not `.rows-body`; for nested-grid fixtures, scope to the first owning `.rows` before selecting `:scope > .data-grid-row`.
+- Measurement regressions must assert that new row elements were created during the measured refresh before checking their styles; latch that observation so a later no-op refresh cannot erase it.
+- Never guard a known fixture element with `test.skip(count === 0)` / `if (await x.count())` — a stale selector then passes silently (#599: `.dg-resize-handle` never matched). Assert presence with `await expect(x).toHaveCount(n)` instead; fallow flags added skips as `weakened-tests/skip-only`.
 - Rows: `[role="row"]` via `dataRows()`
 - Cells: `[role="gridcell"]` via `cell()`
 - Headers: `[role="columnheader"]` via `headerCell()`
@@ -140,6 +143,7 @@ These verify visual and functional parity across framework demos (vanilla as bas
 - **No retries** — deterministic tests; retrying masks real bugs
 - **Serial mode** — tests within a describe block run sequentially
 - **Masking** — shell titles masked via `getMaskLocators()` to hide framework names
+- **Date-dependent snapshots** — call `page.clock.setFixedTime()` before navigation; the calendar baseline uses `2026-10-31T12:00:00Z`. Keep animation timers running.
 - **ARIA selectors** — same `SELECTORS` object shared across all frameworks
 - **Vanilla = baseline** — visual comparisons use vanilla screenshots as reference
 - **Demo servers must be running** — tests don't auto-start servers
@@ -169,13 +173,13 @@ These verify visual and functional parity across framework demos (vanilla as bas
 
 ## Performance Regression Tests (`e2e/tests/performance-regression.spec.ts`)
 
-Automated benchmarks that catch performance regressions by comparing the **current build against the latest published release** loaded from CDN. Both versions run identical benchmarks in the same browser session, so CI runner variance cancels out. Runs as part of the regular `e2e` suite — no separate CI job needed.
+Automated benchmarks that catch performance regressions by comparing the **current build against the latest published release** loaded from CDN. Both versions run identical benchmarks in the same browser session to reduce CI runner variance. Runs as part of the regular `e2e` suite — no separate CI job needed.
 
 ### How It Works
 
 1. **Self-Comparison tests** load the local UMD build (`dist/libs/grid/umd/grid.all.umd.js`) and the CDN release (`@toolbox-web/grid@latest`) in separate browser pages
 2. Identical benchmarks (render, data update, scroll) run on both versions
-3. The test flags a regression if the current build is **>10% slower** than the released version
+3. The test flags a regression only when the current build is **>10% slower** and the increase is at least **20 ms** for operation latency or **4 ms per frame** for scroll. Scroll uses the median ratio of three interleaved pairs after a warm-up pair; its delta is median released time × (median pair ratio − 1), not the difference between two measured medians
 4. **Retry on regression** — when a regression is detected, the benchmark re-runs up to 2 more times with fresh browser pages. Only fails if the regression reproduces consistently (absorbs transient CI noise)
 
 ### Rule: every measurement must be warmed up AND sampled

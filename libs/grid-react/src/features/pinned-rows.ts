@@ -147,7 +147,8 @@ class PinnedRowsPluginWithCleanup extends PinnedRowsPlugin {
       if (!('render' in slot) || slot.render == null) return slot;
       const bridge = (render: PanelRender, part: number, zone?: string) => {
         const key = JSON.stringify([index, slot.id, slot.position ?? 'bottom', part, zone]);
-        const renderer = this.#renderers.get(key) ?? createCachedReactRender(render);
+        const existing = this.#renderers.get(key);
+        const renderer = existing ?? createCachedReactRender(render);
         renderer.update(render);
         next.set(key, renderer);
         return renderer.render;

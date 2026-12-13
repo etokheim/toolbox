@@ -1,5 +1,53 @@
 # Changelog
 
+## [2.7.0](https://github.com/OysteinAmundsen/toolbox/compare/grid-vue-2.6.8...grid-vue-2.7.0) (2026-12-04)
+
+
+### Features
+
+* **grid-angular/grid-vue:** accept an explicit grid target in feature accessors ([#891](https://github.com/OysteinAmundsen/toolbox/issues/891)) ([#986](https://github.com/OysteinAmundsen/toolbox/issues/986)) ([55071ee](https://github.com/OysteinAmundsen/toolbox/commit/55071ee047c051f4d94b19fe721f0d5161dc1e1d))
+
+
+### Bug Fixes
+
+* **editing:** name and focus editors that mount after the post-mount microtask ([#950](https://github.com/OysteinAmundsen/toolbox/issues/950)) ([#955](https://github.com/OysteinAmundsen/toolbox/issues/955)) ([012d7df](https://github.com/OysteinAmundsen/toolbox/commit/012d7df6ae46a050a12eeb884b69e2e57f53612a))
+* **grid-react/grid-vue:** key GridTypeProvider defaults per grid element ([#957](https://github.com/OysteinAmundsen/toolbox/issues/957)) ([#962](https://github.com/OysteinAmundsen/toolbox/issues/962)) ([ea35048](https://github.com/OysteinAmundsen/toolbox/commit/ea35048cf95b42f043354fba00986bf97a9fc86d))
+* **grid-react:** apply columns-prop renderers, GridTypeProvider format and deprecate onRowsChange ([#828](https://github.com/OysteinAmundsen/toolbox/issues/828)) ([#944](https://github.com/OysteinAmundsen/toolbox/issues/944)) ([6cd254a](https://github.com/OysteinAmundsen/toolbox/commit/6cd254a4a473692d1a1476f1d16db29fd1042bee))
+* **grid-vue:** accept the EditingConfig object form for the editing prop ([#868](https://github.com/OysteinAmundsen/toolbox/issues/868)) ([#965](https://github.com/OysteinAmundsen/toolbox/issues/965)) ([629224d](https://github.com/OysteinAmundsen/toolbox/commit/629224d48e529b548305b609d34ee0e1d88119f0))
+* **grid-vue:** keep host app context for renderers when several TbwGrid are mounted ([#832](https://github.com/OysteinAmundsen/toolbox/issues/832)) ([#947](https://github.com/OysteinAmundsen/toolbox/issues/947)) ([f3c355f](https://github.com/OysteinAmundsen/toolbox/commit/f3c355fb27bacd0d66cbc4888ca5f2a8ff3c362d))
+* **grid-vue:** register one shared GridAdapter instead of one per TbwGrid ([#835](https://github.com/OysteinAmundsen/toolbox/issues/835)) ([#971](https://github.com/OysteinAmundsen/toolbox/issues/971)) ([f585dd9](https://github.com/OysteinAmundsen/toolbox/commit/f585dd95f198fe98c7b45ec68c8fe7a9ff25d057))
+* **grid-vue:** resolve the grid for composables called in the component that renders TbwGrid ([#834](https://github.com/OysteinAmundsen/toolbox/issues/834)) ([#945](https://github.com/OysteinAmundsen/toolbox/issues/945)) ([99cf9e0](https://github.com/OysteinAmundsen/toolbox/commit/99cf9e0b56a3b8c965c49dd40273b69d62ea0707))
+
+## [2.6.8](https://github.com/OysteinAmundsen/toolbox/compare/grid-vue-2.6.7...grid-vue-2.6.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **grid-vue:** preserve feature plugin identities across re-renders ([#833](https://github.com/OysteinAmundsen/toolbox/issues/833)) ([#906](https://github.com/OysteinAmundsen/toolbox/issues/906)) ([4fc6c35](https://github.com/OysteinAmundsen/toolbox/commit/4fc6c350fb113aa8b1826ddffa4d7c0768919296))
+* **grid:** format and infer ISO date-only values correctly ([#737](https://github.com/OysteinAmundsen/toolbox/issues/737)) ([#912](https://github.com/OysteinAmundsen/toolbox/issues/912)) ([fa7ec60](https://github.com/OysteinAmundsen/toolbox/commit/fa7ec608bc5b0d0501d129beb82710d2eb5dc748))
+
+## [2.6.7](https://github.com/OysteinAmundsen/toolbox/compare/grid-vue-2.6.6...grid-vue-2.6.7) (2026-11-27)
+
+
+### Bug Fixes
+
+* **grid-angular/grid-react:** clear disabled features ([#684](https://github.com/OysteinAmundsen/toolbox/issues/684)) ([#699](https://github.com/OysteinAmundsen/toolbox/issues/699)) ([44187a9](https://github.com/OysteinAmundsen/toolbox/commit/44187a9813b98781b94801e14c2e178cafa3f3b6))
+* **grid-vue:** handle registered custom feature props ([#686](https://github.com/OysteinAmundsen/toolbox/issues/686)) ([#706](https://github.com/OysteinAmundsen/toolbox/issues/706)) ([1c8d555](https://github.com/OysteinAmundsen/toolbox/commit/1c8d55556c0c089628baf4b0f49cfb933cc62e66))
+
+## [2.6.6](https://github.com/OysteinAmundsen/toolbox/compare/grid-vue-2.6.5...grid-vue-2.6.6) (2026-11-17)
+
+
+### Bug Fixes
+
+* **grid:** keep omitted light-DOM sortable undefined so column and type defaults apply ([#661](https://github.com/OysteinAmundsen/toolbox/issues/661)) ([0ee4647](https://github.com/OysteinAmundsen/toolbox/commit/0ee4647a0234f9317c451571e8afb67f57aca79f))
+
+## [2.6.5](https://github.com/OysteinAmundsen/toolbox/compare/grid-vue-2.6.4...grid-vue-2.6.5) (2026-11-16)
+
+
+### Bug Fixes
+
+* **grid/grid-react/grid-vue:** emit ESM-valid .js specifiers in published .d.ts for node16/nodenext ([#659](https://github.com/OysteinAmundsen/toolbox/issues/659)) ([#660](https://github.com/OysteinAmundsen/toolbox/issues/660)) ([ab17ae9](https://github.com/OysteinAmundsen/toolbox/commit/ab17ae9b7e456d9504b202f861d86706079ae081))
+
 ## [2.6.4](https://github.com/OysteinAmundsen/toolbox/compare/grid-vue-2.6.3...grid-vue-2.6.4) (2026-10-23)
 
 
