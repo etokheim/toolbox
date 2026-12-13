@@ -106,6 +106,12 @@ describe('react-column-config', () => {
   // #region wrapReactEditor
 
   describe('wrapReactEditor', () => {
+    it('passes through an already-bridged DOM editor instead of mounting it as a React child', () => {
+      const el = document.createElement('div');
+      const wrapped = wrapReactEditor((() => el) as any);
+      expect(wrapped({ value: 'x', row: {}, column: {}, field: 'name' } as any)).toBe(el);
+    });
+
     it('should return a function', () => {
       const wrapped = wrapReactEditor(() => 'editor');
       expect(typeof wrapped).toBe('function');

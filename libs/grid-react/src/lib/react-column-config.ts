@@ -289,9 +289,12 @@ export function wrapReactEditor<TRow>(
   editorFn: (ctx: ColumnEditorContext<TRow>) => ReactNode,
 ): (ctx: ColumnEditorContext<TRow>) => HTMLElement {
   return (ctx: ColumnEditorContext<TRow>) => {
+    const content: unknown = editorFn(ctx);
+    // An already-bridged (DOM-returning) editor, e.g. a consumer's own portal bridge passed via `columns`, is passed through.
+    if (content instanceof HTMLElement) return content;
     const container = createPortalContainer('react-cell-editor');
 
-    const portalKey = renderToContainer(container, editorFn(ctx), undefined, ctx.grid);
+    const portalKey = renderToContainer(container, content as ReactNode, undefined, ctx.grid);
     const entry: MountedEntry = { key: portalKey };
     mountedPortals.set(container, entry);
 

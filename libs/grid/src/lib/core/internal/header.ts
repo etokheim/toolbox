@@ -232,10 +232,9 @@ export function renderHeader(grid: GridHost): void {
         : activeElement
       : null;
   const activeDescendantTag = activeDescendant?.tagName.toLowerCase() || null;
-  const activeDescendantIndex =
-    activeDescendant && activeDescendantTag
-      ? findHeaderTagDescendants(activeHeaderCell!, activeDescendantTag).indexOf(activeDescendant)
-      : -1;
+  const siblingsBefore =
+    activeDescendant && activeDescendantTag ? findHeaderTagDescendants(activeHeaderCell!, activeDescendantTag) : [];
+  const activeDescendantIndex = activeDescendant ? siblingsBefore.indexOf(activeDescendant) : -1;
 
   if (grid._resizeController?.isResizing) {
     return;
@@ -362,10 +361,24 @@ export function renderHeader(grid: GridHost): void {
     if (cell) {
       let replacement: HTMLElement | null = null;
       if (!replacement && activeDescendantTag && activeDescendantIndex >= 0) {
-        replacement = findHeaderTagDescendants(cell, activeDescendantTag)[activeDescendantIndex] ?? null;
+        // Framework content may not be mounted yet; an index into a shorter list would focus the wrong control.
+        const candidates = findHeaderTagDescendants(cell, activeDescendantTag);
+        if (candidates.length === siblingsBefore.length) replacement = candidates[activeDescendantIndex] ?? null;
       }
       if (replacement) {
         replacement.focus({ preventScroll: true });
+      } else if (activeDescendantTag && activeDescendantIndex >= 0) {
+        // Framework-rendered header content mounts after this pass; retry once it exists.
+        const tag = activeDescendantTag;
+        const index = activeDescendantIndex;
+        const wasConnected = cell;
+        const retry = (attempt: number): void => {
+          if (!wasConnected.isConnected || document.activeElement !== document.body) return;
+          const found = findHeaderTagDescendants(wasConnected, tag);
+          if (found.length === siblingsBefore.length) found[index]?.focus({ preventScroll: true });
+          else if (attempt < 3) requestAnimationFrame(() => retry(attempt + 1));
+        };
+        queueMicrotask(() => retry(0));
       } else if (activeElement === activeHeaderCell) {
         cell.focus({ preventScroll: true });
       }

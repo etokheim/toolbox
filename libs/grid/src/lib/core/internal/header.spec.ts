@@ -106,6 +106,40 @@ describe('renderHeader', () => {
     g._headerRowEl.parentElement.remove();
   });
 
+  it('does not focus another control while a late-mounting focused child is missing', async () => {
+    let lateMount = false;
+    const g = makeGrid({
+      columns: [
+        {
+          field: 'name',
+          sortable: false,
+          headerRenderer: () => {
+            const wrap = document.createElement('div');
+            const other = document.createElement('button');
+            other.textContent = 'Menu';
+            if (lateMount) wrap.append(other);
+            else {
+              const first = document.createElement('button');
+              first.textContent = 'Toggle';
+              wrap.append(first, other);
+            }
+            return wrap;
+          },
+        },
+      ],
+    });
+    document.body.appendChild(g._headerRowEl.parentElement);
+    renderHeader(g);
+    const toggle = g._headerRowEl.querySelectorAll('button')[0] as HTMLButtonElement;
+    toggle.focus();
+    lateMount = true;
+
+    renderHeader(g);
+
+    expect(document.activeElement).not.toBe(g._headerRowEl.querySelector('button'));
+    g._headerRowEl.parentElement.remove();
+  });
+
   it('sets columnheader role on each cell', () => {
     const g = makeGrid();
     renderHeader(g);

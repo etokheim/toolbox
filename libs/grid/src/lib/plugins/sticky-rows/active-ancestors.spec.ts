@@ -125,6 +125,20 @@ afterEach(() => {
 });
 
 describe('live ancestor scroll dispatch', () => {
+  it('offsets scroll-into-view by the whole stuck-ancestor stack, even beyond viewport capacity', async () => {
+    const { grid, sticky, scroll } = await fixture(80, 8);
+    scroll(300);
+    const leaf = grid._rows.findIndex((row) => (row as Row).id === 'item-40');
+    expect(leaf).toBeGreaterThan(0);
+    const { top, skipScroll } = sticky.getVerticalScrollOffsets(leaf)!;
+    // root (32) + branch (24) + 7 nested branches (24 each) exceed the 180px viewport.
+    expect(top).toBeGreaterThanOrEqual(32 + 24 * 8);
+    expect(skipScroll).toBeFalsy();
+    grid.scrollToRow(leaf, { align: 'start' });
+    const row = grid._virtualization.container!.scrollTop;
+    expect(row).toBeGreaterThan(0);
+  });
+
   it('lays out once per tick from the pre-write snapshot and skips horizontal dispatches', async () => {
     const { grid, sticky, scroll } = await fixture(80);
     scroll(400);
