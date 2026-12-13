@@ -15,6 +15,7 @@ Config: [release-please-config.json](release-please-config.json) + `.release-ple
 - PATTERN: a single PR for all package bumps; component in the tag (`grid-3.0.0-beta.0`). `separate-pull-requests: false`.
 - COMMIT TYPES: `feat`/`fix`/`enhance`/`perf` visible in the changelog; `docs`/`style`/`chore`/`refactor`/`test`/`build`/`ci` hidden.
 - INVARIANT: each library is an independent release-please component — `feat(<scope>)!:` or a `BREAKING CHANGE:` footer majors ONLY that scope.
+- INVARIANT (PR merge): ruleset `main` (id 11488351, no bypass actors) = `required_signatures` + `non_fast_forward` + `deletion`; no classic branch protection. Contributor/agent commits are usually unsigned → PR shows `BLOCKED` → merge with **squash** only (GitHub web-flow-signs the squash commit; rebase/merge-commit would land unsigned commits). `gh pr merge <N> --squash` refuses on `BLOCKED`; `--admin` only skips the client pre-check (nothing to bypass — server still enforces signatures). Squash subject = conventional title + `(#N)`. Fork PRs need maintainer approval before CI runs (`action_required`).
 
 ## prerelease identifiers & `Release-As` bootstrap
 
@@ -60,13 +61,16 @@ Config: [release-please-config.json](release-please-config.json) + `.release-ple
 
 ## next major (v4) cleanup — planned
 
+- PENDING (#721, v4): finish the shell extraction from core — DOM builders (`dom-builder.ts`), `refreshShellHeader`, `_pluginShellContributions` + `PluginManager.getToolPanels/getHeaderContents`, `PRESENTATION_KEY` `shell`, `#cloneConfig` shell clone, aria `shell.header.title` read, diagnostics 070–075, shell CSS tokens, shell types in core. DECIDED (Nov 2026): NOT in v3 — measured saving only ~1.6 kB raw / ~0.38 kB gz (the DOM builders already tree-shake out of `index.js`) for new public seams, a forced adapter peer bump and two deprecation paths. In v4 do it without forwarders: generic seams `_requestStructuralRefresh`, `presentationConfigKeys`, `getAccessibleName`, `_getFrameworkAdapters`, `PluginDiagnosticCodes`; keep the `toolPanel` icon type key in core (`GridIcons`), but its CSS default/binding moved to shell.css (Dec 2026 user decision: plugins declare their own icon CSS, see build-css.md). v3 landed only the stale `PublicGrid` tool-panel members removal + extended `forbiddenSymbols`.
+- PENDING (opt-in features, two-phase): #716 sorting, #719 state-overlay, #720 animations. v3 halves (#715/#717/#718) isolate each subject in `core/internal/<subject>/` with `// V4-EXTRACT(#7xx)` seams, so v4 is delete-and-move only.
 - PENDING (#504): stop inlining plugin hard dependencies into per-plugin UMD files — externalize `../<dep>` to the `TbwGridPlugin_<dep>` global in `buildUmdBundles` (`DEPRECATED (remove in v4)` comment in [vite.config.ts](libs/grid/vite.config.ts)), then drop the deprecation notes in `umd-readme.md`, `plugins/hierarchy/README.md` and `grid/plugins/hierarchy/index.mdx` ("CDN (UMD) Builds").
+- PENDING (#828): remove React `DataGridProps.onRowsChange` + `warnRowsChangeDeprecated` (`data-grid.tsx`) and its README row. Inert since added (no `rows-change` event).
 
 ## v3.0.0 cleanup (COMPLETED — epic #263)
 
 Shipped: grid **3.x**, adapters **2.x** (peer `^3.0.0`, floor since raised per § peer-dependency cascade). Every item in #259/#260/#261/#262/#228 landed.
 
-- INVARIANT (Jun 2026 audit): `grep -rn '@deprecated' libs/grid/src libs/grid-{angular,react,vue}/src libs/grid-angular/features --include=*.ts --include=*.tsx --include=*.vue | grep -v '\.spec\.'` returns **ZERO**. Keep it that way — anything newly marked `@deprecated` must carry a removal milestone.
+- INVARIANT (Jun 2026 audit): `grep -rn '@deprecated' libs/grid/src libs/grid-{angular,react,vue}/src libs/grid-angular/features --include=*.ts --include=*.tsx --include=*.vue | grep -v '\.spec\.'` returns **ZERO** outside the v4 PENDING list above. Keep it that way — anything newly marked `@deprecated` must carry a removal milestone and a PENDING entry.
 - Removed in v3: `DGEvents`/`DGEventName`/`PluginEvents`/`PluginEventName`; `plugins/reorder-rows/**` + `features/reorder-rows.ts` (and, Jun 2026, the residual `['reorderRows','rowReorder']` aliases on `RowDragDropPlugin`); legacy `PinnedRowsConfig` fields; `RowDragDropConfig.canDragRow`; `ServerSidePlugin.getNodeCount`/`isLoaded`; `activate-cell` event; `SSRProps`/`ssr` prop (React + Vue); `Angular*`/`React*`/`Vue*` config type aliases; per-feature `@deprecated` inputs on `GridDirective`; the 6 shell type re-aliases in `core/types.ts`; the `grid.*` shell delegate methods; TBW076.
 - KEPT deliberately (NOT deprecated): `ToolPanelConfig.defaultOpen` (see grid-plugins-shell.md); Vue `TbwGridToolPanel.label` as an alias for the canonical `title` (see adapters-vue.md).
 - Angular `MOVE-IN-V2:` markers are resolved — feature code lives in its secondary entry point (ng-packagr forbids primary→secondary imports, so any future move must delete the primary copy in the SAME commit).

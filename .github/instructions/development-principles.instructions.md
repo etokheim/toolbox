@@ -20,8 +20,9 @@ When the constraints below conflict, resolve them in this order. A higher-priori
 
 **Trade-off rules:**
 
+- **Perceived vs. measured performance** — perceived wins. A user-visible artefact (blank rows during scroll, flicker, late paint, momentum that stutters or feels different per device) reads as "slow" even when a native/compositor path measures faster. Never adopt a faster-measuring approach that can expose one.
 - **Performance vs. maintainability** — prefer maintainability **unless** the code is on a documented hot path (scroll, cell render, virtualization, render scheduler tick) **or** the perf gap is measurable and material in a benchmark.
-- **Bundle size vs. maintainability** — investigate above the 45 KiB gzip soft warning, but do not sacrifice readable ownership or clear behavior for byte savings. Current core hard cap is 52.5 KiB gzip / 176 KiB raw. The user permits future increases after evaluating need, code quality, plugin placement and measured impact; record rationale and update enforcement together (see `copilot-instructions.md` → standing budget permission).
+- **Bundle size vs. maintainability** — investigate above the 45 KiB gzip soft warning, but do not sacrifice readable ownership or clear behavior for byte savings. Current core hard cap is 54.5 KiB gzip / 176 KiB raw. The user permits future increases after evaluating need, code quality, plugin placement and measured impact; record rationale and update enforcement together (see `copilot-instructions.md` → standing budget permission).
 - **Bundle size vs. performance** — consider a smaller form (lazy-load, plugin entry point, simpler algorithm), then a justified budget increase rather than a harmful runtime or readability trade-off. No per-increase approval is required; commit/remote consent rules are unchanged.
 - **Speed of delivery vs. anything above** — never. "It was faster to write" is not a valid justification.
 
@@ -49,10 +50,10 @@ Avoid shortcuts and quick hacks. Prefer correct, maintainable solutions even whe
 
 ## Bundle Size
 
-- **Core budget**: `tools/core-bundle-budget.ts`: ≤180224 raw / ≤53760 gzip bytes, soft warning at 46080 gzip bytes. Bun's default gzip is authoritative even when Nx/Vite runs under Node.
+- **Core budget**: `tools/core-bundle-budget.ts`: ≤180224 raw / ≤55808 gzip bytes, soft warning at 46080 gzip bytes. Bun's default gzip is authoritative even when Nx/Vite runs under Node.
 - **Plugin budget**: Each plugin ≤55 KiB raw except Selection ≤60 KiB and Editing ≤64 KiB.
 - **Adapter budgets**: `grid-react/index.js` ≤50 kB, `grid-vue/index.js` ≤50 kB
-- **Enforced automatically**: Vite `bundleBudget` plugin fails the build on violations (see `tools/vite-bundle-budget.ts`)
+- **Enforced automatically**: Vite `bundleBudget` plugin fails the build on violations (see `tools/vite-bundle-budget.mts`)
 - **Tree-shakeable**: Features and plugins are separate entry points, not bundled in core
 - **No dead code**: Remove unused functions, imports, and types immediately
 - **Minimize abstraction overhead**: Prefer inline code over creating classes/wrappers for simple operations
@@ -66,7 +67,7 @@ The build output must be as small, fast and correct as possible. These rules gov
 - **Code shared by plugins only** lives in `libs/grid/src/lib/plugins/shared/`. It is inlined into each plugin bundle that imports it. Never move plugin-only code into `core/` to share it.
 - **Code goes in core only** when core itself uses it, or its byte cost in `index.js` is negligible.
 - **No source duplication.** Extract a shared helper instead of copying code between plugins. Duplication in _build output_ (an inlined helper) is acceptable; duplication in the _repo_ is not.
-- **Plugins import core freely by relative path.** `tools/vite-core-imports.ts` routes every imported symbol: public API (value exports of `src/index.ts`) comes from `@toolbox-web/grid` (the `TbwGrid` global in UMD), internal helpers are inlined, and literal-only constants (`GridClasses`, …) stay inlined because terser folds them.
+- **Plugins import core freely by relative path.** `tools/vite-core-imports.mts` routes every imported symbol: public API (value exports of `src/index.ts`) comes from `@toolbox-web/grid` (the `TbwGrid` global in UMD), internal helpers are inlined, and literal-only constants (`GridClasses`, …) stay inlined because terser folds them.
 - **Module-level state exists once at runtime.** If a plugin needs a function from a core module that holds module-level state (caches, registries, `let` bindings), export that function from `public.ts` (`@internal` when it is not consumer API). Otherwise the plugin carries its own copy of the state. The build fails on violations: `[core-imports] … inlines module state`.
 
 ## Performance

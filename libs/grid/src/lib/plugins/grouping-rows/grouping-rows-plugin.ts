@@ -6,7 +6,8 @@
 
 import { GridClasses } from '../../core/constants';
 import { announce, getA11yMessage } from '../../core/internal/aria';
-import { disclosureNavigationCell, isControlEvent, releaseCell } from '../../core/internal/control-lifecycle';
+import { disclosureNavigationCell, isControlEvent, releaseControl } from '../../core/internal/control-lifecycle';
+import { clearRowForRebuild } from '../../core/internal/row-teardown';
 import { isFormFieldKeyTarget } from '../shared/form-field-target';
 import { renderLoadingPlaceholderRow } from '../shared/loading-placeholder';
 import { setSanitizedHTML } from '../../core/internal/sanitize';
@@ -35,6 +36,8 @@ import {
   buildPreDefinedGroupModel,
   nestGroupRows,
   collectVisibleRowKeys,
+  clearReplacedServerGroupBlock,
+  collapseAllGroups,
   collectGroupKeys,
   buildRootSlots,
   computeRootOwners,
@@ -51,9 +54,10 @@ import {
   leadingGroups,
   mapViewportToNodes,
   resolveDefaultExpanded,
-  resolveGroupFields,
+  resolveGroupFieldsForSort,
   RootGroupKeys,
   toggleGroupExpansion,
+  vetoRowMove,
 } from './grouping-rows';
 import styles from './grouping-rows.css?inline';
 import { GroupRowView } from './group-row-view';
@@ -194,6 +198,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
         type: 'canMoveRow',
         description: 'Returns false for group header rows (cannot be reordered)',
       },
+      { type: 'rows:resolve-move', description: 'Vetoes row drag-drop moves across a group boundary' },
       {
         type: 'grouping:get-grouped-fields',
         description: 'Returns the column field names that match group depth levels (string[])',
@@ -336,9 +341,8 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
    */
   #requestedKeys = new Set<string>();
   #groupRequestsQueued = false;
-  /** Column fields that produce group values (depth 0, 1, ...). Cached for
-   *  the `grouping:get-grouped-fields` query so MultiSort can filter them out. */
-  private groupedFields: string[] = [];
+  /** Column fields that produce group values, keyed by group depth. */
+  private groupedFieldDepths = new Map<number, string>();
   /** User-specified sort directions per group depth level. Toggled via
    *  header clicks on grouped columns. */
   private userGroupSortDirections = new Map<number, 1 | -1>();
@@ -356,6 +360,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
   #pending: DefaultExpandedValue | undefined;
   #pendingApplied = false;
   #groupSortDirections: Map<number, 1 | -1> | undefined;
+  #activeSortDirections = new Map<string, 1 | -1>();
   /** Set once a sibling list yielded the grouped column fields (nested-only grouping skips the root list). */
   #groupFieldsResolved = false;
   /** Render-model item of every row emitted by this rebuild, keyed by row object. */
@@ -400,7 +405,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     this.#abortGroupLoads();
     this.#requestedKeys.clear();
     this.loadingGroups.clear();
-    this.groupedFields = [];
+    this.groupedFieldDepths.clear();
     this.userGroupSortDirections.clear();
     this.#childExpansion.clear();
     this.#rootKeys = new RootGroupKeys();
@@ -436,15 +441,11 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
    * @internal
    */
   override handleQuery(query: PluginQuery): unknown {
-    if (query.type === 'canMoveRow') {
-      // Group header rows cannot be reordered
-      const row = query.context as { __isGroupRow?: boolean } | null | undefined;
-      if (row?.__isGroupRow === true) {
-        return false;
-      }
-    }
+    const levelOf = (r: unknown) => this.grid?.getPluginByName?.('hierarchy')?.getRowMeta(r)?.level;
+    if (query.type === 'canMoveRow' || query.type === 'rows:resolve-move')
+      return vetoRowMove(query, this.rows, levelOf);
     if (query.type === 'grouping:get-grouped-fields') {
-      return [...this.groupedFields];
+      return [...this.groupedFieldDepths.values()];
     }
     if (query.type === 'datasource:viewport-mapping') {
       // Translate visible flat row indices → top-level node indices for ServerSide pagination.
@@ -471,9 +472,15 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
       // Another block of the current dataset: merge it at its node offset and keep
       // loaded rows, in-flight loads and expansion (#538).
       if (this.#serverFed && d.generation !== undefined && d.generation === this.#serverGeneration) {
+        if (d.replacement)
+          clearReplacedServerGroupBlock(this.#nodeGroups, groups, d.replacement, [
+            this.groupRowsMap,
+            this.#groupLoads,
+            this.loadingGroups,
+            this.#requestedKeys,
+          ]);
         this.#mergeServerGroups(groups, d.startNode);
-        this.requestRender();
-        return;
+        return this.requestRender();
       }
       // A new dataset (first load, refresh, purge, server sort/filter): expanded groups
       // whose rows were loaded or loading are invalidated, so re-request them below.
@@ -639,14 +646,10 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
    * @internal
    */
   override onHeaderClick(event: HeaderClickEvent): boolean | void {
-    const fieldIndex = this.groupedFields.indexOf(event.field);
-    if (fieldIndex === -1) return; // Not a grouped column — let other plugins handle it
+    const targetDepth = [...this.groupedFieldDepths].find(([, field]) => field === event.field)?.[0];
+    if (targetDepth === undefined) return; // Not a grouped column — let other plugins handle it
 
     if (!event.column.sortable) return;
-
-    // The fieldIndex in groupedFields corresponds to the group depth level
-    // (resolveGroupFields populates them in depth order: 0, 1, 2, ...)
-    const targetDepth = fieldIndex;
 
     // Toggle direction: asc → desc → asc
     const current = this.userGroupSortDirections.get(targetDepth) ?? 1;
@@ -668,57 +671,30 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
    * 2. MultiSort plugin model (for backwards compatibility / state restore)
    * 3. Core single-column sort state
    */
-  private resolveGroupSortDirections(rows: readonly any[], context: GroupOnContext): Map<number, 1 | -1> | undefined {
-    const config = this.config;
-    if (typeof config.groupOn !== 'function' || rows.length === 0) {
-      this.groupedFields = [];
-      return undefined;
-    }
-
-    // Discover depth → field mapping by sampling rows
-    const columnFields = this.columns.map((c) => c.field);
-    const depthToField = resolveGroupFields([...rows], config.groupOn, columnFields, context);
-
-    // Cache grouped field names for the grouping:get-grouped-fields query
-    this.groupedFields = [...depthToField.values()];
-
-    if (depthToField.size === 0) return undefined;
+  private resolveGroupSortDirections(depthToField: Map<number, string>): Map<number, 1 | -1> | undefined {
+    if (depthToField.size === 0) return this.userGroupSortDirections.size ? this.userGroupSortDirections : undefined;
 
     // Start with user-set directions (from header clicks on grouped columns)
     const directions = new Map<number, 1 | -1>(this.userGroupSortDirections);
+    // Fill missing depths from MultiSort model or core sort state.
+    for (const [depth, field] of depthToField) {
+      const dir = this.#activeSortDirections.get(field);
+      if (!directions.has(depth) && dir !== undefined) directions.set(depth, dir);
+    }
+    return directions.size > 0 ? directions : undefined;
+  }
 
-    // Fill missing depths from MultiSort model or core sort state
-    if (directions.size < depthToField.size) {
-      const activeSorts = new Map<string, 1 | -1>();
-
-      const multiSortResults = this.grid?.query?.('sort:get-model', null);
-      if (Array.isArray(multiSortResults) && multiSortResults.length > 0) {
-        const sortModel = multiSortResults[0] as Array<{ field: string; direction: 'asc' | 'desc' }>;
-        if (Array.isArray(sortModel)) {
-          for (const entry of sortModel) {
-            activeSorts.set(entry.field, entry.direction === 'desc' ? -1 : 1);
-          }
-        }
-      }
-
-      if (activeSorts.size === 0) {
-        const sortState = this.grid._sortState;
-        if (sortState) {
-          activeSorts.set(sortState.field, sortState.direction);
-        }
-      }
-
-      for (const [depth, field] of depthToField) {
-        if (!directions.has(depth)) {
-          const dir = activeSorts.get(field);
-          if (dir !== undefined) {
-            directions.set(depth, dir);
-          }
-        }
-      }
+  private getActiveSortDirections(): Map<string, 1 | -1> {
+    const activeSorts = new Map<string, 1 | -1>();
+    const multiSortResults = this.grid?.query?.('sort:get-model', null);
+    if (Array.isArray(multiSortResults) && Array.isArray(multiSortResults[0])) {
+      for (const entry of multiSortResults[0] as Array<{ field: string; direction: 'asc' | 'desc' }>)
+        activeSorts.set(entry.field, entry.direction === 'desc' ? -1 : 1);
     }
 
-    return directions.size > 0 ? directions : undefined;
+    const sortState = activeSorts.size === 0 ? this.grid._sortState : undefined;
+    if (sortState) activeSorts.set(sortState.field, sortState.direction);
+    return activeSorts;
   }
 
   // #endregion
@@ -766,14 +742,40 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     if (typeof this.config.groupOn !== 'function') {
       this.isActive = false;
       this.flattenedRows = [];
-      this.groupedFields = [];
+      this.groupedFieldDepths.clear();
       return false;
     }
     this.#mode = 'groupOn';
-    this.groupedFields = [];
+    this.groupedFieldDepths.clear();
     this.#groupSortDirections = undefined;
     this.#groupFieldsResolved = false;
+    this.#activeSortDirections = this.getActiveSortDirections();
     return true;
+  }
+
+  /** Depth → field map used to resolve per-depth sort directions; discovers function-`groupOn` fields once. */
+  #sortFieldsFor(rows: readonly any[], groupOnContext: GroupOnContext): Map<number, string> {
+    const config = this.config;
+    let sortFields = this.groupedFieldDepths;
+    if (
+      typeof config.groupOn === 'function' &&
+      rows.length > 0 &&
+      (!this.#groupFieldsResolved || this.#activeSortDirections.size > 0)
+    ) {
+      const { groupedFields, sortFields: inferredSortFields } = resolveGroupFieldsForSort(
+        [...rows],
+        config.groupOn,
+        this.columns.map((c) => c.field),
+        groupOnContext,
+        [...this.#activeSortDirections.keys()],
+      );
+      if (!this.#groupFieldsResolved && groupedFields.size > 0) {
+        this.groupedFieldDepths = groupedFields;
+        this.#groupFieldsResolved = true;
+      }
+      sortFields = this.#activeSortDirections.size > 0 ? inferredSortFields : groupedFields;
+    }
+    return sortFields;
   }
 
   /** @internal Hierarchy contributor hook */
@@ -792,10 +794,8 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
       : (context.parentKey ?? '');
     if (isRoot) this.#rootKeys.prepare(scope !== undefined, this.expandedKeys);
     const groupOnContext = { parent: context.parent, depth: context.depth };
-    if (!this.#groupFieldsResolved) {
-      this.#groupSortDirections = this.resolveGroupSortDirections(rows, groupOnContext);
-      this.#groupFieldsResolved = this.groupedFields.length > 0;
-    }
+    const sortFields = this.#sortFieldsFor(rows, groupOnContext);
+    this.#groupSortDirections = this.resolveGroupSortDirections(sortFields);
     const build = (expanded: Set<string>, initialExpanded?: Set<string>) =>
       buildGroupedRowModel({
         rows,
@@ -847,7 +847,7 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     if (this.#mode !== 'groupOn') return undefined;
     this.#rootKeys.prepare(false, this.expandedKeys);
     const input = [...rows];
-    const groupSortDirections = this.resolveGroupSortDirections(input, { parent: null, depth: 0 });
+    const groupSortDirections = this.resolveGroupSortDirections(this.#sortFieldsFor(input, { parent: null, depth: 0 }));
     const build = (expanded: Set<string>, initialExpanded?: Set<string>) =>
       buildGroupedRowModel({
         rows: input,
@@ -1019,13 +1019,15 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
 
       if (result) {
         this.#metadata.release(rowEl);
-        this.#clearGroupRow(rowEl);
+        // A host the renderer returns again while still mounted must survive the rebuild.
+        const reused = typeof result !== 'string' && rowEl.firstElementChild === result;
+        if (!reused) this.#clearGroupRow(rowEl);
         rowEl.className = 'data-grid-row group-row';
         (rowEl as RowElementInternal).__isCustomRow = true; // Mark for proper class reset on recycle
         this.#metadata.set(rowEl, 'data-group-depth', String(row.__groupDepth));
         if (typeof result === 'string') {
           setSanitizedHTML(rowEl, result);
-        } else {
+        } else if (!reused) {
           rowEl.replaceChildren(result);
         }
         indexGroupCells(rowEl, rowIndex);
@@ -1174,19 +1176,17 @@ export class GroupingRowsPlugin extends BaseGridPlugin<GroupingRowsConfig> imple
     }
   }
 
+  /** Release control and adapter-owned views before the row's content is wiped. */
   #clearGroupRow(rowEl: HTMLElement): void {
-    this.grid.__frameworkAdapter?.beginBatch?.();
-    try {
-      for (const cell of Array.from(rowEl.children)) releaseCell(this.grid, cell as HTMLElement);
-      rowEl.replaceChildren();
-    } finally {
-      this.grid.__frameworkAdapter?.endBatch?.();
-    }
+    this.grid.__frameworkAdapter?.unmount?.(rowEl);
+    for (const cell of Array.from(rowEl.children)) releaseControl(cell as HTMLElement);
+    clearRowForRebuild(this.grid, rowEl);
   }
 
   #rowView: GroupRowView = new GroupRowView({
     config: () => this.config,
     columns: () => this.columns,
+    visibleColumns: () => this.visibleColumns,
     gridElement: () => this.gridElement,
     disclosures: this.#disclosures,
     label: (expanded) => this.#disclosureLabel(expanded),

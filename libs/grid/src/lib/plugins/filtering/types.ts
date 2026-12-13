@@ -242,7 +242,10 @@ export type FilterType = 'text' | 'number' | 'date' | 'set' | 'boolean';
  * Compare values numerically. An internal `toNumeric()` conversion handles:
  * - Numbers → used directly
  * - `Date` objects → converted via `.getTime()` (milliseconds since epoch)
- * - ISO date strings (e.g. `"2025-03-11"`) → parsed as `Date`, then `.getTime()`
+ * - Date-only strings (`"2025-03-11"`) → that calendar day in the user's local time zone.
+ *   As a bound, the day is whole: `<=`, `>` and the `valueTo` of `between` use its last
+ *   millisecond; `>=`, `<` and the `value` of `between` use its first
+ * - Other ISO date strings (e.g. `"2025-03-11T09:30:00Z"`) → parsed as `Date`, then `.getTime()`
  * - Unparseable values → `NaN`, which fails all comparisons (row excluded)
  *
  * | Operator | Matches when (`cell` vs `filter.value`) |
@@ -386,7 +389,8 @@ export interface FilterModel {
  *
  * **Resolution priority** for filter panel renderers:
  * 1. Plugin-level `filterPanelRenderer` (in `FilterConfig`)
- * 2. Type-level `filterPanelRenderer` (in `typeDefaults`)
+ * 2. Type-level `filterPanelRenderer` (in `gridConfig.typeDefaults`, then the framework
+ *    adapter's type defaults — `GridTypeProvider` / `provideGridTypeDefaults`)
  * 3. Built-in default panel (checkbox set filter, number range, or date range)
  *
  * Returning `undefined` from a plugin-level renderer falls through to the next
@@ -460,9 +464,10 @@ export interface FilterPanelParams {
   column: ColumnConfig;
 
   /**
-   * All unique values present in the current dataset for this field,
-   * sorted and de-duplicated. For columns with a `filterValue` extractor,
-   * these are the extracted/flattened values (not the raw cell values).
+   * Values currently available in the filter panel for this field. In cascading
+   * mode, these come from rows matching every other active source-field filter.
+   * For columns with a `filterValue` extractor, these are the extracted/flattened
+   * values (not the raw cell values).
    *
    * When a `valuesHandler` is provided in the plugin config, this array
    * contains the values returned by the handler instead of locally-extracted ones
@@ -620,29 +625,24 @@ export interface FilterValueOption {
 }
 
 /**
- * Async handler for fetching unique filter values from a server.
+ * Context passed to cascading `valuesHandler` calls.
  *
- * For server-side datasets where not all values are available locally,
- * this handler is called when the filter panel opens to fetch all
- * possible values for the column.
- *
- * Each entry is either a plain value or a {@link FilterValueOption}
- * (`{ value, label }`); the two may be mixed. Without a label the panel uses
- * `column.format(value, row)` — but there is no row for server-fetched values,
- * so `row` is `undefined`, and a `format` that throws (e.g. by reading the row)
- * falls back to the raw value with a TBW062 warning. Return labels when the
- * column's `format` needs the row.
- *
- * Blank values — `null`, `undefined`, and `''` (unless the column has a
- * `filterValue` or `valueAccessor`, where `''` is a real value) — become the
- * panel's single blank entry (`BLANK_FILTER_VALUE`), so unchecking it hides
- * blank rows just like the locally built "(Blank)" entry. A label on a blank
- * option (`{ value: null, label: 'Unassigned' }`) names that entry. The filter
- * model — and therefore a `filterHandler` — receives `BLANK_FILTER_VALUE` for
- * that entry, never the raw `null` / `''`.
+ * @since 3.14.0
+ */
+export interface FilterValuesContext {
+  /**
+   * Active filter models for columns other than the panel's field.
+   * Consumers can use these filters to cascade server-provided distinct values.
+   */
+  filters: FilterModel[];
+}
+
+/**
+ * Async handler for fetching unique filter values.
  *
  * @param field - The field/column name
  * @param column - The column configuration
+ * @param context - Optional cascading context containing filters from the other columns
  * @returns Promise resolving to an array of unique values and/or `{ value, label }` options
  *
  * @example
@@ -654,7 +654,11 @@ export interface FilterValueOption {
  * ```
  * @since 0.2.7
  */
-export type FilterValuesHandler = (field: string, column: ColumnConfig) => Promise<unknown[] | FilterValueOption[]>;
+export type FilterValuesHandler = (
+  field: string,
+  column: ColumnConfig,
+  context?: FilterValuesContext,
+) => Promise<unknown[] | FilterValueOption[]>;
 
 /**
  * Async handler for applying filters on a server.
@@ -718,6 +722,21 @@ export type FilterHandler<TRow = unknown> = (filters: FilterModel[], currentRows
  */
 export interface FilterConfig<TRow = unknown> {
   /**
+   * Which rows supply the values shown by filter panels.
+   *
+   * - `'all'` (default): every loaded row.
+   * - `'cascading'`: rows that pass all active filters on other columns.
+   *
+   * The column's own filter is excluded so its unchecked values remain available.
+   * Server-side and custom filter handlers should receive {@link FilterValuesContext}
+   * through `valuesHandler` and cascade there.
+   *
+   * @default 'all'
+   * @since 3.14.0
+   */
+  valuesMode?: 'all' | 'cascading';
+
+  /**
    * Debounce delay in milliseconds for the search input inside the default
    * filter panel. Controls how long the panel waits after the user stops
    * typing before re-filtering the unique values list.
@@ -765,7 +784,8 @@ export interface FilterConfig<TRow = unknown> {
    *
    * **Resolution priority** (first non-empty result wins):
    * 1. This plugin-level `filterPanelRenderer`
-   * 2. Type-level `filterPanelRenderer` (in `gridConfig.typeDefaults[type]`)
+   * 2. Type-level `filterPanelRenderer` (in `gridConfig.typeDefaults[type]`, then the
+   *    framework adapter's type defaults)
    * 3. Built-in panel (checkbox set filter, number range slider, or date picker)
    *
    * The renderer receives the panel container element and a {@link FilterPanelParams}
@@ -951,6 +971,32 @@ export interface FilterConfig<TRow = unknown> {
    * @see {@link FilterChangeDetail} for the event emitted after filter changes.
    */
   filterHandler?: FilterHandler<TRow>;
+
+  /**
+   * Add filtering to the context menu (`ContextMenuPlugin`).
+   *
+   * - **Header menu → `Filters ▸`** opens the column's filter panel as a flyout — the
+   *   same panel as the header filter button, so it stays reachable when a column is
+   *   too narrow to show the button.
+   * - **Cell menu → `Filter ▸`** filters by the right-clicked cell's value:
+   *   *Show only "value"*, *Exclude "value"*, and clear actions when a filter is active.
+   *
+   * `true` enables both; pass an object to pick targets. Requires the context menu
+   * (`features: { contextMenu: true }`); a development warning is logged when it is missing.
+   *
+   * @default false
+   * @since 3.13.0
+   *
+   * @example
+   * ```typescript
+   * features: {
+   *   contextMenu: true,
+   *   filtering: { showInContextMenu: true },            // header + cells
+   *   // filtering: { showInContextMenu: { cells: true } }, // cells only
+   * }
+   * ```
+   */
+  showInContextMenu?: boolean | { header?: boolean; cells?: boolean };
 }
 
 /** Internal state managed by the filtering plugin */
@@ -979,7 +1025,10 @@ export interface FilterState {
 export interface FilterChangeDetail {
   /** Current active filters */
   filters: FilterModel[];
-  /** Number of rows after filtering */
+  /**
+   * Number of rows after filtering. With the Pivot plugin, filters on pivot output
+   * (generated) fields are applied to the aggregated rows later and are not reflected.
+   */
   filteredRowCount: number;
   /**
    * Inclusion map: field → selected (checked) values.

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nextFrame } from '../../../../test/helpers';
 import type { InternalGrid } from '../types';
 import { RenderPhase, RenderScheduler } from './render-scheduler';
 
@@ -67,6 +68,50 @@ describe('RenderScheduler', () => {
       expect(callOrder).toEqual(['afterRender']);
     });
 
+    describe('config-only column requests', () => {
+      it('checks reuse after merging and still processes columns', async () => {
+        let merged = false;
+        vi.mocked(grid._schedulerMergeConfig).mockImplementation(() => {
+          merged = true;
+          callOrder.push('mergeConfig');
+        });
+        scheduler.requestPhase(RenderPhase.COLUMNS, 'config', () => merged);
+        await scheduler.whenReady();
+        expect(callOrder).toEqual([
+          'mergeConfig',
+          'processColumns',
+          'updateTemplate',
+          'renderHeader',
+          'renderVirtualWindow',
+          'afterRender',
+        ]);
+      });
+
+      it.each([false, true])('preserves independent ROWS requests (first: %s)', async (first) => {
+        if (first) scheduler.requestPhase(RenderPhase.ROWS, 'rows');
+        scheduler.requestPhase(RenderPhase.COLUMNS, 'config', () => true);
+        if (!first) scheduler.requestPhase(RenderPhase.ROWS, 'rows');
+        await scheduler.whenReady();
+        expect(callOrder.indexOf('processRows')).toBeLessThan(callOrder.indexOf('processColumns'));
+        expect(grid._schedulerProcessRows).toHaveBeenCalledOnce();
+      });
+
+      it('rebuilds rows when any coalesced config check fails', async () => {
+        scheduler.requestPhase(RenderPhase.COLUMNS, 'config', () => false);
+        scheduler.requestPhase(RenderPhase.COLUMNS, 'config', () => true);
+        await scheduler.whenReady();
+        expect(grid._schedulerProcessRows).toHaveBeenCalledOnce();
+        expect(callOrder.indexOf('processRows')).toBeLessThan(callOrder.indexOf('processColumns'));
+      });
+
+      it('reuses rows when every coalesced config check passes', async () => {
+        scheduler.requestPhase(RenderPhase.COLUMNS, 'config', () => true);
+        scheduler.requestPhase(RenderPhase.COLUMNS, 'config', () => true);
+        await scheduler.whenReady();
+        expect(grid._schedulerProcessRows).not.toHaveBeenCalled();
+      });
+    });
+
     it('should execute VIRTUALIZATION phase', async () => {
       scheduler.requestPhase(RenderPhase.VIRTUALIZATION, 'test');
       await scheduler.whenReady();
@@ -124,10 +169,176 @@ describe('RenderScheduler', () => {
     });
   });
 
+  describe('COLUMNS requested by processRows hooks (#608)', () => {
+    /**
+     * Mimics `grid.ts#rebuildRowModel`: plugin hooks run inside `runRowHooks` and either call the plugin
+     * column API (`'columns'`) or trigger a generic request (e.g. a consumer listener); `data-change` fires after.
+     */
+    const processRowsRequesting = (fromHooks: 'columns' | RenderPhase | 0, afterHooks: RenderPhase | 0 = 0) => {
+      vi.mocked(grid._schedulerProcessRows).mockImplementationOnce(() => {
+        callOrder.push('processRows');
+        scheduler.runRowHooks(() => {
+          if (fromHooks === 'columns') scheduler.requestColumns();
+          else if (fromHooks) scheduler.requestPhase(fromHooks, 'listener-in-hook');
+        });
+        if (afterHooks) scheduler.requestPhase(afterHooks, 'data-change-listener');
+      });
+    };
+
+    it('escalates a ROWS flush to COLUMNS in the same frame', async () => {
+      processRowsRequesting('columns');
+      scheduler.requestPhase(RenderPhase.ROWS, 'test');
+      await scheduler.whenReady();
+
+      expect(callOrder).toEqual([
+        'processRows',
+        'mergeConfig',
+        'processColumns',
+        'updateTemplate',
+        'renderHeader',
+        'renderVirtualWindow',
+        'afterRender',
+      ]);
+      expect(scheduler.isPending).toBe(false);
+      await nextFrame();
+      expect(grid._schedulerProcessRows).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports the escalated phase in the render event', async () => {
+      const listener = vi.fn();
+      grid._hostElement.addEventListener('render', listener);
+      processRowsRequesting('columns');
+      scheduler.requestPhase(RenderPhase.ROWS, 'test');
+      await scheduler.whenReady();
+
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener.mock.calls[0][0].detail.phase).toBe(RenderPhase.COLUMNS);
+    });
+
+    it('serves the request inside a COLUMNS flush without a second pass', async () => {
+      processRowsRequesting('columns');
+      scheduler.requestPhase(RenderPhase.COLUMNS, 'test');
+      await scheduler.whenReady();
+      await nextFrame();
+
+      expect(grid._schedulerMergeConfig).toHaveBeenCalledTimes(1);
+      expect(grid._schedulerProcessColumns).toHaveBeenCalledTimes(1);
+      expect(scheduler.isPending).toBe(false);
+    });
+
+    it.each([
+      ['ROWS', RenderPhase.ROWS],
+      ['COLUMNS', RenderPhase.COLUMNS],
+      ['FULL', RenderPhase.FULL],
+    ])('a generic %s request made inside the hooks keeps its own flush', async (_name, phase) => {
+      processRowsRequesting(phase);
+      scheduler.requestPhase(RenderPhase.ROWS, 'test');
+      await scheduler.whenReady();
+
+      expect(grid._schedulerProcessColumns).not.toHaveBeenCalled();
+      expect(scheduler.pendingPhase).toBe(phase);
+      await nextFrame();
+      expect(grid._schedulerProcessRows).toHaveBeenCalledTimes(2);
+    });
+
+    it('a request made after the row hooks still gets its own flush', async () => {
+      processRowsRequesting('columns', RenderPhase.ROWS);
+      scheduler.requestPhase(RenderPhase.ROWS, 'test');
+      await scheduler.whenReady();
+
+      expect(grid._schedulerProcessColumns).toHaveBeenCalledTimes(1);
+      expect(scheduler.pendingPhase).toBe(RenderPhase.ROWS);
+      await nextFrame();
+      expect(grid._schedulerProcessRows).toHaveBeenCalledTimes(2);
+    });
+
+    it('requestColumns outside a flush takes the normal path', () => {
+      scheduler.runRowHooks(() => scheduler.requestColumns());
+      expect(scheduler.pendingPhase).toBe(RenderPhase.COLUMNS);
+    });
+  });
+
   describe('whenReady', () => {
     it('should return resolved promise when no render pending', async () => {
       const result = scheduler.whenReady();
       await expect(result).resolves.toBeUndefined();
+    });
+
+    describe('pending render completion', () => {
+      it('waits for the pending flush without changing mid-flush whenReady semantics', async () => {
+        let nextReady: Promise<void> | undefined;
+        vi.mocked(grid._schedulerAfterRender).mockImplementationOnce(() => {
+          scheduler.requestPhase(RenderPhase.FULL, 'next');
+          nextReady = scheduler.whenPendingReady();
+        });
+        scheduler.requestPhase(RenderPhase.STYLE, 'first');
+        const currentReady = scheduler.whenReady();
+        scheduler.flushPending();
+        await currentReady;
+
+        let nextResolved = false;
+        nextReady?.then(() => (nextResolved = true));
+        await Promise.resolve();
+        expect(nextResolved).toBe(false);
+        expect(scheduler.pendingPhase).toBe(RenderPhase.FULL);
+
+        scheduler.flushPending();
+        await nextReady;
+        expect(nextResolved).toBe(true);
+        expect(grid._schedulerMergeConfig).toHaveBeenCalledTimes(1);
+      });
+
+      it('resolves pending completion on cancellation', async () => {
+        scheduler.requestPhase(RenderPhase.STYLE, 'test');
+        const ready = scheduler.whenPendingReady();
+        expect(scheduler.whenPendingReady()).toBe(ready);
+        scheduler.cancel();
+        await expect(ready).resolves.toBeUndefined();
+      });
+
+      it('rejects pending completion when a render hook throws', async () => {
+        const error = new Error('render failed');
+        vi.mocked(grid._schedulerAfterRender).mockImplementationOnce(() => {
+          throw error;
+        });
+        scheduler.requestPhase(RenderPhase.STYLE, 'test');
+        const ready = scheduler.whenPendingReady();
+        const rejection = expect(ready).rejects.toBe(error);
+        expect(() => scheduler.flushPending()).toThrow(error);
+        scheduler.cancel();
+        await rejection;
+      });
+
+      it('keeps a later flush waiter separate when the current flush throws', async () => {
+        const error = new Error('render failed');
+        let nextReady: Promise<void> | undefined;
+        vi.mocked(grid._schedulerAfterRender).mockImplementationOnce(() => {
+          scheduler.requestPhase(RenderPhase.STYLE, 'next');
+          nextReady = scheduler.whenPendingReady();
+          throw error;
+        });
+        scheduler.requestPhase(RenderPhase.STYLE, 'first');
+        const rejection = expect(scheduler.whenPendingReady()).rejects.toBe(error);
+        expect(() => scheduler.flushPending()).toThrow(error);
+        await rejection;
+
+        let nextResolved = false;
+        nextReady?.then(() => (nextResolved = true));
+        await Promise.resolve();
+        expect(nextResolved).toBe(false);
+        scheduler.flushPending();
+        await nextReady;
+        expect(nextResolved).toBe(true);
+      });
+
+      it('resolves pending completion when the grid is disconnected', async () => {
+        Object.defineProperty(grid, '_schedulerIsConnected', { value: false });
+        scheduler.requestPhase(RenderPhase.STYLE, 'test');
+        const ready = scheduler.whenPendingReady();
+        scheduler.flushPending();
+        await expect(ready).resolves.toBeUndefined();
+        expect(grid._schedulerAfterRender).not.toHaveBeenCalled();
+      });
     });
 
     it('should return promise that resolves after render', async () => {
@@ -358,9 +569,7 @@ describe('RenderScheduler', () => {
 
     it('dispatches "render" AFTER plugin afterRender hooks run', async () => {
       const order: string[] = [];
-      (evtGrid._schedulerAfterRender as ReturnType<typeof vi.fn>).mockImplementation(() =>
-        order.push('afterRender'),
-      );
+      (evtGrid._schedulerAfterRender as ReturnType<typeof vi.fn>).mockImplementation(() => order.push('afterRender'));
       host.addEventListener('render', () => order.push('event:render'), { once: true });
       // Drop the recorder added in beforeEach so we don't double-count
       events.length = 0;

@@ -87,6 +87,8 @@ export const PLUGIN_ALIAS_COLLAPSE = 'TBW023' as const;
 export const PLUGIN_EVENT_ERROR = 'TBW024' as const;
 /** Conflicting config values found while merging alias-collapsed plugin instances. */
 export const PLUGIN_ALIAS_CONFIG_CONFLICT = 'TBW025' as const;
+/** A plugin contributed more than one top-level context-menu item (one slot per plugin). */
+export const CONTEXT_MENU_SLOT_OVERFLOW = 'TBW026' as const;
 
 // --- Feature registry (030–039) ---
 /** Feature was re-registered (overwritten). */
@@ -117,8 +119,10 @@ export const FORMAT_ERROR = 'TBW062' as const;
 export const VIEW_MOUNT_ERROR = 'TBW063' as const;
 /** External view event dispatch error. */
 export const VIEW_DISPATCH_ERROR = 'TBW064' as const;
+/** An async `sortHandler` rejected; the previous sort is kept. */
+export const SORT_HANDLER_ERROR = 'TBW065' as const;
 /** Interactive control renderer returned an invalid output or threw. */
-export const CONTROL_RENDER_ERROR = 'TBW065' as const;
+export const CONTROL_RENDER_ERROR = 'TBW066' as const;
 
 // --- Shell (070–079) ---
 /** Tool panel missing required id. */
@@ -195,6 +199,7 @@ export type DiagnosticCode =
   | typeof PLUGIN_ALIAS_COLLAPSE
   | typeof PLUGIN_EVENT_ERROR
   | typeof PLUGIN_ALIAS_CONFIG_CONFLICT
+  | typeof CONTEXT_MENU_SLOT_OVERFLOW
   | typeof FEATURE_REREGISTERED
   | typeof FEATURE_NOT_IMPORTED
   | typeof FEATURE_MISSING_DEP
@@ -207,6 +212,7 @@ export type DiagnosticCode =
   | typeof CONTROL_RENDER_ERROR
   | typeof VIEW_MOUNT_ERROR
   | typeof VIEW_DISPATCH_ERROR
+  | typeof SORT_HANDLER_ERROR
   | typeof TOOL_PANEL_MISSING_ATTR
   | typeof NO_TOOL_PANELS
   | typeof TOOL_PANEL_NOT_FOUND

@@ -31,7 +31,6 @@
  * @packageDocumentation
  */
 
-import type { DataGridElement } from '@toolbox-web/grid';
 import {
   FilteringPlugin,
   type BlankMode,
@@ -39,10 +38,10 @@ import {
   type FilterModel,
   type FilterPanelParams,
 } from '@toolbox-web/grid/plugins/filtering';
-import { createApp, inject, ref, type Ref, type VNode } from 'vue';
+import { createApp, type Ref, type VNode } from 'vue';
 import { registerFeature } from '../lib/feature-registry';
 import { renderToContainer } from '../lib/teleport-bridge';
-import { GRID_ELEMENT_KEY } from '../lib/use-grid';
+import { useGridTarget, warnNoGrid, type GridTarget } from '../lib/use-grid';
 import { useGridIsReady } from '../lib/use-grid-is-ready';
 import { registerFilterPanelTypeDefaultBridge } from '../lib/vue-grid-adapter';
 
@@ -100,13 +99,15 @@ registerFeature(
 // feature, not in the central adapter file. Without this import,
 // type-default filterPanelRenderer entries are dropped silently —
 // filtering itself also requires this feature import (same precondition).
-registerFilterPanelTypeDefaultBridge((rawRenderFn, _gridEl, { trackTeleportKey }) => {
+// The panel is attached to `document.body`, so the owning grid can't be found
+// from the DOM — it must come from `gridEl`.
+registerFilterPanelTypeDefaultBridge((rawRenderFn, gridEl, { trackTeleportKey }) => {
   const vueFn = rawRenderFn as (params: FilterPanelParams) => VNode;
   return (container: HTMLElement, params: FilterPanelParams) => {
     const wrapper = document.createElement('div');
     wrapper.style.display = 'contents';
 
-    const teleportKey = renderToContainer(wrapper, vueFn(params));
+    const teleportKey = renderToContainer(wrapper, vueFn(params), undefined, gridEl);
     trackTeleportKey(teleportKey);
     container.appendChild(wrapper);
   };
@@ -193,7 +194,8 @@ export interface FilteringMethods {
 /**
  * Composable for programmatic filter control.
  *
- * Must be used within a component that contains a TbwGrid with filtering enabled.
+ * Call it in the component that renders `<TbwGrid>` (with filtering enabled) or
+ * in any descendant of it.
  *
  * @example
  * ```vue
@@ -213,18 +215,25 @@ export interface FilteringMethods {
  *   <button @click="clearAllFilters">Clear Filters</button>
  * </template>
  * ```
- * @param selector - Optional CSS selector to target a specific grid element via
- *   DOM query instead of using Vue's provide/inject. Use when the component
- *   contains multiple grids, e.g. `'tbw-grid.primary'` or `'#my-grid'`.
+ * @param target - The grid to act on: a CSS selector, the `<TbwGrid>` template
+ *   ref, the return value of `useGrid()`, or the grid element (or a ref or
+ *   getter of one). When omitted, resolves the grid the calling component
+ *   renders or is nested in.
  */
-export function useGridFiltering(selector?: string): FilteringMethods {
-  const gridElement = selector ? ref(null) : inject(GRID_ELEMENT_KEY, ref(null));
-
-  const getGrid = (): DataGridElement | null =>
-    (selector ? document.querySelector(selector) : gridElement.value) as DataGridElement | null;
+export function useGridFiltering(target?: GridTarget): FilteringMethods {
+  const getGrid = useGridTarget(target);
 
   const getPlugin = (): FilteringPlugin | undefined => {
     return getGrid()?.getPluginByName('filtering');
+  };
+
+  const warnMissing = (): void => {
+    if (!getGrid()) return warnNoGrid('filtering', 'useGridFiltering');
+    console.warn(
+      `[tbw-grid:filtering] FilteringPlugin not found.\n\n` +
+        `  → Enable filtering on the grid:\n` +
+        `    <TbwGrid filtering />`,
+    );
   };
 
   const isReady = useGridIsReady(getGrid);
@@ -233,14 +242,7 @@ export function useGridFiltering(selector?: string): FilteringMethods {
     isReady,
     setFilter: (field: string, filter: Omit<FilterModel, 'field'> | null, options?: { silent?: boolean }) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:filtering] FilteringPlugin not found.\n\n` +
-            `  → Enable filtering on the grid:\n` +
-            `    <TbwGrid filtering />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.setFilter(field, filter, options);
     },
 
@@ -250,40 +252,19 @@ export function useGridFiltering(selector?: string): FilteringMethods {
 
     setFilterModel: (filters: FilterModel[], options?: { silent?: boolean }) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:filtering] FilteringPlugin not found.\n\n` +
-            `  → Enable filtering on the grid:\n` +
-            `    <TbwGrid filtering />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.setFilterModel(filters, options);
     },
 
     clearAllFilters: (options?: { silent?: boolean }) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:filtering] FilteringPlugin not found.\n\n` +
-            `  → Enable filtering on the grid:\n` +
-            `    <TbwGrid filtering />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.clearAllFilters(options);
     },
 
     clearFieldFilter: (field: string, options?: { silent?: boolean }) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:filtering] FilteringPlugin not found.\n\n` +
-            `  → Enable filtering on the grid:\n` +
-            `    <TbwGrid filtering />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.clearFieldFilter(field, options);
     },
 
@@ -299,14 +280,7 @@ export function useGridFiltering(selector?: string): FilteringMethods {
 
     toggleBlankFilter: (field: string, mode: BlankMode) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:filtering] FilteringPlugin not found.\n\n` +
-            `  → Enable filtering on the grid:\n` +
-            `    <TbwGrid filtering />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.toggleBlankFilter(field, mode);
     },
   };

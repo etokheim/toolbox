@@ -1,7 +1,7 @@
 /**
  * Tests for GridAdapter registration and lookup
  */
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, onUnmounted } from 'vue';
 
 // Side-effect imports: install detail / responsive / editing / filtering
@@ -16,6 +16,7 @@ import '../features/responsive';
 
 import { detailRegistry } from './detail-panel-registry';
 import { cardRegistry } from './responsive-card-registry';
+import { resetBridge, setTeleportManager } from './teleport-bridge';
 import {
   clearFieldRegistries,
   getColumnEditor,
@@ -354,6 +355,16 @@ describe('GridAdapter', () => {
         expect(result?.editorParams).toEqual(editorParams);
       });
 
+      it('carries non-renderer fields such as format through (#828)', () => {
+        const adapter = new GridAdapter();
+        const format = (v: unknown) => `USD ${v}`;
+        adapter.setTypeDefaults({
+          money: { format },
+        });
+
+        expect(adapter.getTypeDefault('money')?.format).toBe(format);
+      });
+
       it('should clear type defaults when set to null', () => {
         const adapter = new GridAdapter();
         adapter.setTypeDefaults({
@@ -363,6 +374,22 @@ describe('GridAdapter', () => {
 
         adapter.setTypeDefaults(null);
         expect(adapter.getTypeDefault('country')).toBeUndefined();
+      });
+
+      it('keeps a separate map per grid element (#957)', () => {
+        const adapter = new GridAdapter();
+        const [gridA, gridB, gridC] = [1, 2, 3].map(() => document.createElement('tbw-grid'));
+        const fallback = (v: unknown) => `FB ${v}`;
+        const formatA = (v: unknown) => `AAA ${v}`;
+        adapter.setTypeDefaults({ money: { format: fallback } });
+        adapter.setTypeDefaults({ money: { format: formatA } }, gridA);
+        adapter.setTypeDefaults({ money: { format: (v: unknown) => `BBB ${v}` } }, gridB);
+        adapter.setTypeDefaults(null, gridC);
+
+        expect(adapter.getTypeDefault('money', gridA)?.format).toBe(formatA);
+        expect(adapter.getTypeDefault('money', gridB)?.format?.(5, {})).toBe('BBB 5');
+        expect(adapter.getTypeDefault('money', gridC)).toBeUndefined();
+        expect(adapter.getTypeDefault('money', document.createElement('tbw-grid'))?.format).toBe(fallback);
       });
     });
   });
@@ -1650,6 +1677,32 @@ describe('GridAdapter', () => {
       const params = { column: { field: 'name' }, currentFilter: null };
       (result.typeDefaults!['custom'].filterPanelRenderer as (...args: unknown[]) => void)(container, params);
       expect(container.children.length).toBeGreaterThan(0);
+    });
+
+    // #832: the panel is attached to document.body, so only the explicit owner can route it.
+    it('should route a typeDefaults filterPanelRenderer to the owning grid when several grids are mounted', async () => {
+      const [grid1, grid2] = [document.createElement('tbw-grid'), document.createElement('tbw-grid')];
+      const managers = [grid1, grid2].map((grid) => {
+        document.body.appendChild(grid);
+        const tm = { renderTeleport: vi.fn(), removeTeleport: vi.fn(), clear: vi.fn() };
+        setTeleportManager(grid, tm);
+        return tm;
+      });
+      try {
+        const result = new GridAdapter().processConfig(
+          { typeDefaults: { custom: { filterPanelRenderer: () => h('div', 'panel') } } } as never,
+          grid2,
+        );
+        const panel = document.createElement('div');
+        document.body.appendChild(panel);
+        (result.typeDefaults!['custom'].filterPanelRenderer as (...args: unknown[]) => void)(panel, {});
+        await Promise.resolve();
+
+        expect(managers[0].renderTeleport).not.toHaveBeenCalled();
+        expect(managers[1].renderTeleport).toHaveBeenCalledTimes(1);
+      } finally {
+        resetBridge();
+      }
     });
 
     it('should produce working DOM from typeDefaults component editor via processGridConfig', () => {

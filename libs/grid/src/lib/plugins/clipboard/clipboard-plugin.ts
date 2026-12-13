@@ -18,6 +18,7 @@ import {
 } from '../../core/plugin/base-plugin';
 import type { ColumnConfig } from '../../core/types';
 import { readCellDisplayText } from '../shared/cell-text';
+import { dataFieldSelector } from '../shared/data-field-selector';
 import {
   formatDelimitedValue,
   formatValueAsText,
@@ -37,6 +38,15 @@ import {
   type PasteDetail,
   type PasteTarget,
 } from './types';
+
+let copySequence = 0;
+
+function createCopyId(): string {
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${(++copySequence).toString(36)}-${Math.random().toString(36).slice(2)}`
+  );
+}
 
 /**
  * Clipboard Plugin for tbw-grid
@@ -130,6 +140,7 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
   /** @internal */
   static override readonly dependencies: PluginDependency[] = [
     { name: 'selection', required: false, reason: 'Enables copy/paste of selected cells instead of entire grid' },
+    { name: 'serverSide', required: false, reason: 'Avoids local growth when a server data source owns row data' },
   ];
 
   /** @internal */
@@ -151,11 +162,11 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
   /**
    * Raw (structured) values for the last copy, so a same-grid paste round-trips
    * object cells losslessly instead of degrading to the copied display text.
-   * `text` is the exact clipboard text; a paste whose text matches restores
-   * `rawRows` (data rows only, aligned with the copied columns). Cleared on
-   * detach; a non-matching external paste simply ignores it.
+   * `copyId` identifies the HTML payload produced by this instance, allowing
+   * same-grid pastes to retain exact types such as Date. Text matches are used
+   * only when no valid structured payload is present. Cleared on detach.
    */
-  #internalClipboard: { text: string; rawRows: unknown[][]; fields: string[] } | null = null;
+  #internalClipboard: { text: string; rawRows: unknown[][]; fields: string[]; copyId: string } | null = null;
   // #endregion
 
   // #region Lifecycle
@@ -191,7 +202,7 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
 
   /** @internal */
   override onKeyDown(event: KeyboardEvent): boolean {
-    const isCopy = (event.ctrlKey || event.metaKey) && event.key === 'c';
+    const isCopy = (event.ctrlKey || event.metaKey) && !event.shiftKey && event.key?.toLowerCase() === 'c';
 
     if (isCopy) {
       // Prevent the browser's default copy action so it doesn't overwrite
@@ -222,15 +233,15 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
     // Range mode CLEARS `ranges` on plain keyboard navigation (arrow/Tab without
     // Shift), keeping the focused cell only as the selection `anchor`, and DOM
     // focus is NOT on a cell element after keyboard nav — so prefer the anchor
-    // (a visible-column index) and only fall back to the focused DOM cell for
-    // the mouse-focus / no-anchor edge. Without the anchor path, keyboard-nav
-    // copy silently no-ops.
+    // (a selection-space index, see #selectionColumns) and only fall back to the
+    // focused DOM cell for the mouse-focus / no-anchor edge. Without the anchor
+    // path, keyboard-nav copy silently no-ops.
     if (selection && selection.ranges.length === 0) {
       let row: number | undefined;
       let field: string | undefined;
       if (selection.anchor) {
         row = selection.anchor.row;
-        field = this.visibleColumns[selection.anchor.col]?.field;
+        field = this.#selectionColumns()[selection.anchor.col]?.field;
       } else {
         const focused = this.#getFocusedCellFromDOM(target);
         if (focused) {
@@ -263,6 +274,8 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
    * - No selection: paste starts at row 0, col 0
    */
   #handleNativePaste(event: ClipboardEvent): void {
+    if (!this.isOwnTarget(event)) return;
+
     // If the paste target is an editable form control or contenteditable element
     // (e.g. an active cell editor injected by EditingPlugin, a filter input, a
     // header search box), let the browser deliver the paste to that control
@@ -315,9 +328,8 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
     const isMultiCell =
       !!firstRange && (axis === 'range' || axis === 'row') && (selMinRow !== selMaxRow || selMinCol !== selMaxCol);
 
+    // Selection range indices are selection-space indices (see #selectionColumns)
     const bounds = isMultiCell ? { endRow: selMaxRow, endCol: selMaxCol } : null;
-    // Selection range indices are visible-column indices (from data-col)
-    const maxCol = bounds?.endCol ?? this.visibleColumns.length - 1;
 
     // Drop a copied header row so a round-trip paste writes only values into
     // cells (never the header label). Strips when this grid is configured to
@@ -336,23 +348,35 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
     // use the parsed text.
     let rawRows: unknown[][] | undefined;
     let sourceFields: string[] | undefined;
-    if (
+    const payload = parseClipboardHtmlPayload(event.clipboardData?.getData('text/html'));
+    if (payload) {
+      if (payload.rows.length === parsed.length) {
+        if (
+          this.#internalClipboard &&
+          payload.copyId === this.#internalClipboard.copyId &&
+          this.#internalClipboard.text === text &&
+          this.#internalClipboard.rawRows.length === parsed.length
+        ) {
+          rawRows = this.#internalClipboard.rawRows;
+          sourceFields = this.#internalClipboard.fields;
+        } else {
+          rawRows = payload.rows;
+          sourceFields = payload.fields;
+        }
+      }
+    } else if (
       this.#internalClipboard &&
       this.#internalClipboard.text === text &&
       this.#internalClipboard.rawRows.length === parsed.length
     ) {
+      // Text-only clipboard fallback cannot carry the copy identity.
       rawRows = this.#internalClipboard.rawRows;
       sourceFields = this.#internalClipboard.fields;
-    } else {
-      const payload = parseClipboardHtmlPayload(event.clipboardData?.getData('text/html'));
-      if (payload && payload.rows.length === parsed.length) {
-        rawRows = payload.rows;
-        sourceFields = payload.fields;
-      }
     }
 
     // Build target info
-    const column = this.visibleColumns[targetCol];
+    const columns = this.#selectionColumns();
+    const column = columns[targetCol];
     const target: PasteTarget | null = column ? { row: targetRow, col: targetCol, field: column.field, bounds } : null;
 
     // Fill-selection tiling only applies to a bounded (multi-cell) selection.
@@ -361,16 +385,15 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
     // Build field list for paste width (constrained by bounds if set). When
     // filling the selection, extend fields across the full selection width so
     // the source can be tiled to fill every selected column; otherwise cap at
-    // the clipboard's own width.
-    const fields: string[] = [];
+    // the clipboard's own width. Both walk the full visible list, so under column
+    // virtualization a paste neither stops at the rendered window's edge nor jumps
+    // into an always-rendered pinned column (#633).
+    const pasteColumns: readonly ColumnConfig[] = column
+      ? columns.slice(targetCol, bounds ? bounds.endCol + 1 : undefined)
+      : [];
     const pasteWidth = parsed[0]?.length ?? 0;
-    const fieldWidth = fillSelection ? maxCol - targetCol + 1 : pasteWidth;
-    for (let i = 0; i < fieldWidth && targetCol + i <= maxCol; i++) {
-      const col = this.visibleColumns[targetCol + i];
-      if (col) {
-        fields.push(col.field);
-      }
-    }
+    const fieldWidth = Math.min(fillSelection ? pasteColumns.length : pasteWidth, pasteColumns.length);
+    const fields = pasteColumns.slice(0, fieldWidth).map((c) => c.field);
 
     const detail: PasteDetail = { rows: parsed, text, target, fields, fillSelection, rawRows, sourceFields };
 
@@ -475,6 +498,14 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
   }
 
   /**
+   * The columns selection coordinates (`CellRange.col`, `anchor.col`) index: every visible column,
+   * never narrowed by column virtualization's rendered window (#633).
+   */
+  #selectionColumns(): ColumnConfig[] {
+    return this.columns.filter((c) => !c.hidden);
+  }
+
+  /**
    * Resolve columns and rows to include based on options and/or current selection.
    *
    * Priority for columns:
@@ -525,10 +556,12 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
       // Caller specified exact fields
       columns = resolveColumns(this.columns, options.columns);
     } else if (ranges.length && !isRowAxis) {
-      // Range/cell selection: restrict to selection column bounds
-      // Selection indices are visible-column indices (from data-col)
-      columns = resolveColumns(this.visibleColumns.slice(minCol, maxCol + 1));
-      colIndices = columns.map((col) => this.visibleColumns.indexOf(col));
+      // Range/cell selection: restrict to selection column bounds (selection-space indices)
+      const all = this.#selectionColumns();
+      const slice = all.slice(minCol, maxCol + 1);
+      const indexOf = new Map(slice.map((col, i) => [col, minCol + i]));
+      columns = resolveColumns(slice);
+      colIndices = columns.map((col) => indexOf.get(col) ?? -1);
     } else {
       // Row selection or no selection: all visible columns
       columns = resolveColumns(this.columns);
@@ -722,7 +755,7 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
     if (rowIndex === -1) return null;
 
     // Query the rendered cell by row index and field name
-    const cell = host.querySelector<HTMLElement>(`.cell[data-row="${rowIndex}"][data-field="${field}"]`);
+    const cell = host.querySelector<HTMLElement>(`.cell[data-row="${rowIndex}"]${dataFieldSelector(field)}`);
     if (!cell) return null;
 
     return readCellDisplayText(cell);
@@ -829,12 +862,13 @@ export class ClipboardPlugin extends BaseGridPlugin<ClipboardConfig> {
       ),
     );
     const fields = columns.map((col) => col.field);
+    const copyId = createCopyId();
     // Write BOTH text/plain (WYSIWYG for external targets) and text/html (a
     // table that also embeds the structured payload) so a same-app paste — even
     // cross-grid or cross-window — restores object cells losslessly.
-    await copyToClipboard(text, buildClipboardHtml(display.header, display.rows, { v: 1, fields, rows: rawRows }));
+    await copyToClipboard(text, buildClipboardHtml(display.header, display.rows, { v: 1, fields, rows: rawRows, copyId }));
     this.lastCopied = { text, timestamp: Date.now() };
-    this.#internalClipboard = { text, rawRows, fields };
+    this.#internalClipboard = { text, rawRows, fields, copyId };
     this.emit<CopyDetail>('copy', {
       text,
       rowCount: rows.length,

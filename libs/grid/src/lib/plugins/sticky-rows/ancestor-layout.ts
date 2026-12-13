@@ -8,7 +8,7 @@ export interface AncestorFrame {
   height: number;
 }
 
-/** @internal Uses generation-indexed eligible parents; mounts only capacity-selected ancestors. */
+/** @internal Uses generation-indexed eligible parents; frames leave only when their own subtree ends, never on viewport capacity. */
 export function layoutAncestors(
   index: AncestorIndex,
   sticky: readonly boolean[],
@@ -23,11 +23,6 @@ export function layoutAncestors(
   if (!index.rows.length || viewportHeight <= 0) return [];
   let frames: AncestorFrame[] = [];
   let height = 0;
-  const dataHeight = (stackHeight: number) => {
-    const offset = scrollTop + stackHeight;
-    const row = scopeAt?.(offset)?.surface ?? rowAt(offset);
-    return row >= 0 ? heightAt(row) : 0;
-  };
   const ancestorAt = (row: number) => (sticky[row] && index.subtreeEnds[row] > row + 1 ? row : index.parents[row]);
   const flowAncestor = (owner: number) => (owner < 0 ? -1 : ancestorAt(owner));
   const firstRow = rowAt(scrollTop);
@@ -40,10 +35,8 @@ export function layoutAncestors(
       : index.parents[firstRow];
   while (ancestor !== -1) {
     const rowHeight = heightAt(ancestor);
-    const nextHeight = height + rowHeight;
-    if (nextHeight + dataHeight(nextHeight) > viewportHeight) break;
     frames.push({ index: ancestor, top: 0, height: rowHeight });
-    height = nextHeight;
+    height += rowHeight;
     ancestor = index.parents[ancestor];
   }
   frames.reverse();
@@ -88,15 +81,9 @@ export function layoutAncestors(
     const rowHeight = heightAt(candidate);
     frames.push({ index: candidate, top: height, height: rowHeight });
     height += rowHeight;
-    let released = false;
-    while (frames.length && height + dataHeight(height) > viewportHeight) {
-      height -= frames[0].height;
-      frames.shift();
-      released = true;
-    }
     position();
     // A retired candidate restores the prior stack height, so retrying it would never progress.
-    if (released || frames[frames.length - 1]?.index !== candidate) break;
+    if (frames[frames.length - 1]?.index !== candidate) break;
   }
   return frames;
 }

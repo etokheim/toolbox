@@ -223,7 +223,7 @@ async function externalHeightFixture(inside = 0) {
   const owner = document.createElement('div');
   document.body.append(owner);
   const grid = document.createElement('tbw-grid') as DataGridElement<Row>;
-  let extent = 80 * 120;
+  let extent = 80 * 124;
   Object.defineProperties(owner, {
     clientHeight: { get: () => 320 },
     scrollHeight: { get: () => extent + 32 },
@@ -235,11 +235,13 @@ async function externalHeightFixture(inside = 0) {
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
     if (!this.classList.contains('data-grid-row')) return 32;
     const row = (this as RowElementInternal).__rowDataRef as Row;
+    // Consumer rowHeight never sees plugin-synthesized group rows; they keep the default height.
+    if (!('id' in row)) return 28;
     const height = grid.effectiveConfig.rowHeight;
     return typeof height === 'function' ? (height(row, 0) ?? 24) : (height ?? 24);
   });
   const comfortable = (row: Row) => row.height ?? 24;
-  const compact = (row: Row) => (row.height === 56 ? 32 : row.height === 40 ? 24 : 16);
+  const compact = (row: Row) => (row.height === 56 ? 32 : 24);
   grid.gridConfig = {
     columns: [{ field: 'id' }],
     getRowId: (row) => row.id,
@@ -275,17 +277,17 @@ async function externalHeightFixture(inside = 0) {
   vi.spyOn(grid._virtualization.viewportEl!, 'getBoundingClientRect').mockImplementation(
     () => new DOMRect(0, 32 - owner.scrollTop, 400, extent),
   );
-  owner.scrollTop = 3600 + inside;
+  owner.scrollTop = 3720 + inside;
   owner.scrollLeft = 41;
   grid.refreshVirtualWindow(true);
   expect(grid.rows[90].id).toBe('root-30');
-  expect(grid._virtualization.positionCache![90].offset).toBe(3600);
+  expect(grid._virtualization.positionCache![90].offset).toBe(3720);
   const replace = async () => {
     grid.gridConfig = { ...grid.gridConfig, rowHeight: compact };
-    await vi.waitFor(() => expect(grid._virtualization.positionCache![90].offset).toBe(2160));
+    await vi.waitFor(() => expect(grid._virtualization.positionCache![90].offset).toBe(2520));
   };
   const settle = () => {
-    extent = 80 * 72;
+    extent = 80 * 84;
     window.dispatchEvent(new Event('resize'));
   };
   return { grid, owner, replace, settle };
@@ -297,12 +299,12 @@ describe('external occurrence height anchoring', () => {
     async (inside) => {
       const { grid, owner, replace, settle } = await externalHeightFixture(inside);
       await replace();
-      expect(owner.scrollTop).toBe(3600 + inside);
+      expect(owner.scrollTop).toBe(3720 + inside);
       expect(getRowWindow(grid)!.elements.has(90)).toBe(true);
       settle();
-      await vi.waitFor(() => expect(owner.scrollTop).toBe(2160 + inside));
+      await vi.waitFor(() => expect(owner.scrollTop).toBe(2520 + inside));
       expect(owner.scrollLeft).toBe(41);
-      expect(getRowWindow(grid)!.viewport?.()?.scrollTop).toBe(2160 + inside);
+      expect(getRowWindow(grid)!.viewport?.()?.scrollTop).toBe(2520 + inside);
       expect(grid._bodyEl.style.transform).toBe(
         `translateY(${grid._virtualization.positionCache![grid._virtualization.start].offset}px)`,
       );
@@ -328,7 +330,7 @@ describe('external occurrence height anchoring', () => {
     await replace();
     grid.scrollToRow(150, { align: 'start' });
     const requested = owner.scrollTop;
-    expect(requested).not.toBe(2160);
+    expect(requested).not.toBe(2520);
     settle();
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     expect(owner.scrollTop).toBe(requested);
@@ -520,19 +522,6 @@ describe('live ancestor row ownership', () => {
     await vi.waitFor(() => expect(grid.querySelector('#action-root')).toBeNull());
     expect(button.isConnected).toBe(false);
     expect([...getRowWindow(grid)!.elements.values()].some((row) => row.contains(button))).toBe(false);
-  });
-
-  it('mounts only capacity-retained ancestors for a deep chain in a small viewport', async () => {
-    const { grid, scroll } = await fixture(80, 120);
-    scroll(32 + 120 * 24 + 16 + 240);
-    const state = grid._virtualization;
-    const retained = grid._bodyEl.querySelectorAll(':scope > .tbw-ancestor-retained');
-    expect(retained.length).toBeGreaterThan(0);
-    expect(retained.length).toBeLessThanOrEqual(7);
-    const rendered = grid._bodyEl.querySelectorAll(':scope > .data-grid-row');
-    expect(rendered.length).toBe(state.end - state.start + retained.length);
-    expect(grid.findRenderedRowElement(0)).toBeNull();
-    expect(grid.findRenderedRowElement(120)).not.toBeNull();
   });
 
   it('retires child scopes on collapse and reacquires them without stale slots on expansion', async () => {

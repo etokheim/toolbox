@@ -14,6 +14,7 @@ import {
 import { getRowIndexFromCell } from '../../core/internal/utils';
 import { getRowWindow } from '../../core/internal/row-window';
 import { tryResolveRowId } from '../../core/internal/row-identity';
+import { accessorCacheIdentity } from '../../core/internal/value-accessor';
 import { resolveConfiguredRowHeight } from '../../core/internal/virtualization';
 import {
   BaseGridPlugin,
@@ -153,11 +154,13 @@ export class MasterDetailPlugin<TRow = unknown> extends BaseGridPlugin<MasterDet
   };
 
   /**
-   * Optional dependency on ServerSide for async detail data.
-   * When loaded, MasterDetail can fetch detail data via `datasource:fetch-children`.
+   * Optional dependencies.
+   * - `serverSide`: when loaded, MasterDetail can fetch detail data via `datasource:fetch-children`.
+   * - `pivot`: answers `columns:is-replaced`, so the expander is left out of the pivot layout (#616).
    */
   static override readonly dependencies = [
     { name: 'serverSide', required: false, reason: 'Fetches detail data via datasource:fetch-children on expand' },
+    { name: 'pivot', required: false, reason: 'Queries columns:is-replaced to omit the expander while pivoting' },
   ];
 
   /** Typed internal grid accessor. */
@@ -714,7 +717,10 @@ export class MasterDetailPlugin<TRow = unknown> extends BaseGridPlugin<MasterDet
     // This supports React/Angular adapters which register renderers asynchronously via light DOM.
     // They must set showExpandColumn: true to get the column immediately, avoiding layout shift.
     const shouldAddExpander =
-      this.config.showExpandColumn === true || (this.config.showExpandColumn !== false && !!this.config.detailRenderer);
+      (this.config.showExpandColumn === true ||
+        (this.config.showExpandColumn !== false && !!this.config.detailRenderer)) &&
+      // A column-replacing plugin (Pivot) renders its own rows, where the expander would be empty (#616).
+      !this.queryBoolean('columns:is-replaced');
 
     if (!shouldAddExpander) {
       return removeUtilityColumn(columns, this);
@@ -871,7 +877,7 @@ export class MasterDetailPlugin<TRow = unknown> extends BaseGridPlugin<MasterDet
     }
     const column = context.column;
     // Config merging records the original width lazily; it is not a rendered option.
-    const optionKeys = (value: ColumnConfig) => Reflect.ownKeys(value).filter((key) => key !== '__originalWidth');
+    const optionKeys = (value: ColumnConfig) => Reflect.ownKeys(value).filter((key) => key !== '__originalWidth' && key !== accessorCacheIdentity);
     const options = optionKeys(column).map((key) => [key, Reflect.get(column, key)] as const);
     const meta = { ...column.meta };
     const comparable =
@@ -1051,7 +1057,7 @@ export class MasterDetailPlugin<TRow = unknown> extends BaseGridPlugin<MasterDet
     // depending on `[aria-expanded="true"]` (which lives on the toggle
     // button, not the row). MUST clear on the negative branch — the row
     // pool recycles elements as the virtual window slides.
-    const columnCount = this.columns.length;
+    const columnCount = this.visibleColumns.length;
     // Once per sync, not per row — this runs on every render and scroll frame.
     const serverSideActive = this.#hasExpandedRows() && this.queryBoolean('datasource:is-active');
     for (const [rowIndex, rowEl] of visibleRowMap) {

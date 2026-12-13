@@ -2,10 +2,11 @@ import type {
   CellRenderContext,
   ColumnEditorContext,
   ColumnType,
+  DataGridElement,
   HeaderCellContext,
   HeaderLabelContext,
 } from '@toolbox-web/grid';
-import { useCallback, useRef, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, type ReactNode } from 'react';
 import '../jsx.d.ts';
 import { serializeColumnOptions, type ColumnOptions } from './column-options';
 import {
@@ -14,6 +15,8 @@ import {
   registerColumnHeaderRenderer,
   registerColumnRenderer,
 } from './react-grid-adapter';
+
+const queuedColumnRefreshes = new WeakSet<Element>();
 
 /**
  * Props for the GridColumn component.
@@ -162,6 +165,8 @@ export function GridColumn<TRow = unknown, TValue = unknown>(props: GridColumnPr
     headerLabelRenderer,
   } = props;
 
+  const serializedOptions = options ? serializeColumnOptions(options) : undefined;
+
   // Store a direct reference to the DOM element for debugging
   const elementRef = useRef<HTMLElement | null>(null);
 
@@ -169,6 +174,13 @@ export function GridColumn<TRow = unknown, TValue = unknown>(props: GridColumnPr
   // This ensures registration happens before the grid parses light DOM columns
   const refCallback = useCallback(
     (element: HTMLElement | null) => {
+      if (!element && elementRef.current) {
+        const previous = elementRef.current;
+        const grid = previous.closest('tbw-grid, [data-tbw-grid]');
+        if (grid && 'requestAfterRender' in grid) {
+          (grid as DataGridElement).requestAfterRender();
+        }
+      }
       elementRef.current = element;
 
       if (!element) return;
@@ -191,9 +203,52 @@ export function GridColumn<TRow = unknown, TValue = unknown>(props: GridColumnPr
           headerLabelRenderer as (ctx: HeaderLabelContext<unknown>) => ReactNode,
         );
       }
+
     },
     [children, editor, headerRenderer, headerLabelRenderer],
   );
+
+  useLayoutEffect(() => {
+    const element = elementRef.current;
+    if (!element) return;
+    if (children)
+      registerColumnRenderer(element, children as (ctx: CellRenderContext<unknown, unknown>) => ReactNode);
+    if (editor)
+      registerColumnEditor(element, editor as (ctx: ColumnEditorContext<unknown, unknown>) => ReactNode);
+    if (headerRenderer)
+      registerColumnHeaderRenderer(element, headerRenderer as (ctx: HeaderCellContext<unknown>) => ReactNode);
+    if (headerLabelRenderer)
+      registerColumnHeaderLabelRenderer(
+        element,
+        headerLabelRenderer as (ctx: HeaderLabelContext<unknown>) => ReactNode,
+      );
+  }, [children, editor, headerRenderer, headerLabelRenderer]);
+
+  useLayoutEffect(() => {
+    const element = elementRef.current;
+    if (!element) return;
+    const grid = element.closest('tbw-grid, [data-tbw-grid]') as DataGridElement | null;
+    if (!grid || typeof grid.refreshColumns !== 'function') return;
+    if (queuedColumnRefreshes.has(grid)) return;
+    queuedColumnRefreshes.add(grid);
+    queueMicrotask(() => {
+      queuedColumnRefreshes.delete(grid);
+      grid.refreshColumns?.();
+    });
+  }, [
+    field,
+    header,
+    type,
+    editable,
+    sortable,
+    resizable,
+    width,
+    minWidth,
+    order,
+    hidden,
+    lockVisible,
+    serializedOptions,
+  ]);
 
   // Convert width to string if number
   const widthStr = typeof width === 'number' ? `${width}px` : width;
@@ -206,18 +261,21 @@ export function GridColumn<TRow = unknown, TValue = unknown>(props: GridColumnPr
 
   if (header !== undefined) attrs['header'] = header;
   if (type !== undefined) attrs['type'] = type;
-  if (editable !== undefined) attrs['editable'] = editable;
-  if (sortable !== undefined) attrs['sortable'] = sortable;
-  if (resizable !== undefined) attrs['resizable'] = resizable;
+  // React 19 removes a custom-element attribute whose value is `false`, which the
+  // grid reads as "inherit the default". Serialize so an explicit `false` reaches
+  // the element as `attr="false"`. `hidden` stays boolean: React sets it as the
+  // native `HTMLElement.hidden` property, where the string "false" is truthy.
+  if (editable !== undefined) attrs['editable'] = String(editable);
+  if (sortable !== undefined) attrs['sortable'] = String(sortable);
+  if (resizable !== undefined) attrs['resizable'] = String(resizable);
   if (widthStr !== undefined) attrs['width'] = widthStr;
   if (minWidth !== undefined) attrs['min-width'] = minWidth;
   if (order !== undefined) attrs['order'] = order;
   if (hidden !== undefined) attrs['hidden'] = hidden;
-  if (lockVisible !== undefined) attrs['lock-visible'] = lockVisible;
+  if (lockVisible !== undefined) attrs['lock-visible'] = String(lockVisible);
 
-  if (options) {
-    const serialized = serializeColumnOptions(options);
-    if (serialized !== undefined) attrs['options'] = serialized;
+  if (serializedOptions !== undefined) {
+    attrs['options'] = serializedOptions;
   }
 
   return <tbw-grid-column {...attrs} />;

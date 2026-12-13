@@ -1,3 +1,4 @@
+/* eslint-disable max-lines */
 /**
  * Filtering Plugin (Class-based)
  *
@@ -8,13 +9,24 @@
 
 import { announce, getA11yMessage } from '../../core/internal/aria';
 import { FORMAT_ERROR } from '../../core/internal/diagnostics';
+import { isOwnTarget } from '../../core/internal/utils';
 import { resolveCellValue } from '../../core/internal/value-accessor';
-import { BaseGridPlugin, type GridElement, type PluginManifest, type PluginQuery } from '../../core/plugin/base-plugin';
+import {
+  BaseGridPlugin,
+  type GridElement,
+  type PluginDependency,
+  type PluginManifest,
+  type PluginQuery,
+} from '../../core/plugin/base-plugin';
 import { isUtilityColumn } from '../../core/plugin/utility-column';
 import type { ColumnConfig, ColumnState } from '../../core/types';
-import type { ContextMenuParams, HeaderContextMenuItem } from '../context-menu/types';
+import type { ContextMenuParams, ContextMenuSubPanelContext, HeaderContextMenuItem } from '../context-menu/types';
+import { gridIconHTML } from '../shared/grid-icon';
+import { focusWasDropped, isFocused } from '../shared/focus-state';
+import type { RowMoveQuery } from '../shared/row-move';
 import {
   BLANK_FILTER_VALUE,
+  compileFilters,
   computeFilterCacheKey,
   filterRows,
   getUniqueValues,
@@ -22,10 +34,16 @@ import {
   normalizeValuesHandlerResult,
 } from './filter-model';
 import { renderDateFilterPanel } from './filter-panel-date';
+import { copyColumnStateFilterValue, sameFilterState } from './filter-state';
 import { renderDefaultFilterPanel, type FilterValueLabelSource } from './filter-panel-default';
+import { closeOnOutsidePress } from './filter-panel-dismiss';
 import { renderNumberFilterPanel } from './filter-panel-number';
+import { el } from './filter-panel-shared';
+import * as filterPanelA11y from './filter-panel-a11y';
 import styles from './filtering.css?inline';
 import filterPanelStyles from './FilteringPlugin.css?inline';
+import { clearFilterItems, quickFilterMenu, resolveQuickFilter } from './quick-filter';
+import { settleAsyncFilterHandler } from './async-filter-handler';
 import type { BlankMode, FilterChangeDetail, FilterConfig, FilterModel, FilterPanelParams } from './types';
 
 /** A data-source loading placeholder (e.g. ServerSide's `{ __loading: true, __index }`). */
@@ -126,6 +144,20 @@ const isLoadingRow = (row: Record<string, unknown>): boolean => row.__loading ==
  */
 export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
   /**
+   * `contextMenu` (optional, warn): only needed when `showInContextMenu` is set.
+   * @internal
+   */
+  static override readonly dependencies: PluginDependency[] = [
+    {
+      name: 'contextMenu',
+      required: false,
+      severity: 'warn',
+      when: (cfg) => !!(cfg as FilterConfig | undefined)?.showInContextMenu,
+      reason: 'FilteringPlugin adds filter actions to the context menu when showInContextMenu is enabled',
+    },
+  ];
+
+  /**
    * Plugin manifest - declares events emitted by this plugin.
    * @internal
    */
@@ -139,7 +171,16 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     queries: [
       {
         type: 'getContextMenuItems',
-        description: 'Contributes filter-related items to the header context menu',
+        description: 'Contributes the filtering slot to the header (and, with showInContextMenu, cell) context menu',
+      },
+      {
+        type: 'filter:get-predicate',
+        description:
+          'Compiles the active filters on generated fields selected by the context `(field) => boolean` into one row predicate',
+      },
+      {
+        type: 'rows:resolve-move',
+        description: 'Vetoes row reorders while an async `filterHandler` owns the displayed rows',
       },
     ],
   };
@@ -154,10 +195,9 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     return {
       debounceMs: 300,
       caseSensitive: false,
+      valuesMode: 'all',
     };
   }
-
-  // #region Helpers
 
   /**
    * Check if filtering is enabled at the grid level.
@@ -176,6 +216,15 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
   }
 
   /**
+   * Whether a row-model plugin generates `field` on its own rows (Pivot's label, value and total
+   * columns). Source rows never carry it, so filters on it are skipped in {@link processRows} and
+   * applied by that plugin through `filter:get-predicate` (#622).
+   */
+  private isGeneratedField(field: string): boolean {
+    return this.queryBoolean('rows:is-generated-field', field);
+  }
+
+  /**
    * Resolve the row set used to compute filter unique values.
    *
    * Default source is `sourceRows` (raw user input — `grid.#rows`). When a plugin
@@ -183,14 +232,51 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    * from `processRows`), `sourceRows` is empty and we fall back to the processed
    * `grid.rows` with placeholder rows excluded. This lets users filter by values
    * that have actually been loaded so far without having to wire a `valuesHandler`.
+   * A generated field reads the generating plugin's unfiltered rows instead.
    */
-  private getDataRows(): Record<string, unknown>[] {
+  private getDataRows(generated = false): Record<string, unknown>[] {
+    if (generated) {
+      return this.grid.query?.<Record<string, unknown>[]>('rows:generated-rows', null)?.[0] ?? [];
+    }
     const source = this.sourceRows as Record<string, unknown>[];
     if (source.length > 0) return source;
     const processed = this.rows as Record<string, unknown>[];
     if (processed.length === 0) return processed;
     // Skip placeholder rows (e.g. ServerSidePlugin's `{ __loading: true, __index }`).
     return processed.filter((r) => r != null && (r as { __loading?: unknown }).__loading !== true);
+  }
+
+  private getOtherActiveFilters(field: string): FilterModel[] {
+    return [...this.filters.values()].filter(
+      (filter) => filter.field !== field && !this.isGeneratedField(filter.field),
+    );
+  }
+
+  /**
+   * Resolve the source rows for a filter panel. Cascading mode excludes the
+   * panel field and applies every other active filter before extracting values.
+   */
+  private getPanelValueRows(field: string): Record<string, unknown>[] {
+    const dataSourceMode = this.grid.query?.<'server' | 'local'>('datasource:filter-mode', null)?.[0];
+    const preFilterRows =
+      this.config.valuesMode === 'cascading' && dataSourceMode === 'local' && this.lastInput?.rows.length
+        ? ([...this.lastInput.rows].filter(
+            (row) => row != null && (row as { __loading?: unknown }).__loading !== true,
+          ) as Record<string, unknown>[])
+        : null;
+    const rows = preFilterRows ?? this.getDataRows(this.isGeneratedField(field));
+    if (this.config.valuesMode !== 'cascading' || this.isGeneratedField(field)) return rows;
+
+    if (this.config.filterHandler || dataSourceMode === 'server') {
+      this.warn(
+        `valuesMode: 'cascading' cannot be derived locally for field '${field}' when filterHandler or ServerSide filterMode is 'server'; use valuesHandler with context.filters`,
+      );
+      return rows;
+    }
+
+    const others = this.getOtherActiveFilters(field);
+    if (!others.length) return rows;
+    return filterRows(rows, others, this.config.caseSensitive, this.getFilterValues());
   }
 
   /**
@@ -232,12 +318,13 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     return undefined;
   }
 
-  // #endregion
-
   // #region Internal State
   private filters: Map<string, FilterModel> = new Map();
+  /** Set by `applyColumnState()` when a restore changed `filters`; consumed by `onColumnStateOrderApplied()`. */
+  private columnStateFiltersChanged = false;
   private cachedResult: unknown[] | null = null;
   private cacheKey: string | null = null;
+  private filterHandlerRequest = 0;
   /**
    * Reference to the input rows used to compute {@link cachedResult}.
    * Upstream stages produce a new array when they reorder or reshape rows, but
@@ -247,13 +334,25 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    * reference (see `attach`).
    */
   private cachedInputRows: readonly unknown[] | null = null;
+  /**
+   * Last pipeline input to {@link processRows} and the `sourceRows` it came from; the `filter-change`
+   * row count (#856) is computed from it. A different `source` means `grid.rows` was replaced since.
+   */
+  private lastInput: { rows: readonly unknown[]; source: readonly unknown[] } | null = null;
   private openPanelField: string | null = null;
   private panelElement: HTMLElement | null = null;
-  private panelAnchorElement: HTMLElement | null = null; // For CSS anchor positioning cleanup
-  private panelButtonElement: HTMLElement | null = null; // Filter button that opened the panel
+  /** Element that owns the CSS/JS anchor name for the open header panel. */
+  private panelAnchorElement: HTMLElement | null = null;
+  /** Filter button that opened the panel. */
+  private panelButtonElement: HTMLElement | null = null;
+  private pendingFocusField: string | null = null;
+  private panelHeaderPanel = false;
+  private panelFlyoutClose: (() => void) | null = null;
   private searchText: Map<string, string> = new Map();
   private excludedValues: Map<string, Set<unknown>> = new Map();
   private panelAbortController: AbortController | null = null; // For panel-scoped listeners
+  private panelOutsideCleanup: (() => void) | null = null;
+  private closingFilterPanel = false;
   private globalStylesInjected = false;
 
   /**
@@ -264,6 +363,7 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    */
   private columnLookup: Map<string, ColumnConfig> | null = null;
   private columnLookupRef: readonly ColumnConfig[] | null = null;
+  // #endregion
 
   /**
    * O(1) column lookup by field name. Rebuilds the cache when the underlying
@@ -315,8 +415,14 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     }
 
     if (notInFields.length > 0) {
-      // Single pass through the resolved data rows for notIn fields only
-      const uniqueMap = getUniqueValuesBatch(this.getDataRows(), notInFields);
+      // Single pass per row set: source rows, and generated rows for generated fields (#622)
+      const source: typeof notInFields = [];
+      const generated: typeof notInFields = [];
+      for (const entry of notInFields) (this.isGeneratedField(entry.field) ? generated : source).push(entry);
+      const uniqueMap = new Map([
+        ...(source.length ? getUniqueValuesBatch(this.getDataRows(), source) : []),
+        ...(generated.length ? getUniqueValuesBatch(this.getDataRows(true), generated) : []),
+      ]);
       for (const { field } of notInFields) {
         const excluded = this.excludedValues.get(field);
         const unique = uniqueMap.get(field) ?? [];
@@ -347,20 +453,34 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    * Emit `filter-change` to consumers and plugins, then optionally request a
    * column-state save. `silent` skips the public DOM event but still notifies
    * plugins via the internal plugin-event bus so they stay in sync.
+   * Omit `filteredRowCount` on the local path: it is computed by an extra filter pass now (#856).
    */
-  private notifyFilterChange(filters: FilterModel[], filteredRowCount: number, silent: boolean | undefined): void {
+  private notifyFilterChange(filters: FilterModel[], silent: boolean | undefined, filteredRowCount?: number): void {
     if (silent) {
       this.emitPluginEvent('filter-change', { filters });
       return;
     }
     this.broadcast<FilterChangeDetail>('filter-change', {
       filters,
-      filteredRowCount,
+      filteredRowCount: filteredRowCount ?? this.localFilteredRowCount(),
       selected: this.computeSelected(),
     });
     if (this.config.trackColumnState) {
       this.grid.requestStateChange?.();
     }
+  }
+
+  /**
+   * Run the filter pass on the input of the last pipeline pass. When `grid.rows` was
+   * replaced since (its render is still queued), count the new source rows instead.
+   * The pass must not prime the cache: a same-tick `grid.columns` change (e.g. a new
+   * `filterValue`) would otherwise make the next render serve a stale result.
+   */
+  private localFilteredRowCount(): number {
+    const { lastInput, sourceRows, cachedResult, cacheKey, cachedInputRows } = this;
+    const count = this.processRows(lastInput?.source === sourceRows ? lastInput.rows : sourceRows).length;
+    Object.assign(this, { lastInput, cachedResult, cacheKey, cachedInputRows });
+    return count;
   }
 
   private syncExcludedValues(field: string, filter: FilterModel | null): void {
@@ -371,6 +491,10 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     } else if (filter.type === 'set' && filter.operator === 'in' && Array.isArray(filter.value)) {
       // For `in` filters we need the complement (excluded = allUnique - included)
       // so the filter panel can render correct checkbox states.
+      if (this.isGeneratedField(field)) {
+        this.excludedValues.delete(field);
+        return;
+      }
       // This requires data to be loaded. If no rows are available yet, defer —
       // the complement will be computed lazily when the panel opens.
       const sourceRows = this.getDataRows();
@@ -388,49 +512,42 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       this.excludedValues.delete(field);
     }
   }
-  // #endregion
-
   // #region Lifecycle
-
   /** @internal */
   override attach(grid: GridElement): void {
     super.attach(grid);
     this.injectGlobalStyles();
-    // A row mutated in place keeps the input array's identity, so the input-identity
-    // cache would keep showing a row that no longer matches. Forget only the input
-    // ref — the async `filterHandler` path still serves `cachedResult`. Covers edits
-    // (`cell-edit-committed`), rollbacks (`cell-edit-reverted`) and every
-    // `updateRow`/`updateRows` (core `cell-change`, incl. undo/redo's `'history'`).
     const forgetInput = () => {
       this.cachedInputRows = null;
     };
     this.on('cell-edit-committed', forgetInput);
     this.on('cell-edit-reverted', forgetInput);
-    this.gridElement?.addEventListener('cell-change', forgetInput, { signal: this.disconnectSignal });
+    this.gridElement?.addEventListener(
+      'cell-change',
+      (event) => {
+        if (!this.isOwnTarget(event)) return;
+        forgetInput();
+      },
+      { signal: this.disconnectSignal },
+    );
   }
 
   /** @internal */
   override detach(): void {
+    this.closeFilterPanel(false);
+    ++this.filterHandlerRequest;
+    if (!this.grid.loading) this.gridElement?.removeAttribute('aria-busy');
     super.detach();
     this.filters.clear();
     this.invalidateCache();
+    this.lastInput = null;
     this.columnLookup = null;
     this.columnLookupRef = null;
-    this.openPanelField = null;
-    if (this.panelElement) {
-      this.dismissTopLayer(this.panelElement);
-      this.panelElement.remove();
-      this.panelElement = null;
-    }
     this.searchText.clear();
     this.excludedValues.clear();
-    // Abort panel-scoped listeners (document click handler, etc.)
-    this.panelAbortController?.abort();
-    this.panelAbortController = null;
   }
   // #endregion
-
-  // #region Query Handlers
+  // #region Query System
 
   /**
    * Handle inter-plugin queries.
@@ -448,59 +565,180 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
 
     if (query.type === 'getContextMenuItems') {
       const params = query.context as ContextMenuParams;
-      if (!params.isHeader) return undefined;
-
       const column = params.column as ColumnConfig;
-      if (!column?.field) return undefined;
+      if (!column?.field || !this.isColumnFilterable(column)) return undefined;
+      const slot = !isUtilityColumn(column) && this.menuTarget(params.isHeader ? 'header' : 'cells');
+      if (!params.isHeader) return slot ? this.cellMenuItems(params, column) : undefined;
 
-      // Only contribute items if filtering is enabled for this column
-      if (!this.isFilteringEnabled()) return undefined;
-      if (!this.isColumnFilterable(column)) return undefined;
-
-      const items: HeaderContextMenuItem[] = [];
-      const fieldFiltered = this.isFieldFiltered(column.field);
-      const hasAnyFilter = this.filters.size > 0;
-
-      if (fieldFiltered) {
-        items.push({
-          id: 'filtering/clear-column-filter',
-          label: `Clear Filter`,
-          icon: '✕',
-          order: 20,
-          action: () => this.clearFieldFilter(column.field),
-        });
+      if (slot) {
+        return [
+          {
+            id: 'filtering/open-filter-panel',
+            label: this.t('filter.contextMenuLabel', 'Filters'),
+            icon: this.menuIcon(),
+            order: 20,
+            action: () => undefined,
+            subPanel: (container, ctx) => this.mountFlyoutPanel(column, container, ctx),
+          },
+        ] satisfies HeaderContextMenuItem[];
       }
 
-      if (hasAnyFilter) {
-        items.push({
-          id: 'filtering/clear-all-filters',
-          label: this.t('filter.clearAll', 'Clear All Filters'),
-          icon: '✕',
-          order: 21,
-          disabled: !hasAnyFilter,
-          action: () => this.clearAllFilters(),
-        });
+      const [clearColumn, clearAll] = this.clearMenuItems(column.field);
+      // One slot (#922): a lone applicable action renders inline, both share a flyout.
+      if (clearColumn && clearAll) {
+        return [
+          {
+            id: 'filtering/clear-filters',
+            label: this.t('filter.clearFilters', 'Clear Filters'),
+            icon: this.menuIcon('close'),
+            order: 20,
+            action: () => undefined,
+            subMenu: [clearColumn, clearAll],
+          },
+        ] satisfies HeaderContextMenuItem[];
       }
+      const lone = clearColumn ?? clearAll;
+      return lone ? [lone] : undefined;
+    }
 
-      return items.length > 0 ? items : undefined;
+    if (query.type === 'filter:get-predicate') {
+      return this.compileGeneratedFilters(query.context as (field: string) => boolean);
+    }
+    if (query.type === 'rows:resolve-move') {
+      // `processRows` serves the handler's cached result, so a manual reorder could not stick (#663).
+      const op = (query.context as RowMoveQuery).op;
+      return op === 'move' && this.config.filterHandler && this.filters.size ? false : undefined;
     }
     return undefined;
   }
+
+  /**
+   * Compile the active filters on generated fields that `select` accepts, for the plugin that
+   * generates those rows (Pivot filters its aggregated rows after building them, #622).
+   * `undefined` when none apply, or when an async `filterHandler` owns every filter.
+   */
+  private compileGeneratedFilters(
+    select: (field: string) => boolean,
+  ): ((row: Record<string, unknown>) => boolean) | undefined {
+    if (this.config.filterHandler || !this.filters.size) return undefined;
+    const filters = [...this.filters.values()].filter((f) => select(f.field) && this.isGeneratedField(f.field));
+    if (!filters.length) return undefined;
+    return compileFilters(filters, this.config.caseSensitive, this.getFilterValues());
+  }
+
+  /** Whether `showInContextMenu` enables the `header` or `cells` slot. */
+  private menuTarget(target: 'header' | 'cells'): boolean {
+    const option = this.config.showInContextMenu;
+    return option && typeof option === 'object' ? !!option[target] : !!option;
+  }
+
+  /** The applicable clear actions for `field` — see {@link clearFilterItems}. */
+  private clearMenuItems(field: string, clearColumnLabel?: string) {
+    const t = this.translate;
+    const clearColumn = () => this.clearFieldFilter(field);
+    const clearAll = () => this.clearAllFilters();
+    return clearFilterItems(
+      t,
+      this.filters.has(field),
+      this.filters.size,
+      clearColumn,
+      clearAll,
+      this.menuIcon('close'),
+      clearColumnLabel,
+    );
+  }
+
+  /**
+   * The cell slot: `Filter ▸` with quick filters on the right-clicked cell's value, followed by
+   * the applicable clear actions. The value is resolved like the panel's value list
+   * (`filterValue` → `valueAccessor` → field, then `format`), so both produce the same filter.
+   */
+  private cellMenuItems(params: ContextMenuParams, column: ColumnConfig): HeaderContextMenuItem[] | undefined {
+    const row = params.row as Record<string, unknown> | null;
+    if (params.rowIndex < 0 || !row || row.__isGroupRow === true || row.__loading === true) return undefined;
+
+    const field = column.field;
+    const quick = resolveQuickFilter(column, row, this.getFilterExtractor(column), (error) =>
+      this.warn(FORMAT_ERROR, `Format error in column '${field}' while labelling a filter value: ${error}`),
+    );
+    return quickFilterMenu(
+      this.translate,
+      quick,
+      (filter) => this.applyQuickFilter(field, filter),
+      (value) => this.excludeValue(field, value),
+      this.clearMenuItems(field, this.t('filter.clearColumn', 'Clear Column Filter')),
+      this.menuIcon(),
+    );
+  }
+
+  /**
+   * A menu slot's icon (#934, #938): the `gridConfig.icons.<key>` override, else the CSS default
+   * (`data-icon="<key>"`) — `filter` like the header button, `close` for the clear actions.
+   */
+  private menuIcon(key: 'filter' | 'close' = 'filter'): string {
+    return gridIconHTML(this.grid?.gridConfig?.icons, key);
+  }
+
+  /** Replace `field`'s filter, through the same path as the panel's Apply (incl. `filterHandler`). */
+  private applyQuickFilter(field: string, filter: Omit<FilterModel, 'field'>): void {
+    const model: FilterModel = { ...filter, field };
+    this.filters.set(field, model);
+    this.excludedValues.delete(field);
+    this.syncExcludedValues(field, model);
+    this.applyFiltersInternal();
+  }
+
+  /**
+   * Untick `value` in `field`'s set filter, editing the filter's own value list so selections
+   * outside the loaded rows survive: removed from an `in` list, added to a `notIn` list;
+   * any other filter is replaced by `notIn [value]`.
+   */
+  private excludeValue(field: string, value: unknown): void {
+    const current = this.filters.get(field);
+    const list = current?.type === 'set' && Array.isArray(current.value) ? current.value : [];
+    const op = current?.type === 'set' ? current.operator : undefined;
+    if (op === 'in') {
+      this.applyQuickFilter(field, {
+        ...current,
+        type: 'set',
+        operator: 'in',
+        value: list.filter((v) => ![value].includes(v ?? BLANK_FILTER_VALUE)), // SameValueZero, like the set predicate
+      });
+      return;
+    }
+    const excluded = op === 'notIn' ? list : [];
+    const next = excluded.includes(value) ? excluded : [...excluded, value];
+    this.applyQuickFilter(field, { ...(op === 'notIn' && current), type: 'set', operator: 'notIn', value: next });
+  }
+
+  /**
+   * Mount `column`'s filter panel into a context-menu flyout. Closing the panel (Apply,
+   * Clear, `closePanel()`) closes the menu; the returned cleanup — run by ContextMenu when
+   * the flyout closes — tears the panel down without closing the menu again.
+   */
+  private mountFlyoutPanel(column: ColumnConfig, container: HTMLElement, ctx: ContextMenuSubPanelContext): () => void {
+    const panel = this.openPanel(column.field, column, container, true);
+    // A renderer that applied/closed synchronously already tore the panel down: close the menu too.
+    if (this.panelElement !== panel) ctx.close();
+    else this.panelFlyoutClose = ctx.close;
+    return () => {
+      if (this.panelElement !== panel) return;
+      this.panelFlyoutClose = null;
+      this.closeFilterPanel();
+    };
+  }
+
   // #endregion
-
   // #region Hooks
-
   /** @internal */
   override processRows(rows: readonly unknown[]): unknown[] {
+    this.lastInput = { rows, source: this.sourceRows };
     if (!this.filters.size) return rows as unknown[];
     const filterList = [...this.filters.values()];
 
     // If using async filterHandler, processRows becomes a passthrough
     // Actual filtering happens in applyFiltersAsync and rows are set directly on grid
-    if (this.config.filterHandler) {
-      // Return cached result if available (set by async handler)
-      if (this.cachedResult) return this.cachedResult;
-      // Otherwise return rows as-is (filtering happens async)
+    if (this.config?.filterHandler) {
       return rows as unknown[];
     }
 
@@ -513,10 +751,14 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     if (dataSourceMode === 'server') return rows as unknown[];
     const keep = dataSourceMode === 'local' ? isLoadingRow : undefined;
 
+    // A generated field (e.g. Pivot's `k0|sales`) is absent from these source rows, so its filter
+    // would drop every row; the generating plugin applies it to its own rows instead (#622).
+    const sourceFilters = filterList.filter((f) => !this.isGeneratedField(f.field));
+
     // Check cache — also verify input rows haven't changed (e.g. due to sort).
     // Reference equality covers reorders/reshapes upstream; in-place mutations keep
     // the reference, so edit/revert/`cell-change` signals clear `cachedInputRows` (see attach).
-    const newCacheKey = computeFilterCacheKey(filterList);
+    const newCacheKey = computeFilterCacheKey(sourceFilters);
     const inputUnchanged = rows === this.cachedInputRows;
 
     if (this.cacheKey === newCacheKey && this.cachedResult && inputUnchanged) {
@@ -536,7 +778,7 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     // Filter rows synchronously (worker support can be added later)
     const result = filterRows(
       rows as Record<string, unknown>[],
-      filterList,
+      sourceFilters,
       this.config.caseSensitive,
       this.getFilterValues(),
       keep,
@@ -559,7 +801,8 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     const headerCells = gridEl.querySelectorAll('[part~="header-cell"]');
     headerCells.forEach((cell) => {
       const colIndex = cell.getAttribute('data-col');
-      if (colIndex === null) return;
+      // Own header cells only: a nested grid's cells share data-col indices (grid-pitfalls #13).
+      if (colIndex === null || !isOwnTarget(gridEl, cell)) return;
 
       // Use visibleColumns since data-col is the index within _visibleColumns
       const col = this.visibleColumns[parseInt(colIndex, 10)] as ColumnConfig;
@@ -581,7 +824,6 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
         const wasActive = filterBtn.classList.contains('active');
         filterBtn.classList.toggle('active', hasFilter);
         (cell as HTMLElement).classList.toggle('filtered', hasFilter);
-        // Update aria-description for screen readers
         if (hasFilter) {
           (cell as HTMLElement).setAttribute('aria-description', 'Filtered');
         } else {
@@ -591,14 +833,16 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
         if (wasActive !== hasFilter) {
           this.setIcon(filterBtn, hasFilter ? 'filterActive' : 'filter');
         }
+        this.keepPanelAnchor(field, filterBtn);
+        this.restorePendingTrigger(field, filterBtn);
         return;
       }
 
       // Create filter button
-      filterBtn = document.createElement('button');
+      filterBtn = el('button', 'tbw-filter-btn');
       filterBtn.type = 'button';
-      filterBtn.className = 'tbw-filter-btn';
       filterBtn.setAttribute('aria-label', `Filter ${col.header ?? field}`);
+      filterBtn.setAttribute('aria-expanded', 'false');
       // Use grid icons configuration
       this.setIcon(filterBtn, hasFilter ? 'filterActive' : 'filter');
 
@@ -621,12 +865,47 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       } else {
         cell.appendChild(filterBtn);
       }
+      this.keepPanelAnchor(field, filterBtn);
+      this.restorePendingTrigger(field, filterBtn);
     });
   }
+
   // #endregion
+  // #region Private Methods
+  /**
+   * Keep keyboard focus on a header trigger after its panel closed, across any number of header
+   * renders (core's header-focus restoration skips filter buttons). Stays armed while the same
+   * trigger owns focus, moves to a replacement only when focus was dropped, and is cancelled when
+   * focus went to another control or intentionally left a connected trigger (`cancelPendingFocus`).
+   */
+  private restorePendingTrigger(field: string, button: HTMLElement): void {
+    if (this.pendingFocusField !== field) return;
+    filterPanelA11y.setFilterPanelTriggerClosed(button);
+    if (isFocused(button)) button.classList.add('active');
+    else if (focusWasDropped(button))
+      filterPanelA11y.focusClosedFilterTrigger(button, () => this.cancelPendingFocus(field));
+    else this.pendingFocusField = null;
+  }
 
+  private cancelPendingFocus(field: string | null): void {
+    if (this.pendingFocusField === field) this.pendingFocusField = null;
+  }
+  /**
+   * Keep an open header panel anchored to its column's current filter button. A header re-render
+   * either resets the button's `.active` (which keeps it — the CSS anchor — visible) or rebuilds the
+   * button entirely; either way the panel would lose its anchor and float unpositioned (#952).
+   */
+  private keepPanelAnchor(field: string, filterBtn: HTMLElement): void {
+    const { panelElement: panel, panelButtonElement: current } = this;
+    if (!panel || !current || this.openPanelField !== field) return;
+    filterPanelA11y.setFilterPanelTriggerOpen(filterBtn, panel);
+    if (current === filterBtn) return;
+    this.panelAnchorElement?.style.removeProperty('anchor-name');
+    this.panelButtonElement = filterBtn;
+    this.panelAnchorElement = filterPanelA11y.positionFilterPanel(panel, filterBtn);
+  }
+  // #endregion
   // #region Public API
-
   /**
    * Set a filter on a specific field.
    * Pass null to remove the filter.
@@ -641,9 +920,6 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       this.filters.set(field, fullFilter);
       this.syncExcludedValues(field, fullFilter);
     }
-    this.invalidateCache();
-    // filteredRowCount = 0 here; processRows will produce the accurate count.
-    this.notifyFilterChange([...this.filters.values()], 0, options?.silent);
     if (!options?.silent) {
       const header = this.getColumnByField(field)?.header ?? field;
       announce(
@@ -653,6 +929,9 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
           : getA11yMessage(this.gridElement!, 'filterApplied', header),
       );
     }
+    if (this.config?.filterHandler) return this.applyFiltersInternal(options?.silent);
+    this.invalidateCache();
+    this.notifyFilterChange([...this.filters.values()], options?.silent);
     this.requestRender();
   }
 
@@ -688,8 +967,9 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       this.filters.set(filter.field, filter);
       this.syncExcludedValues(filter.field, filter);
     }
+    if (this.config?.filterHandler) return this.applyFiltersInternal(options?.silent);
     this.invalidateCache();
-    this.notifyFilterChange([...this.filters.values()], 0, options?.silent);
+    this.notifyFilterChange([...this.filters.values()], options?.silent);
     this.requestRender();
   }
 
@@ -733,7 +1013,7 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    * Get the count of filtered rows (from cache).
    */
   getFilteredRowCount(): number {
-    return this.cachedResult?.length ?? this.rows.length;
+    return this.config?.filterHandler ? this.sourceRows.length : (this.cachedResult?.length ?? this.rows.length);
   }
 
   /**
@@ -751,15 +1031,47 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    * to the processed `rows` with placeholder/loading rows excluded so users get
    * filter values for whatever has been loaded so far.
    *
-   * When a column has `filterValue`, individual extracted values are returned.
+   * When a column has `filterValue`, individual extracted values are returned;
+   * otherwise a `valueAccessor` column returns its accessor values.
    */
   getUniqueValues(field: string): unknown[] {
     const col = this.getColumnByField(field);
-    const getter = col?.filterValue;
-    return getUniqueValues(this.getDataRows(), field, getter);
+    // Same extractor precedence as filtering itself: filterValue → valueAccessor → field.
+    const getter = col ? this.getFilterExtractor(col) : undefined;
+    return getUniqueValues(this.getDataRows(this.isGeneratedField(field)), field, getter);
   }
 
-  // #region Stale Filter Detection (#166)
+  /**
+   * Get a fresh snapshot of the values currently available in a field's filter panel.
+   *
+   * In cascading mode, local values are derived after applying every active filter
+   * except the field's own filter. When configured, `valuesHandler` is used instead;
+   * its failures are propagated to the caller.
+   *
+   * Local cascading is unavailable with a custom `filterHandler` or ServerSide
+   * `filterMode: 'server'`; provide `valuesHandler` to derive values from other filters.
+   *
+   * Unlike {@link getUniqueValues}, this method reflects cascading panel values.
+   * Consumers can refresh their snapshot on `filter-change` and after updating grid data.
+   *
+   * @param field The column field whose filter-panel values to retrieve.
+   * @returns A promise that resolves to the current panel values.
+   * @throws If `field` does not match a configured column, or if `valuesHandler` rejects.
+   * @since 3.14.0
+   */
+  async getFilterPanelValues(field: string): Promise<unknown[]> {
+    const column = this.getColumnByField(field);
+    if (!column) {
+      throw new Error(`Cannot get filter panel values for unknown field '${field}'`);
+    }
+
+    if (this.config.valuesHandler) {
+      const entries = await this.config.valuesHandler(field, column, { filters: this.getOtherActiveFilters(field) });
+      return normalizeValuesHandlerResult(entries, !this.getFilterExtractor(column)).values;
+    }
+
+    return getUniqueValues(this.getPanelValueRows(field), field, this.getFilterExtractor(column));
+  }
 
   /**
    * Get set filters whose exclusion/inclusion list no longer matches any values
@@ -786,10 +1098,6 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     }
     return stale;
   }
-
-  // #endregion
-
-  // #region Blank Filter Toggle Helpers (#169)
 
   /**
    * Get the current blank mode for a field.
@@ -847,16 +1155,12 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     });
   }
 
-  // #endregion
-
-  // #endregion
-
-  // #region Private Methods
-
   /**
    * Copy CSS classes and data attributes from grid to filter panel.
    * This ensures theme classes (e.g., .eds-theme) cascade to the panel.
    */
+  // #endregion
+  // #region Private Methods
   private copyGridThemeContext(panel: HTMLElement): void {
     const gridEl = this.gridElement;
     if (!gridEl) return;
@@ -876,43 +1180,43 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
   }
 
   /**
-   * Inject global styles for filter panel (rendered in document.body)
+   * Inject global styles for filter panels rendered in light DOM.
    */
   private injectGlobalStyles(): void {
     if (this.globalStylesInjected) return;
-    if (document.getElementById('tbw-filter-panel-styles')) {
-      this.globalStylesInjected = true;
-      return;
-    }
+    this.globalStylesInjected = true;
     // Only inject if we have valid CSS text (Vite's ?inline import)
     // When importing from source without Vite, the import is a module object, not a string
-    if (typeof filterPanelStyles !== 'string' || !filterPanelStyles) {
-      this.globalStylesInjected = true;
-      return;
+    if (typeof filterPanelStyles === 'string' && filterPanelStyles) {
+      filterPanelA11y.ensureFilterPanelStyles(document, filterPanelStyles);
     }
-    const style = document.createElement('style');
-    style.id = 'tbw-filter-panel-styles';
-    style.textContent = filterPanelStyles;
-    document.head.appendChild(style);
-    this.globalStylesInjected = true;
   }
 
   /**
    * Toggle the filter panel for a field
    */
   private toggleFilterPanel(field: string, column: ColumnConfig, buttonEl: HTMLElement): void {
-    // Close if already open
-    if (this.openPanelField === field) {
+    // Close if already open (a context-menu flyout panel is replaced by the header one instead)
+    if (this.openPanelField === field && !this.panelFlyoutClose) {
       this.closeFilterPanel();
       return;
     }
+    this.openPanel(field, column, buttonEl);
+  }
 
-    // Close any existing panel
-    this.closeFilterPanel();
+  /**
+   * Open the filter panel for `field`, closing any open one. Both hosts share this builder,
+   * so the panel looks and behaves the same in each:
+   * - header button (`host` = the button): appended to the trigger's open shadow root,
+   *   or to `document.body` otherwise, anchored below the header and closed on outside press;
+   * - context-menu flyout (`host` = the flyout container, `inFlyout`): appended inline —
+   *   ContextMenu owns positioning and dismissal.
+   */
+  private openPanel(field: string, column: ColumnConfig, host: HTMLElement, inFlyout = false): HTMLElement {
+    this.closeFilterPanel(false);
+    this.panelHeaderPanel = !inFlyout;
 
-    // Create panel
-    const panel = document.createElement('div');
-    panel.className = 'tbw-filter-panel';
+    const panel = filterPanelA11y.createFilterPanel(inFlyout ? undefined : () => this.closeFilterPanel());
     // Copy theme classes from grid to panel for proper theming
     this.copyGridThemeContext(panel);
     // Add animation class if animations are enabled
@@ -921,42 +1225,124 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     }
     this.panelElement = panel;
     this.openPanelField = field;
-    // Keep the filter button visible while the panel is open
-    buttonEl.classList.add('active');
-    this.panelButtonElement = buttonEl;
 
-    // If using async valuesHandler, show loading state and fetch values
+    // If using async valuesHandler, show loading state while the values are fetched
     if (this.config.valuesHandler) {
+      if (!inFlyout) {
+        panel.tabIndex = -1;
+        panel.focus();
+      }
       panel.innerHTML = '<div class="tbw-filter-loading">Loading...</div>';
-      document.body.appendChild(panel);
-      this.promoteToTopLayer(panel);
-      this.positionPanel(panel, buttonEl);
-      this.setupPanelCloseHandler(panel, buttonEl);
+    }
 
-      this.config.valuesHandler(field, column).then((entries) => {
-        // Check if panel is still open for this field
-        if (this.openPanelField !== field || !this.panelElement) return;
-        panel.innerHTML = '';
-        const { values, labels } = normalizeValuesHandlerResult(entries, !this.getFilterExtractor(column));
-        this.renderPanelContent(field, column, panel, values, { labels });
-      });
-      return;
+    // Attach BEFORE rendering content so getListItemHeight() can read CSS variables from computed styles.
+    if (inFlyout) {
+      panel.classList.add('tbw-filter-panel-flyout');
+      host.appendChild(panel);
+    } else {
+      filterPanelA11y.setFilterPanelTriggerOpen(host, panel);
+      this.panelButtonElement = host;
+      filterPanelA11y.appendFilterPanel(host, panel, filterPanelStyles);
+      this.promoteToTopLayer(panel);
+      this.panelAnchorElement = filterPanelA11y.positionFilterPanel(panel, host);
+      const { signal } = (this.panelAbortController = new AbortController());
+      this.panelOutsideCleanup = closeOnOutsidePress(
+        panel,
+        () => this.panelButtonElement ?? host,
+        () => this.closeFilterPanel(false),
+        signal,
+      );
+    }
+
+    if (this.config.valuesHandler) {
+      if (!inFlyout) {
+        panel.tabIndex = -1;
+        panel.focus();
+      }
+      this.config
+        .valuesHandler(field, column, { filters: this.getOtherActiveFilters(field) })
+        .then((entries) => {
+          // Bail when this panel was closed (or replaced) meanwhile
+          if (this.panelElement !== panel) return;
+          panel.innerHTML = '';
+          const { values, labels } = normalizeValuesHandlerResult(entries, !this.getFilterExtractor(column));
+          const panelRoot = panel.getRootNode() as Document | ShadowRoot;
+          this.renderPanelContent(field, column, panel, values, { labels }, panelRoot.activeElement === panel);
+        })
+        .catch((error: unknown) => {
+          if (this.panelElement !== panel) return;
+          panel.innerHTML = '';
+          this.warn(
+            `valuesHandler failed for field '${field}': ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+      return panel;
     }
 
     // Sync path: get unique values from locally available rows (raw input or
     // plugin-managed processed rows when a plugin owns the data, e.g. ServerSide).
     // The first row per value lets the panel call `column.format(value, row)` with a real row.
     const rowsByValue = new Map<unknown, Record<string, unknown>>();
-    const uniqueValues = getUniqueValues(this.getDataRows(), field, this.getFilterExtractor(column), rowsByValue);
-
-    // Position and append to body BEFORE rendering content
-    // so getListItemHeight() can read CSS variables from computed styles.
-    document.body.appendChild(panel);
-    this.promoteToTopLayer(panel);
-    this.positionPanel(panel, buttonEl);
-
+    const uniqueValues = getUniqueValues(
+      this.getPanelValueRows(field),
+      field,
+      this.getFilterExtractor(column),
+      rowsByValue,
+    );
     this.renderPanelContent(field, column, panel, uniqueValues, { rows: rowsByValue });
-    this.setupPanelCloseHandler(panel, buttonEl);
+    return panel;
+  }
+
+  /**
+   * The panel's excluded-value set for `field`, created on first use. An `in` filter stores its
+   * complement against `uniqueValues`: generated values can change without a source-row change, and
+   * `valuesHandler` values are not the loaded rows, so those complements refresh on every panel
+   * open; other source-field complements initialize once.
+   */
+  private resolveCascadingExcludedValues(
+    currentFilter: FilterModel | undefined,
+    uniqueValues: unknown[],
+  ): Set<unknown> | null {
+    if (
+      this.config.valuesMode !== 'cascading' ||
+      (currentFilter?.operator !== 'in' && currentFilter?.operator !== 'notIn')
+    ) return null;
+    if (currentFilter.operator === 'in' && Array.isArray(currentFilter.value)) {
+      const included = new Set<unknown>(
+        currentFilter.value.map((value) => (value == null ? BLANK_FILTER_VALUE : value)),
+      );
+      const excluded = new Set(uniqueValues.filter((value) => !included.has(value)));
+      this.excludedValues.set(currentFilter.field, excluded);
+      return excluded;
+    }
+    if (currentFilter.operator === 'notIn' && Array.isArray(currentFilter.value)) {
+      const excluded = new Set(currentFilter.value);
+      const visibleExcluded = new Set(uniqueValues.filter((value) => excluded.has(value)));
+      this.excludedValues.set(currentFilter.field, excluded);
+      return visibleExcluded;
+    }
+    return null;
+  }
+
+  private resolveExcludedValues(field: string, uniqueValues: unknown[]): Set<unknown> {
+    const currentFilter = this.filters.get(field);
+    const cascadingExcluded = this.resolveCascadingExcludedValues(currentFilter, uniqueValues);
+    if (cascadingExcluded) return cascadingExcluded;
+    if (
+      currentFilter?.operator === 'in' &&
+      currentFilter.type === 'set' &&
+      Array.isArray(currentFilter.value) &&
+      (this.isGeneratedField(field) || !!this.config.valuesHandler || !this.excludedValues.has(field))
+    ) {
+      const included = new Set<unknown>(currentFilter.value.map((v) => (v == null ? BLANK_FILTER_VALUE : v)));
+      this.excludedValues.set(field, new Set(uniqueValues.filter((v) => !included.has(v))));
+    }
+    let excludedSet = this.excludedValues.get(field);
+    if (!excludedSet) {
+      excludedSet = new Set();
+      this.excludedValues.set(field, excludedSet);
+    }
+    return excludedSet;
   }
 
   /**
@@ -968,28 +1354,9 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     panel: HTMLElement,
     uniqueValues: unknown[],
     labelSource: Omit<FilterValueLabelSource, 'onFormatError'>,
+    moveFocus = true,
   ): void {
-    // For `in` filters, recompute excludedValues from current data if not yet populated.
-    // This handles the case where setFilterModel was called before rows were loaded.
-    const currentFilter = this.filters.get(field);
-    if (
-      currentFilter?.operator === 'in' &&
-      currentFilter.type === 'set' &&
-      Array.isArray(currentFilter.value) &&
-      !this.excludedValues.has(field)
-    ) {
-      const inValues = currentFilter.value as unknown[];
-      const included = new Set<unknown>(inValues.map((v) => (v == null ? BLANK_FILTER_VALUE : v)));
-      const excluded = new Set<unknown>(uniqueValues.filter((v) => !included.has(v)));
-      this.excludedValues.set(field, excluded);
-    }
-
-    // Get current excluded values or initialize empty
-    let excludedSet = this.excludedValues.get(field);
-    if (!excludedSet) {
-      excludedSet = new Set();
-      this.excludedValues.set(field, excludedSet);
-    }
+    const excludedSet = this.resolveExcludedValues(field, uniqueValues);
 
     // Get current search text
     const currentSearchText = this.searchText.get(field) ?? '';
@@ -1003,16 +1370,13 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       searchText: currentSearchText,
       currentFilter: this.filters.get(field),
       applySetFilter: (excluded: unknown[], valueTo?: unknown) => {
-        this.applySetFilter(field, excluded, valueTo);
-        this.closeFilterPanel();
+        this.closeAfterFilterChange(field, () => this.applySetFilter(field, excluded, valueTo, uniqueValues));
       },
       applyTextFilter: (operator, value, valueTo) => {
-        this.applyTextFilter(field, operator, value, valueTo);
-        this.closeFilterPanel();
+        this.closeAfterFilterChange(field, () => this.applyTextFilter(field, operator, value, valueTo));
       },
       clearFilter: () => {
-        this.clearFieldFilter(field);
-        this.closeFilterPanel();
+        this.closeAfterFilterChange(field, () => this.clearFieldFilter(field));
       },
       closePanel: () => this.closeFilterPanel(),
       t: this.translate,
@@ -1020,7 +1384,7 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
 
     // Use custom renderer or default
     // Custom renderer can return undefined to fall back to default panel for specific columns
-    // Resolution order: plugin config → typeDefaults → built-in
+    // Resolution order: plugin config → typeDefaults (gridConfig, then framework adapter) → built-in
     let usedCustomRenderer = false;
 
     // 1. Check plugin-level filterPanelRenderer
@@ -1030,11 +1394,15 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       usedCustomRenderer = panel.children.length > 0;
     }
 
-    // 2. Check typeDefaults for this column's type
+    // 2. Check typeDefaults for this column's type: gridConfig first, then the
+    //    framework adapter's app-level defaults (GridTypeProvider / provideGridTypeDefaults).
+    //    The header panel may live outside the grid element, so the adapter needs the owning grid explicitly.
     if (!usedCustomRenderer && column.type) {
-      const typeDefault = this.grid.effectiveConfig.typeDefaults?.[column.type];
-      if (typeDefault?.filterPanelRenderer) {
-        typeDefault.filterPanelRenderer(panel, params);
+      const filterPanelRenderer =
+        this.grid.effectiveConfig.typeDefaults?.[column.type]?.filterPanelRenderer ??
+        this.grid.__frameworkAdapter?.getTypeDefault?.(column.type, this.gridElement)?.filterPanelRenderer;
+      if (filterPanelRenderer) {
+        filterPanelRenderer(panel, params);
         usedCustomRenderer = panel.children.length > 0;
       }
     }
@@ -1064,42 +1432,14 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
         );
       }
     }
+    if (moveFocus && this.panelHeaderPanel && this.panelElement === panel) {
+      filterPanelA11y.focusFirstFilterPanelControl(panel);
+    }
   }
 
   /**
-   * Setup click-outside handler to close the panel
-   */
-  private setupPanelCloseHandler(panel: HTMLElement, buttonEl: HTMLElement): void {
-    // Create abort controller for panel-scoped listeners
-    // This allows cleanup when panel closes OR when grid disconnects
-    this.panelAbortController = new AbortController();
-    const { signal } = this.panelAbortController;
-
-    // Add global click handler to close on outside click
-    // Defer to next tick to avoid immediate close from the click that opened the panel.
-    // Capture `signal` eagerly so detach() → abort() works even if the timeout fires after
-    // panelAbortController has been nullified.
-    setTimeout(() => {
-      if (signal.aborted) return;
-      document.addEventListener(
-        'click',
-        (e: MouseEvent) => {
-          if (!panel.contains(e.target as Node) && e.target !== buttonEl) {
-            this.closeFilterPanel();
-          }
-        },
-        { signal },
-      );
-    }, 0);
-  }
-
-  /**
-   * Promote the (already-appended) panel into the top layer via the Popover
-   * API when available. Top-layer elements can resolve anchor-name from
-   * anywhere in the document (including inside dialog/overlay stacking
-   * contexts), fixing CSS anchor positioning when the grid is inside a CDK
-   * dialog. Uses `popover="manual"` so light-dismiss stays disabled and the
-   * plugin's own outside-click handler remains authoritative.
+   * Promote the (already-appended) panel into the top layer via the Popover API.
+   * Top-layer placement keeps the panel above dialog/overlay stacking contexts.
    */
   private promoteToTopLayer(panel: HTMLElement): void {
     if (typeof panel.showPopover !== 'function') return;
@@ -1122,137 +1462,124 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
     }
   }
 
-  /**
-   * Close the filter panel
-   */
-  private closeFilterPanel(): void {
+  /** Apply a panel mutation, then close and restore the filter trigger. */
+  private closeAfterFilterChange(field: string, change: () => void): void {
+    change();
+    this.closeFilterPanel();
+  }
+
+  /** Close the filter panel and optionally restore focus to the header trigger. */
+  private closeFilterPanel(restoreFocus = true): void {
+    if (this.closingFilterPanel) return;
+    this.closingFilterPanel = true;
+    if (!restoreFocus) this.pendingFocusField = null;
+    const flyoutClose = this.panelFlyoutClose;
+    this.panelFlyoutClose = null;
+    const field = this.openPanelField;
+    if (restoreFocus && this.panelHeaderPanel && field) this.pendingFocusField = field;
     const panel = this.panelElement;
     if (panel) {
       this.dismissTopLayer(panel);
+      this.grid.__frameworkAdapter?.unmount?.(panel);
       panel.remove();
-      this.panelElement = null;
     }
-    // Clean up anchor name from anchor element
     if (this.panelAnchorElement) {
-      (this.panelAnchorElement.style as any).anchorName = '';
-      this.panelAnchorElement = null;
+      this.panelAnchorElement.style.removeProperty('anchor-name');
     }
-    // Remove forced-active from the filter button (unless the column has an actual filter)
+    this.panelAnchorElement = null;
     if (this.panelButtonElement) {
-      const field = this.openPanelField;
-      if (!field || !this.filters.has(field)) {
-        this.panelButtonElement.classList.remove('active');
+      const button = this.panelButtonElement;
+      if (!field || !this.filters.has(field)) button.classList.remove('active');
+      filterPanelA11y.setFilterPanelTriggerClosed(button);
+      if (restoreFocus && this.panelHeaderPanel && button.isConnected) {
+        filterPanelA11y.focusClosedFilterTrigger(button, () => this.cancelPendingFocus(field));
       }
-      this.panelButtonElement = null;
     }
+    this.panelElement = null;
+    this.panelButtonElement = null;
     this.openPanelField = null;
-    // Abort panel-scoped listeners (document click handler)
+    this.panelOutsideCleanup?.();
+    this.panelOutsideCleanup = null;
     this.panelAbortController?.abort();
     this.panelAbortController = null;
-  }
-
-  /** Cache for CSS anchor positioning support check */
-  private static supportsAnchorPositioning: boolean | null = null;
-
-  /**
-   * Check if browser supports CSS Anchor Positioning
-   */
-  private static checkAnchorPositioningSupport(): boolean {
-    if (FilteringPlugin.supportsAnchorPositioning === null) {
-      FilteringPlugin.supportsAnchorPositioning = CSS.supports('anchor-name', '--test');
-    }
-    return FilteringPlugin.supportsAnchorPositioning;
-  }
-
-  /**
-   * Position the panel below the filter button
-   * Uses CSS Anchor Positioning if supported, falls back to JS positioning
-   */
-  private positionPanel(panel: HTMLElement, buttonEl: HTMLElement): void {
-    // Use the header row as the vertical anchor so the panel appears
-    // right below the full header, and align horizontally to the
-    // filter button's right edge.
-    const headerRow = buttonEl.closest('.header-row') as HTMLElement | null;
-    const anchorEl = headerRow ?? buttonEl;
-
-    // Set anchor name for CSS anchor positioning
-    (anchorEl.style as any).anchorName = '--tbw-filter-anchor';
-    this.panelAnchorElement = anchorEl; // Store for cleanup
-
-    // If CSS Anchor Positioning is supported, CSS handles positioning
-    // but we need to detect if it flipped above to adjust animation
-    if (FilteringPlugin.checkAnchorPositioningSupport()) {
-      // CSS `right: anchor(right)` needs the button as the inline anchor.
-      // Use the header row for the block axis via margin offset.
-      (anchorEl.style as any).anchorName = '';
-      (buttonEl.style as any).anchorName = '--tbw-filter-anchor';
-      this.panelAnchorElement = buttonEl;
-
-      // Offset: panel top should sit at the header row bottom, not the button bottom
-      const headerBottom = anchorEl.getBoundingClientRect().bottom;
-      const buttonBottom = buttonEl.getBoundingClientRect().bottom;
-      const offset = headerBottom - buttonBottom;
-      panel.style.marginTop = `${offset + 4}px`;
-
-      requestAnimationFrame(() => {
-        const panelRect = panel.getBoundingClientRect();
-        const anchorRect = buttonEl.getBoundingClientRect();
-        if (panelRect.top < anchorRect.top) {
-          panel.classList.add('tbw-filter-panel-above');
-        }
-      });
-      return;
-    }
-
-    // Fallback: JS-based positioning for older browsers
-    const headerRect = anchorEl.getBoundingClientRect();
-    const btnRect = buttonEl.getBoundingClientRect();
-
-    panel.style.position = 'fixed';
-    panel.style.top = `${headerRect.bottom + 4}px`;
-
-    // Right-align: panel right edge = button right edge
-    // We set left initially, then adjust after measuring panel width
-    panel.style.left = `${btnRect.right}px`;
-
-    requestAnimationFrame(() => {
-      const panelRect = panel.getBoundingClientRect();
-
-      // Right-align panel to button
-      panel.style.left = `${btnRect.right - panelRect.width}px`;
-
-      // Check horizontal overflow - flip to left-aligned if needed
-      const adjustedLeft = btnRect.right - panelRect.width;
-      if (adjustedLeft < 8) {
-        panel.style.left = `${btnRect.left}px`;
-      }
-
-      // Check vertical overflow - flip to above header row
-      if (panelRect.bottom > window.innerHeight - 8) {
-        panel.style.top = `${headerRect.top - panelRect.height - 4}px`;
-        panel.classList.add('tbw-filter-panel-above');
-      }
-    });
+    flyoutClose?.();
+    this.closingFilterPanel = false;
   }
 
   /**
    * Apply a set filter from the panel's excluded (unchecked) values.
    * Preserves the original operator: if the current filter uses `in`,
    * the included values are computed and stored as `in`; otherwise `notIn` is used.
+   * `uniqueValues` = the values the panel listed (e.g. from `valuesHandler`); defaults to the loaded rows'.
    */
-  private applySetFilter(field: string, excluded: unknown[], valueTo?: unknown): void {
-    // Store excluded values for panel checkbox state
-    this.excludedValues.set(field, new Set(excluded));
+  private mergeCascadingSetFilter(
+    currentFilter: FilterModel | undefined,
+    excluded: unknown[],
+    uniqueValues: unknown[],
+  ): { type: FilterModel['type']; operator: 'in' | 'notIn'; value: unknown[]; excluded: unknown[] } | null {
+    if (
+      this.config.valuesMode !== 'cascading' ||
+      (currentFilter?.operator !== 'in' && currentFilter?.operator !== 'notIn')
+    ) return null;
+    const visible = new Set(uniqueValues);
+    if (currentFilter.operator === 'in' && Array.isArray(currentFilter.value)) {
+      const prevIncluded = new Set<unknown>(
+        currentFilter.value.map((value) => (value == null ? BLANK_FILTER_VALUE : value)),
+      );
+      const panelExcluded = new Set(excluded);
+      const included = new Set<unknown>([
+        ...[...prevIncluded].filter((value) => !visible.has(value)),
+        ...[...visible].filter((value) => !panelExcluded.has(value)),
+      ]);
+      return {
+        type: currentFilter.type,
+        operator: 'in',
+        value: [...included],
+        excluded: [...visible].filter((value) => !included.has(value)),
+      };
+    }
+    if (currentFilter.operator === 'notIn' && Array.isArray(currentFilter.value)) {
+      const prevExcluded = new Set<unknown>(currentFilter.value);
+      const mergedExcluded = [
+        ...[...prevExcluded].filter((value) => !visible.has(value)),
+        ...excluded.filter((value) => visible.has(value)),
+      ];
+      return { type: currentFilter.type, operator: 'notIn', value: mergedExcluded, excluded: mergedExcluded };
+    }
+    return null;
+  }
 
-    if (excluded.length === 0) {
+  private applySetFilter(field: string, excluded: unknown[], valueTo?: unknown, uniqueValues?: unknown[]): void {
+    const currentFilter = this.filters.get(field);
+    const cascading = uniqueValues ? this.mergeCascadingSetFilter(currentFilter, excluded, uniqueValues) : null;
+    if (cascading) {
+      this.excludedValues.set(field, new Set(cascading.excluded));
+      if (cascading.operator === 'notIn' && cascading.value.length === 0) this.filters.delete(field);
+      else
+        this.filters.set(field, {
+          field,
+          type: cascading.type,
+          operator: cascading.operator,
+          value: cascading.value,
+          ...(valueTo !== undefined && { valueTo }),
+        });
+      this.applyFiltersInternal();
+      return;
+    }
+
+    const panelExcluded = excluded;
+
+    // Store excluded values for panel checkbox state
+    this.excludedValues.set(field, new Set(panelExcluded));
+
+    if (panelExcluded.length === 0) {
       // No exclusions = no filter
       this.filters.delete(field);
     } else {
       // Preserve the original operator through the panel round-trip
-      const currentFilter = this.filters.get(field);
       if (currentFilter?.operator === 'in') {
         // Convert excluded → included to maintain `in` semantics
-        const unique = this.getUniqueValues(field);
+        const unique = uniqueValues ?? this.getUniqueValues(field);
         const excludedSet = new Set(excluded);
         const included = unique.filter((v) => !excludedSet.has(v));
         this.filters.set(field, {
@@ -1268,7 +1595,7 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
           field,
           type: 'set',
           operator: 'notIn',
-          value: excluded,
+          value: panelExcluded,
           ...(valueTo !== undefined && { valueTo }),
         });
       }
@@ -1308,50 +1635,49 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
    */
   private applyFiltersInternal(silent?: boolean): void {
     this.invalidateCache();
-
     const filterList = [...this.filters.values()];
-
-    // If using async filterHandler, delegate to server
     if (this.config.filterHandler) {
+      const request = ++this.filterHandlerRequest;
+      const sourceRows = this.sourceRows;
       this.gridElement.setAttribute('aria-busy', 'true');
-
-      const result = this.config.filterHandler(filterList, this.sourceRows as unknown[]);
-
-      // Handle async or sync result
-      const handleResult = (rows: unknown[]) => {
-        this.gridElement.removeAttribute('aria-busy');
-        this.cachedResult = rows;
-
-        // Update grid rows directly for async filtering
-        this.grid.rows = rows;
-
-        this.notifyFilterChange(filterList, rows.length, silent);
-
-        // Trigger afterRender to update filter button active state
-        this.requestRender();
-      };
-
-      if (result && typeof (result as Promise<unknown[]>).then === 'function') {
-        (result as Promise<unknown[]>).then(handleResult);
-      } else {
-        handleResult(result as unknown[]);
-      }
+      settleAsyncFilterHandler(
+        () => this.config.filterHandler!(filterList, this.sourceRows as unknown[]),
+        () => request === this.filterHandlerRequest,
+        (rows) => {
+          if (sourceRows !== this.sourceRows) {
+            if (!this.grid.loading) this.gridElement.removeAttribute('aria-busy');
+            return;
+          }
+          if (!this.grid.loading) this.gridElement.removeAttribute('aria-busy');
+          this.grid.rows = rows;
+          this.notifyFilterChange(filterList, silent, rows.length);
+          this.requestRender();
+        },
+        (error) => {
+          if (sourceRows !== this.sourceRows) {
+            if (!this.grid.loading) this.gridElement.removeAttribute('aria-busy');
+            return;
+          }
+          if (!this.grid.loading) this.gridElement.removeAttribute('aria-busy');
+          this.warn(`filterHandler failed: ${error instanceof Error ? error.message : String(error)}`);
+          this.requestRender();
+        },
+      );
       return;
     }
 
     // Sync path: emit event and re-render (processRows will handle filtering)
-    this.notifyFilterChange(filterList, 0, silent);
+    this.notifyFilterChange(filterList, silent);
     this.requestRender();
   }
-  // #endregion
-
-  // #region Column State Hooks
 
   /**
    * Return filter state for a column if it has an active filter.
    * Only contributes state when `trackColumnState` is enabled.
    * @internal
    */
+  // #endregion
+  // #region Column State Hooks
   override getColumnState(field: string): Partial<ColumnState> | undefined {
     if (!this.config.trackColumnState) return undefined;
 
@@ -1362,8 +1688,8 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       filter: {
         type: filterModel.type,
         operator: filterModel.operator,
-        value: filterModel.value,
-        valueTo: filterModel.valueTo,
+        value: copyColumnStateFilterValue(filterModel.value),
+        valueTo: copyColumnStateFilterValue(filterModel.valueTo),
       },
     };
   }
@@ -1378,7 +1704,10 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
 
     // Only process if the column has filter state
     if (!state.filter) {
-      this.filters.delete(field);
+      if (this.filters.delete(field)) {
+        this.columnStateFiltersChanged = true;
+        this.invalidateCache();
+      }
       return;
     }
 
@@ -1387,13 +1716,31 @@ export class FilteringPlugin extends BaseGridPlugin<FilterConfig> {
       field,
       type: state.filter.type,
       operator: state.filter.operator as FilterModel['operator'],
-      value: state.filter.value,
-      valueTo: state.filter.valueTo,
+      value: copyColumnStateFilterValue(state.filter.value),
+      valueTo: copyColumnStateFilterValue(state.filter.valueTo),
     };
 
+    const previous = this.filters.get(field);
+    if (previous && sameFilterState(previous, filterModel)) return;
+
     this.filters.set(field, filterModel);
+    this.columnStateFiltersChanged = true;
     // Invalidate cache so filter is reapplied
     this.invalidateCache();
+  }
+
+  /**
+   * Notify plugins once per column-state restore that changed the filter model, so
+   * a server-side data source refetches with it (#647). Plugin bus only: a restore
+   * is not a user edit, so no public `filter-change` and no state-change request.
+   * @internal
+   */
+  override onColumnStateOrderApplied(): void {
+    if (!this.columnStateFiltersChanged) return;
+    this.columnStateFiltersChanged = false;
+    ++this.filterHandlerRequest;
+    if (!this.grid.loading) this.gridElement?.removeAttribute('aria-busy');
+    this.emitPluginEvent('filter-change', { filters: [...this.filters.values()], source: 'column-state' });
   }
   // #endregion
 }

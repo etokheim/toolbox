@@ -2206,12 +2206,133 @@ describe('GroupingRowsPlugin', () => {
       expect(result[0].__groupKey).toBe('Engineering');
       expect(result[1].__groupKey).toBe('Sales');
     });
+
+    it('keeps grouped-column sorting attached to its actual depth when an earlier depth is ambiguous', () => {
+      const plugin = new GroupingRowsPlugin({
+        groupOn: (row: any) => [row.region, row.dept],
+        defaultExpanded: true,
+      });
+      const rows = [
+        { id: 'A', region: 'A', dept: 'blue' },
+        { id: 'B', region: 'B', dept: 'red' },
+        { id: 'C', region: 'A', dept: 'red' },
+        { id: 'D', region: 'B', dept: 'blue' },
+      ];
+      const columns: ColumnConfig[] = [
+        { field: 'id', header: 'ID', sortable: true },
+        { field: 'region', header: 'Region', sortable: true },
+        { field: 'dept', header: 'Department', sortable: true },
+      ];
+      const grid = createMockGrid({ rows, columns });
+      plugin.attach(grid as any);
+      plugin.processRows(rows);
+
+      expect(plugin.handleQuery({ type: 'grouping:get-grouped-fields', context: null })).toEqual(['region', 'dept']);
+
+      plugin.onHeaderClick!({
+        colIndex: 2,
+        field: 'dept',
+        column: columns[2],
+        headerEl: document.createElement('div'),
+        originalEvent: new MouseEvent('click'),
+      });
+
+      const result = plugin.processRows(rows);
+      const groupKeys = result.filter((row) => row.__isGroupRow).map((row) => row.__groupKey);
+      expect(groupKeys).toEqual(['A', 'A||red', 'A||blue', 'B', 'B||red', 'B||blue']);
+    });
+
+    it('keeps a later grouped column at its depth when an earlier field stays ambiguous', () => {
+      const plugin = new GroupingRowsPlugin({
+        groupOn: (row: any) => [row.region, row.dept],
+        defaultExpanded: true,
+      });
+      const rows = [
+        { id: 'A', region: 'A', dept: 'blue' },
+        { id: 'A', region: 'A', dept: 'red' },
+        { id: 'B', region: 'B', dept: 'blue' },
+        { id: 'B', region: 'B', dept: 'red' },
+      ];
+      const columns: ColumnConfig[] = [
+        { field: 'id', header: 'ID', sortable: true },
+        { field: 'region', header: 'Region', sortable: true },
+        { field: 'dept', header: 'Department', sortable: true },
+      ];
+      const grid = createMockGrid({ rows, columns });
+      plugin.attach(grid as any);
+      plugin.processRows(rows);
+
+      expect(plugin.handleQuery({ type: 'grouping:get-grouped-fields', context: null })).toEqual(['dept']);
+
+      plugin.onHeaderClick!({
+        colIndex: 2,
+        field: 'dept',
+        column: columns[2],
+        headerEl: document.createElement('div'),
+        originalEvent: new MouseEvent('click'),
+      });
+
+      const result = plugin.processRows(rows);
+      const groupKeys = result.filter((row) => row.__isGroupRow).map((row) => row.__groupKey);
+      expect(groupKeys).toEqual(['A', 'A||red', 'A||blue', 'B', 'B||red', 'B||blue']);
+    });
   });
 
   describe('manifest hookPriority', () => {
     it('should declare onHeaderClick priority lower than default', () => {
       const manifest = GroupingRowsPlugin.manifest;
       expect(manifest?.hookPriority?.onHeaderClick).toBe(-1);
+    });
+  });
+
+  describe('renderRow adapter teardown (#813)', () => {
+    const groupRow = {
+      __isGroupRow: true,
+      __groupKey: 'Engineering',
+      __groupValue: 'Engineering',
+      __groupDepth: 0,
+      __groupRows: [],
+      __groupExpanded: false,
+    };
+
+    function setup(config: ConstructorParameters<typeof GroupingRowsPlugin>[0] = {}) {
+      const plugin = new GroupingRowsPlugin(config);
+      const grid = createMockGrid({ columns: [{ field: 'name' }] });
+      const adapter = { releaseCell: vi.fn(), unmount: vi.fn() };
+      Object.assign(grid, { __frameworkAdapter: adapter, _visibleColumns: [{ field: 'name' }] });
+      plugin.attach(grid);
+      // A recycled pooled data row whose cell holds adapter-rendered content.
+      const rowEl = document.createElement('div');
+      const cell = rowEl.appendChild(document.createElement('div'));
+      cell.className = 'cell';
+      cell.appendChild(document.createElement('span'));
+      return { plugin, adapter, rowEl, cell };
+    }
+
+    it('releases data-row cell views before rendering a default group row', () => {
+      const { plugin, adapter, rowEl, cell } = setup();
+      expect(plugin.renderRow(groupRow, rowEl, 0)).toBe(true);
+      expect(adapter.releaseCell).toHaveBeenCalledWith(cell);
+      expect(rowEl.contains(cell)).toBe(false);
+    });
+
+    it('releases data-row cell views before a string groupRowRenderer result', () => {
+      const { plugin, adapter, rowEl, cell } = setup({ groupRowRenderer: () => '<b>Group</b>' });
+      plugin.renderRow(groupRow, rowEl, 0);
+      expect(adapter.releaseCell).toHaveBeenCalledWith(cell);
+    });
+
+    it('keeps a groupRowRenderer host that is already mounted in the row', () => {
+      const host = document.createElement('div');
+      const { plugin, adapter, rowEl } = setup({ groupRowRenderer: () => host });
+      plugin.renderRow(groupRow, rowEl, 0);
+      adapter.releaseCell.mockClear();
+      adapter.unmount.mockClear();
+
+      plugin.renderRow(groupRow, rowEl, 0);
+      expect(adapter.releaseCell).not.toHaveBeenCalled();
+      expect(adapter.unmount).not.toHaveBeenCalled();
+      expect(rowEl.firstElementChild).toBe(host);
     });
   });
 });

@@ -19,7 +19,7 @@ import { resolveFeatures } from './internal/feature-hook';
 import { FocusManager, setupFocusTracking } from './internal/focus-manager';
 import { renderHeader } from './internal/header';
 import { cancelIdle, scheduleIdle } from './internal/idle-scheduler';
-import { ensureCellVisible } from './internal/keyboard';
+import { dispatchCellActivate, ensureCellVisible } from './internal/keyboard';
 import {
   createLoadingOverlay,
   hideLoadingOverlay,
@@ -32,14 +32,24 @@ import { createResizeController } from './internal/resize';
 import { animateRow, animateRowById, animateRows } from './internal/row-animation';
 import { resolveRowIdOrThrow, RowManager, tryResolveRowId } from './internal/row-manager';
 import { releasePooledRow } from './internal/row-teardown';
-import { invalidateCellCache, renderVisibleRows } from './internal/rows';
+import { invalidateCellCache, renderVisibleRows, syncHeaderRowCount } from './internal/rows';
 import { getRowWindow } from './internal/row-window';
-import { applySort, isExternalSort, reapplyCoreSort, toggleSort } from './internal/sorting';
+import {
+  applySort,
+  canSeedInitialSort,
+  cancelPendingSort,
+  clearSort,
+  isExternalSort,
+  reapplyCoreSort,
+  restoreSort,
+  toggleSort,
+} from './internal/sorting';
 import { addPluginStyles, injectStyles } from './internal/style-injector';
 import { getActiveGridTag, GRID_TAG_NAME, setActiveGridTag } from './internal/tag-registry';
 import {
   cancelMomentum,
   createTouchScrollState,
+  resetTouchState,
   setupTouchScrollListeners,
   setupWheelScrollListeners,
   type TouchScrollState,
@@ -49,11 +59,12 @@ import {
   validatePluginIncompatibilities,
   validatePluginProperties,
 } from './internal/validate-config';
-import { readCellField } from './internal/value-accessor';
+import { accessorCacheRevision } from './internal/value-accessor';
+import { indexOfColumn } from './internal/utils';
 import { computeRowsTranslateY } from './internal/virtualization';
 import { VirtualizationManager } from './internal/virtualization-manager';
-import type { AfterCellRenderContext, AfterRowRenderContext, CellMouseEvent, ScrollEvent } from './plugin';
-import type { BaseGridPlugin, CellClickEvent, HeaderClickEvent, RowClickEvent } from './plugin/base-plugin';
+import type { ScrollEvent } from './plugin';
+import type { BaseGridPlugin, HeaderClickEvent, RowClickEvent } from './plugin/base-plugin';
 import { PluginManager } from './plugin/plugin-manager';
 import { getUtilityColumnOwner, removeOrphanedUtilityColumns } from './plugin/utility-column';
 import { gridStyles as styles } from './styles';
@@ -82,6 +93,38 @@ import type {
   UpdateSource,
   VirtualState,
 } from './types';
+
+// Config/column keys that never feed the row model (#710): `columns` is snapshotted per base
+// column; plugins decorate `renderer`/`viewRenderer` and autosizing writes `width` onto the base columns.
+// `shell` is chrome, re-cloned on every merge. Everything else stays compared (plugin-augmented
+// keys may feed `processRows`).
+const PRESENTATION_KEY = /^(__|(columns|renderer|viewRenderer|width|shell)$)/;
+const NESTED = Symbol();
+
+/**
+ * Push `name, value` pairs for the row-model key, flattening plain objects/arrays (bracketed by
+ * `NESTED`) so content — not container identity — is compared. A container already expanded in
+ * this capture (shared or cyclic) pushes only its identity: its content is in the key once, so
+ * in-place edits still count, and fan-out cycles stay linear. Past the depth cap a plain
+ * container pushes `NaN` (never equal), forcing a conservative rebuild.
+ */
+function pushRowModelEntries(key: unknown[], source: object, seen: Set<unknown>, depth = 0): void {
+  for (const name in source) {
+    if (!depth && PRESENTATION_KEY.test(name)) continue;
+    const value = (source as Record<string, unknown>)[name];
+    const proto = value && typeof value === 'object' ? Object.getPrototypeOf(value) : 0;
+    if ((proto !== Object.prototype && proto !== Array.prototype && proto !== null) || seen.has(value))
+      key.push(name, value);
+    else if (depth > 7) key.push(name, NaN);
+    else {
+      seen.add(value);
+      // The prototype + length distinguish `{}` from `[]` and sparse arrays of different lengths.
+      key.push(name, NESTED, proto, (value as unknown[]).length);
+      pushRowModelEntries(key, value as object, seen, depth + 1);
+      key.push(NESTED);
+    }
+  }
+}
 
 /**
  * High-performance data grid web component.
@@ -147,7 +190,75 @@ import type {
 // Injected by Vite at build time from package.json
 declare const __GRID_VERSION__: string;
 
+// Typed listener overloads live on a merged interface: as class overrides they shipped a
+// runtime method that only forwarded to `super`. Safe merge: the interface declares only
+// overloads of methods HTMLElement already implements. `T = any` mirrors the class (required).
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging, @typescript-eslint/no-explicit-any
+export interface DataGridElement<T = any> {
+  /**
+   * Add a typed event listener for grid events.
+   *
+   * These overloads provide type-safe event handling for DataGrid-specific events.
+   * The event detail is automatically typed based on the event name.
+   *
+   * **Prefer {@link on | grid.on()}** for most use cases — it auto-unwraps the
+   * detail payload and returns an unsubscribe function for easy cleanup.
+   *
+   * Use `addEventListener` when you need standard DOM options like `once`,
+   * `capture`, `passive`, or `signal` (AbortController).
+   *
+   * @example
+   * ```typescript
+   * // Recommended: use grid.on() instead
+   * const off = grid.on('cell-click', (detail) => {
+   *   console.log(detail.field, detail.value);
+   * });
+   *
+   * // addEventListener is useful when you need DOM listener options
+   * grid.addEventListener('cell-click', (e) => {
+   *   console.log(e.detail.field, e.detail.value);
+   * }, { once: true });
+   *
+   * // Or with AbortController for batch cleanup
+   * const controller = new AbortController();
+   * grid.addEventListener('sort-change', (e) => {
+   *   fetchData({ sortBy: e.detail.field });
+   * }, { signal: controller.signal });
+   * controller.abort(); // removes all listeners tied to this signal
+   * ```
+   *
+   * @category Events
+   */
+  addEventListener<K extends keyof DataGridEventMap<T>>(
+    type: K,
+    listener: (this: DataGridElement<T>, ev: CustomEvent<DataGridEventMap<T>[K]>) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  addEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+
+  /**
+   * Remove a typed event listener for grid events.
+   *
+   * @category Events
+   */
+  removeEventListener<K extends keyof DataGridEventMap<T>>(
+    type: K,
+    listener: (this: DataGridElement<T>, ev: CustomEvent<DataGridEventMap<T>[K]>) => void,
+    options?: boolean | EventListenerOptions,
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ): void;
+}
+
 /** @since 0.1.1 */
+// eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging -- typed listener overloads, see above
 export class DataGridElement<T = any> extends HTMLElement implements InternalGrid<T> {
   // TODO: Rename to 'data-grid' when migration is complete
   static readonly tagName = GRID_TAG_NAME;
@@ -324,6 +435,11 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     return this.#pluginManager;
   }
 
+  /** The attached plugins (empty before the plugin manager exists). */
+  get #plugins(): BaseGridPlugin[] {
+    return (this.#pluginManager?.getAll() ?? []) as BaseGridPlugin[];
+  }
+
   // Event Listeners
   #eventListenersAdded = false; // Guard against adding duplicate component-level listeners
   #syncRowHover?: () => void;
@@ -352,6 +468,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
   #loadingRows = new Set<string>(); // Row IDs currently loading
   #loadingCells = new Map<string, Set<string>>(); // Map<rowId, Set<field>> for cells loading
   #loadingOverlayEl?: HTMLElement; // Cached loading overlay element
+  #loadingOverlayRenderer?: GridConfig['loadingRenderer']; // Renderer the cached overlay was built with
   // Empty-state overlay state — element + last-applied context — kept inside
   // a single struct managed by `updateEmptyOverlay()` in `internal/empty.ts`.
   #emptyOverlay: EmptyOverlayState = {};
@@ -359,6 +476,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
   // Row ID Map - O(1) lookup for rows by ID
   #rowIdMap = new Map<string, { row: T; index: number }>();
   #rowIdMapDirty = false;
+  #initialSortCleared = false;
   // #endregion
 
   // #region Derived State
@@ -389,12 +507,24 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     this.#visibleColumnsCache = undefined;
   }
 
-  // visibleColumns returns only visible columns for rendering
-  // This is what header/row rendering should use
+  // _visibleColumns: the RENDERED columns — visible ones, narrowed by plugin `windowColumns`
+  // hooks (e.g. ColumnVirtualization's scroll window). The window never flows back into
+  // `_columns`, so `#baseColumns` and column APIs always hold the full list (#603).
   // Cached — invalidated when _columns is set or _invalidateVisibleColumnsCache() is called
   #visibleColumnsCache?: ColumnInternal<T>[];
+  #visibleColumnCount = 0;
+  /** @internal 1-based `aria-colindex` per rendered column; unset when unwindowed (#642). */
+  _ariaColIndex?: number[];
   get _visibleColumns(): ColumnInternal<T>[] {
-    return (this.#visibleColumnsCache ??= this._columns.filter((c) => !c.hidden));
+    if (!this.#visibleColumnsCache) {
+      const visible = this._columns.filter((c) => !c.hidden);
+      const rendered = this.#pluginManager?.windowColumns(visible) ?? visible;
+      this.#visibleColumnsCache = rendered;
+      // ARIA describes the full grid, not the window (#642).
+      this.#visibleColumnCount = visible.length;
+      this._ariaColIndex = rendered === visible ? undefined : rendered.map((c) => indexOfColumn(visible, c) + 1);
+    }
+    return this.#visibleColumnsCache;
   }
 
   /**
@@ -426,7 +556,31 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
   // Focus & navigation
   _focusRow = 0;
+  /**
+   * Focused column as an index into `_visibleColumns` (the rendered columns). `-1` while a column
+   * window (ColumnVirtualization) has the focused column scrolled out of view (#633).
+   */
   _focusCol = 0;
+
+  /**
+   * @internal Focus a column (object, or field), scrolling it into a column window first when it
+   * is outside the rendered columns (#633). Objects keep columns sharing a field apart. No-op for
+   * an unknown or hidden column.
+   */
+  _focusColumn(column: string | ColumnConfig<T>): void {
+    const index = indexOfColumn(this._visibleColumns, column);
+    if (index >= 0) {
+      this._focusCol = index;
+      return;
+    }
+    if (!this.query<boolean>('revealColumn', column).some(Boolean)) return;
+    // The reveal moved the window: assign the destination BEFORE the sync flush, whose afterRender
+    // hooks read focus (Selection's pending keyboard update would otherwise see the old, parked one).
+    const revealed = indexOfColumn(this._visibleColumns, column);
+    if (revealed >= 0) this._focusCol = revealed;
+    this.#scheduler.flushPending();
+  }
+
   /** Flag to restore focus styling after next render. @internal */
   _restoreFocusAfterRender = false;
 
@@ -439,6 +593,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
   // #region Implementation Details (Internal only)
   __rowRenderEpoch = 0;
+  /** @internal Last window-only epoch, distinct from column-definition changes. */
+  declare __windowEpoch?: number;
   __didInitialAutoSize = false;
 
   /** Light DOM columns cache - delegates to ConfigManager */
@@ -461,7 +617,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     }
   }
 
-  __originalOrder: T[] = [];
+  declare __sortEpoch?: number;
 
   /**
    * Framework adapter instance set by framework directives (Angular Grid, React DataGrid).
@@ -472,6 +628,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
   // Cached DOM refs for hot path (refreshVirtualWindow) - avoid querySelector per scroll
   __rowsBodyEl: HTMLElement | null = null;
+  /** Header rows above the data rows; stamped by `rows.ts` (#583), read for aria-rowcount (#586). */
+  __cachedHeaderRowCount?: number;
   // #endregion
 
   // #region Public API Props (getters/setters)
@@ -508,6 +666,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     const next = Array.isArray(value) ? value : [];
     const oldValue = this.#rows;
     this.#rows = next;
+    this.__sortEpoch = undefined;
     if (oldValue !== next) {
       this.#virtManager.cancelHeightAnchor();
       this.#queueUpdate('rows');
@@ -541,9 +700,12 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     return this.#rows;
   }
 
-  /** @internal Used by RowManager for insertRow/removeRow mutations. */
+  /** @internal Used by RowManager for insertRow/removeRow mutations (always passes an array). */
   set sourceRows(rows: T[]) {
-    this.#rows = Array.isArray(rows) ? rows : [];
+    this.#rows = rows;
+    this.__sortEpoch = undefined;
+    // The recorded key can no longer match; drop it so it doesn't pin the replaced arrays.
+    this.#rowModelKey = [];
   }
 
   /**
@@ -628,7 +790,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // Let the framework adapter pre-process the config (convert component
     // classes / VNodes / JSX to DOM-returning functions) before the grid sees it.
     if (value && this.__frameworkAdapter?.processConfig) {
-      value = this.__frameworkAdapter.processConfig(value);
+      value = this.__frameworkAdapter.processConfig(value, this);
     }
     const oldValue = this.#configManager?.getGridConfig();
     if (oldValue !== value && !this.#pendingUpdateFlags.rows) {
@@ -994,7 +1156,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @internal Plugin API
    */
   requestRender(): void {
-    this.#scheduler.requestPhase(RenderPhase.ROWS, 'plugin:requestRender');
+    this.#scheduler.requestPhase(RenderPhase.ROWS);
   }
 
   /**
@@ -1011,7 +1173,19 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @internal Plugin API
    */
   requestColumnsRender(): void {
-    this.#scheduler.requestPhase(RenderPhase.COLUMNS, 'plugin:requestColumnsRender');
+    this.#scheduler.requestColumns();
+  }
+
+  /**
+   * Request a re-window of the rendered columns: the `windowColumns` result changed (e.g. a
+   * horizontal scroll moved ColumnVirtualization's window) but the processed columns did not.
+   * Rebuilds the template, header and row cells without re-running `mergeConfig`, `processRows`
+   * or `processColumns`.
+   * @group Rendering
+   * @internal Plugin API
+   */
+  requestColumnWindowRender(): void {
+    this.#scheduler.requestWindow();
   }
 
   /**
@@ -1023,7 +1197,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    */
   requestRenderWithFocus(): void {
     this._restoreFocusAfterRender = true;
-    this.#scheduler.requestPhase(RenderPhase.ROWS, 'plugin:requestRenderWithFocus');
+    this.#scheduler.requestPhase(RenderPhase.ROWS);
   }
 
   /**
@@ -1044,7 +1218,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @internal Plugin API
    */
   requestAfterRender(): void {
-    this.#scheduler.requestPhase(RenderPhase.STYLE, 'plugin:requestAfterRender');
+    this.#scheduler.requestPhase(RenderPhase.STYLE);
   }
 
   /**
@@ -1199,13 +1373,11 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // Update cached scroll plugin flag and re-setup scroll listeners if needed
     // This ensures horizontal scroll listener is added when plugins with onScroll handlers are added
     const hadScrollPlugins = this.#hasScrollPlugins;
-    this.#hasScrollPlugins = this.#pluginManager?.getAll().some((p) => p.onScroll) ?? false;
+    this.#hasScrollPlugins = this.#plugins.some((p) => p.onScroll);
 
     // Re-setup scroll listeners if scroll plugins were added (flag changed from false to true)
     if (!hadScrollPlugins && this.#hasScrollPlugins) {
-      const gridContent = this.#renderRoot.querySelector('.tbw-grid-content');
-      const gridRoot = gridContent ?? this.#renderRoot.querySelector('.tbw-grid-root');
-      this.#setupScrollListeners(gridRoot);
+      this.#setupScrollListeners(this.#findGridRoot());
     }
   }
 
@@ -1214,37 +1386,6 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    */
   #destroyPlugins(): void {
     this.#pluginManager?.detachAll();
-  }
-
-  /**
-   * Gets a renderer factory for tool panels from registered framework adapters.
-   * Returns a factory function that tries each adapter in order until one handles the element.
-   */
-  #getToolPanelRendererFactory():
-    ((element: HTMLElement) => ((container: HTMLElement) => void | (() => void)) | undefined) | undefined {
-    const adapters = DataGridElement.getAdapters();
-    if (adapters.length === 0 && !this.__frameworkAdapter) return undefined;
-
-    // Also check for instance-level adapter (e.g., __frameworkAdapter from Angular Grid directive)
-    const instanceAdapter = this.__frameworkAdapter;
-
-    return (element: HTMLElement) => {
-      // Try instance adapter first (from Grid directive)
-      if (instanceAdapter?.createToolPanelRenderer) {
-        const renderer = instanceAdapter.createToolPanelRenderer(element);
-        if (renderer) return renderer;
-      }
-
-      // Try global adapters
-      for (const adapter of adapters) {
-        if (adapter.createToolPanelRenderer) {
-          const renderer = adapter.createToolPanelRenderer(element);
-          if (renderer) return renderer;
-        }
-      }
-
-      return undefined;
-    };
   }
 
   /**
@@ -1273,11 +1414,22 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
   /**
    * @internal Plugin API - build a renderer factory from registered framework
-   * adapters. Generic adapter capability (not shell-specific).
+   * adapters. Generic adapter capability (not shell-specific). The factory tries
+   * the instance adapter (e.g. the Angular Grid directive's `__frameworkAdapter`)
+   * first, then each global adapter, until one handles the element.
    */
   _getToolPanelRendererFactory():
     ((element: HTMLElement) => ((container: HTMLElement) => void | (() => void)) | undefined) | undefined {
-    return this.#getToolPanelRendererFactory();
+    const instance = this.__frameworkAdapter;
+    const adapters = DataGridElement.getAdapters();
+    if (!instance && !adapters.length) return undefined;
+    return (element: HTMLElement) => {
+      for (const adapter of [instance, ...adapters]) {
+        const renderer = adapter?.createToolPanelRenderer?.(element);
+        if (renderer) return renderer;
+      }
+      return undefined;
+    };
   }
   // #endregion
 
@@ -1294,7 +1446,10 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     if (!this.id) {
       this.id = `tbw-grid-${++DataGridElement.#instanceCounter}`;
     }
-    this._rows = Array.isArray(this.#rows) ? [...this.#rows] : [];
+    this._rows = [...this.#rows];
+
+    // Re-adopt styles registered before connect or kept across a disconnect (#725).
+    if (this.#customStyleSheets.size) this.#updateAdoptedStyleSheets();
 
     // Create AbortController for all event listeners (grid internal + plugins)
     // This must happen BEFORE plugins attach so they can use disconnectSignal
@@ -1361,19 +1516,13 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
       this.#scrollMeasureTimeout = 0;
     }
 
-    // Clean up plugin states
+    // Clean up plugin states. Plugins release disconnect-scoped resources in
+    // `detach()` (e.g. the shell's document dismiss listeners, #723).
     this.#destroyPlugins();
-
-    // Clean up shell state when an opt-in shell is attached (extraction #370).
-    // Resolve by name (not class identity) so the feature-attached instance is
-    // disposed even when its class differs from core's copy in the dist build
-    // (#374). `disposeShellState` also tears down the shell's document-level
-    // listeners. Loosely typed — core holds no ShellPlugin class reference.
-    const shellPlugin = this.#pluginManager?.getPluginByName('shell') as { disposeShellState?(): void } | undefined;
-    shellPlugin?.disposeShellState?.();
 
     // Cancel any ongoing touch momentum animation
     cancelMomentum(this.#touchState);
+    resetTouchState(this.#touchState);
 
     // Abort all event listeners (internal + document-level)
     // This cleans up all listeners added with { signal } option
@@ -1397,7 +1546,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
     // Clear caches to prevent memory leaks
     invalidateCellCache(this);
-    this.#customStyleSheets.clear();
+    this.#removeAdoptedStyleSheets();
     this._virtualization.heightCache?.byKey.clear();
 
     // Clear plugin tracking to allow fresh initialization on reconnect
@@ -1458,10 +1607,14 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @returns The grid root element the refs were resolved from, or `null` when
    *   the structure has not been rendered yet.
    */
+  /** The grid root: `.tbw-grid-content` when the shell wraps the grid, else `.tbw-grid-root`. */
+  #findGridRoot(): Element | null {
+    return this.#renderRoot.querySelector('.tbw-grid-content') ?? this.#renderRoot.querySelector('.tbw-grid-root');
+  }
+
   #cacheDomRefs(): Element | null {
     // Shell changes the DOM structure - need to find elements appropriately
-    const gridContent = this.#renderRoot.querySelector('.tbw-grid-content');
-    const gridRoot = gridContent ?? this.#renderRoot.querySelector('.tbw-grid-root');
+    const gridRoot = this.#findGridRoot();
 
     this._headerRowEl = gridRoot?.querySelector('.header-row') as HTMLElement;
     // Faux scrollbar pattern:
@@ -1527,7 +1680,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // The scheduler resolves ready() after the render cycle completes.
     // Framework adapters (React/Angular) will request COLUMNS phase via refreshColumns(),
     // which will be batched with this request - highest phase wins.
-    this.#scheduler.requestPhase(RenderPhase.FULL, 'afterConnect');
+    this.#scheduler.requestPhase(RenderPhase.FULL);
   }
 
   /**
@@ -1550,7 +1703,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     this._virtualization.container = fauxScrollbar ?? this;
 
     // Cache whether any plugin has scroll handlers (checked once during setup)
-    this.#hasScrollPlugins = this.#pluginManager?.getAll().some((p) => p.onScroll) ?? false;
+    this.#hasScrollPlugins = this.#plugins.some((p) => p.onScroll);
 
     if (fauxScrollbar && rowsEl) {
       fauxScrollbar.addEventListener(
@@ -1600,14 +1753,9 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
             if (this.#hScrollRaf) return;
             this.#hScrollRaf = requestAnimationFrame(() => {
               this.#hScrollRaf = 0;
-              const scrollEvent = this.#pooledScrollEvent;
-              scrollEvent.scrollTop = fauxScrollbar.scrollTop;
-              scrollEvent.scrollLeft = scrollArea.scrollLeft;
-              scrollEvent.scrollHeight = fauxScrollbar.scrollHeight;
-              scrollEvent.scrollWidth = scrollArea.scrollWidth;
-              scrollEvent.clientHeight = fauxScrollbar.clientHeight;
-              scrollEvent.clientWidth = scrollArea.clientWidth;
-              this.#pluginManager?.onScroll(scrollEvent);
+              this.#pluginManager?.onScroll(this.#readScrollGeometry(fauxScrollbar.scrollTop));
+              // Already in a scroll frame: keep a moved column window in this paint.
+              this.#scheduler.flushPending();
             });
           },
           { passive: true, signal: scrollSignal },
@@ -1643,7 +1791,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
         this.#updateCachedGeometry();
         // Use scheduler for viewport resize - batches with other pending work
         // The scheduler already batches multiple requests per RAF
-        this.#scheduler.requestPhase(RenderPhase.VIRTUALIZATION, 'resize-observer');
+        this.#scheduler.requestPhase(RenderPhase.VIRTUALIZATION);
       });
       this.#resizeObserver.observe(this._virtualization.viewportEl);
     }
@@ -1659,80 +1807,6 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
   // #endregion
 
   // #region Event System
-  /**
-   * Add a typed event listener for grid events.
-   *
-   * This override provides type-safe event handling for DataGrid-specific events.
-   * The event detail is automatically typed based on the event name.
-   *
-   * **Prefer {@link on | grid.on()}** for most use cases — it auto-unwraps the
-   * detail payload and returns an unsubscribe function for easy cleanup.
-   *
-   * Use `addEventListener` when you need standard DOM options like `once`,
-   * `capture`, `passive`, or `signal` (AbortController).
-   *
-   * @example
-   * ```typescript
-   * // Recommended: use grid.on() instead
-   * const off = grid.on('cell-click', (detail) => {
-   *   console.log(detail.field, detail.value);
-   * });
-   *
-   * // addEventListener is useful when you need DOM listener options
-   * grid.addEventListener('cell-click', (e) => {
-   *   console.log(e.detail.field, e.detail.value);
-   * }, { once: true });
-   *
-   * // Or with AbortController for batch cleanup
-   * const controller = new AbortController();
-   * grid.addEventListener('sort-change', (e) => {
-   *   fetchData({ sortBy: e.detail.field });
-   * }, { signal: controller.signal });
-   * controller.abort(); // removes all listeners tied to this signal
-   * ```
-   *
-   * @category Events
-   */
-  override addEventListener<K extends keyof DataGridEventMap<T>>(
-    type: K,
-    listener: (this: DataGridElement<T>, ev: CustomEvent<DataGridEventMap<T>[K]>) => void,
-    options?: boolean | AddEventListenerOptions,
-  ): void;
-  override addEventListener(
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | AddEventListenerOptions,
-  ): void;
-  override addEventListener(
-    type: string,
-    listener: EventListenerOrEventListenerObject | ((ev: CustomEvent) => void),
-    options?: boolean | AddEventListenerOptions,
-  ): void {
-    super.addEventListener(type, listener as EventListener, options);
-  }
-
-  /**
-   * Remove a typed event listener for grid events.
-   *
-   * @category Events
-   */
-  override removeEventListener<K extends keyof DataGridEventMap<T>>(
-    type: K,
-    listener: (this: DataGridElement<T>, ev: CustomEvent<DataGridEventMap<T>[K]>) => void,
-    options?: boolean | EventListenerOptions,
-  ): void;
-  override removeEventListener(
-    type: string,
-    listener: EventListenerOrEventListenerObject,
-    options?: boolean | EventListenerOptions,
-  ): void;
-  override removeEventListener(
-    type: string,
-    listener: EventListenerOrEventListenerObject | ((ev: CustomEvent) => void),
-    options?: boolean | EventListenerOptions,
-  ): void {
-    super.removeEventListener(type, listener as EventListener, options);
-  }
 
   /**
    * Subscribe to a typed grid event. **Recommended** over `addEventListener`.
@@ -1847,9 +1921,20 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * Process all pending updates in optimal order.
    * Priority: gridConfig first (may affect all), then columns, rows, fitMode, editMode
    */
+  #clearPendingUpdates(): void {
+    this.#pendingUpdate = false;
+    this.#pendingUpdateFlags = {
+      rows: false,
+      columns: false,
+      gridConfig: false,
+      fitMode: false,
+      columnInference: false,
+    };
+  }
+
   #flushPendingUpdates(): void {
     if (!this.#pendingUpdate || !this.#connected) {
-      this.#pendingUpdate = false;
+      this.#clearPendingUpdates();
       return;
     }
 
@@ -1890,17 +1975,26 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
   // Individual update applicators - these do the actual work
   #applyRowsUpdate(): void {
-    this._rows = Array.isArray(this.#rows) ? [...this.#rows] : [];
-    // Mark row ID map dirty — defer the O(n) rebuild until a consumer actually
-    // needs it (getRow / _getRowEntry via #ensureRowIdMap). #rebuildRowModel
-    // will rebuild it unconditionally during the scheduler flush, so eager
-    // rebuild here only wastes cycles when no one calls getRow() between the
-    // setter and the RAF. The lazy pattern preserves the same invariant as the
-    // previous eager _rebuildRowIdMap() call: the map is always current at read time.
-    this.#rowIdMapDirty = true;
+    // `#rows` is always an array (both setters coerce). The `_rows` setter marks the
+    // row ID map dirty, deferring the O(n) rebuild to the next read (#ensureRowIdMap).
+    this._rows = [...this.#rows];
+    // A ROWS flush never re-merges config, so first data after an empty merge must
+    // escalate to COLUMNS or inference never sees it (#735). Merge now so column state
+    // applied before the data (re-cloned away by the merge) can be replayed.
+    if (this.#rows.length && this.#configManager.inferencePending) {
+      const states = this.#configManager.takeDeferredStates();
+      // The merge would re-queue an already-consumed `gridConfig.columnState` into the empty slot.
+      const pendingInitialState = this.#configManager.initialColumnState;
+      this.#configManager.markSourcesChanged();
+      this.#configManager.merge();
+      this.#configManager.initialColumnState = pendingInitialState;
+      this.#configManager.replayColumnStates(states, this.#plugins);
+      this.#scheduler.requestPhase(RenderPhase.COLUMNS);
+      return;
+    }
     // Request a ROWS phase render through the scheduler.
     // This batches with any other pending work (e.g., React adapter's refreshColumns).
-    this.#scheduler.requestPhase(RenderPhase.ROWS, 'applyRowsUpdate');
+    this.#scheduler.requestPhase(RenderPhase.ROWS);
   }
 
   /**
@@ -1982,8 +2076,9 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     if (pendingInitialState) {
       this.#configManager.initialColumnState = undefined;
       this.#initialColumnState = undefined;
-      const plugins = (this.#pluginManager?.getAll() ?? []) as BaseGridPlugin[];
+      const plugins = this.#plugins;
       this.#configManager.applyState(pendingInitialState, plugins);
+      this.#baseColumns = [...this.#configManager.columns];
     }
 
     // Ask plugins whether the structural DOM signature changed (shell header
@@ -1991,6 +2086,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // core holds no shell-specific re-render logic (extraction #370). The hook
     // reads the still-current (old) DOM vs the freshly merged config.
     const needsFullRerender = this.#pluginManager?.needsStructuralRerender() ?? false;
+    // getRowId may have changed; reads rebuild the ID map lazily via #ensureRowIdMap (#710).
+    this.#rowIdMapDirty = true;
 
     if (needsFullRerender) {
       // Plugins move relocated light-DOM nodes back ahead of the rebuild.
@@ -1998,14 +2095,75 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
       this.#render();
       this.#injectAllPluginStyles();
       this.#afterConnect();
-      this._rebuildRowIdMap();
       return;
     }
 
     // In-place shell header sync + open tool-panel re-render now happen in the
     // ShellPlugin's `afterRender` hook, fired by the COLUMNS render below.
-    this._rebuildRowIdMap();
-    this.#scheduler.requestPhase(RenderPhase.COLUMNS, 'applyGridConfigUpdate');
+    // Runs after the flush's mergeConfig; `true` keeps the row model (#710). Rows are
+    // unchanged, so no `data-change`, but formatters/renderers may have changed.
+    this.#scheduler.requestPhase(
+      RenderPhase.COLUMNS,
+      undefined,
+      () => !!this.#currentRowModelKey() && (invalidateCellCache(this), true),
+    );
+  }
+
+  /**
+   * The current row-model key when it matches the recorded one, else `undefined`. With
+   * `sortOnly`, the leading `_rows` + sort slots may differ (a direct sort only reorders).
+   */
+  #currentRowModelKey(sortOnly?: boolean): unknown[] | undefined {
+    const previous = this.#rowModelKey;
+    const next = this.#captureRowModelKey();
+    return next.length === previous.length &&
+      next.every((value, index) => value === previous[index] || (sortOnly && index < 3))
+      ? next
+      : undefined;
+  }
+
+  /**
+   * Row-model inputs that produced `_rows` (#710): `_rows`, sort field + direction (by value —
+   * restored column state re-creates `_sortState`), source rows, the accessor-cache revision
+   * (bumped by updateRow/transactions/editing/`invalidateAccessorCache()`), the plugin manager
+   * (re-created with re-attached plugins on a `features` change) and plugin instances, and every
+   * effective-config / base-column entry except presentation keys.
+   * Plain objects/arrays are flattened, so in-place nested edits (e.g. `column.meta`) count.
+   * A changed or pending `initialSort` always changes the key (config entry / arriving column).
+   * Rows mutated in place without one of those signals are not detected — call `requestRender()`.
+   */
+  #rowModelKey: unknown[] = [];
+
+  #captureRowModelKey(): unknown[] {
+    const sort = this._sortState;
+    const key: unknown[] = [
+      this._rows,
+      sort?.field,
+      sort?.direction,
+      this.#rows,
+      accessorCacheRevision,
+      this.#pluginManager,
+      ...this.#plugins,
+    ];
+    // Each source is bracketed (depth -1 walks the array) so entries cannot migrate between columns.
+    // Plugin column state carries plugin-owned row state (e.g. tracked filters) that a `columnState`
+    // restore during the merge may change without touching config (#714). Core-owned state (sort,
+    // order, width, visibility) is already covered above.
+    const columns = this.#baseColumns;
+    const pluginState = this.#plugins.map(
+      (plugin) => plugin.getColumnState && columns.map((c) => plugin.getColumnState!(c.field)),
+    );
+    pushRowModelEntries(key, [this.#effectiveConfig, ...columns, pluginState], new Set(), -1);
+    return key;
+  }
+
+  /**
+   * @internal Record the current `_rows` as the row model of the current inputs. `sortOnly`
+   * (a direct sort) advances the key only when every other input was already processed.
+   */
+  _markRowModelCurrent(sortOnly?: boolean): void {
+    const key = sortOnly ? this.#currentRowModelKey(true) : this.#captureRowModelKey();
+    if (key) this.#rowModelKey = key;
   }
 
   // NOTE: Legacy watch handlers have been replaced by the batched update system.
@@ -2087,53 +2245,41 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     invalidateCellCache(this);
 
     const baseRows = this.#rows;
-    if (!Array.isArray(baseRows)) {
-      this._rows = [];
-      this._rebuildRowIdMap();
-      if (this._virtualization.variableHeights) {
-        this.#virtManager.initializePositionCache();
-      }
-      this._emitDataChange();
-      return;
-    }
 
     // Apply initialSort on first data load (no active sort and config specifies one)
-    if (!this._sortState && this.#effectiveConfig.initialSort) {
+    if (
+      !this._sortState &&
+      !this.#initialSortCleared &&
+      this.#effectiveConfig.initialSort &&
+      canSeedInitialSort(this)
+    ) {
       const { field, direction } = this.#effectiveConfig.initialSort;
       const col = (this._columns as ColumnConfig<T>[]).find((c) => c.field === field);
       // External sort may key on fields without a column (hidden sort keys).
       if (col || isExternalSort(this)) {
-        this._sortState = { field, direction: direction === 'desc' ? -1 : 1 };
+        restoreSort(this, { field, direction: direction === 'desc' ? -1 : 1 });
       }
     }
 
-    // When sort is active, reuse the existing _rows copy (from #applyRowsUpdate) as
-    // __originalOrder instead of creating another O(n) slice inside reapplyCoreSort.
-    // Then make a single fresh copy for in-place sorting.
-    if (this._sortState) {
-      this.__originalOrder = this._rows; // Already a safe copy
-    }
+    // When sort is active, sort a fresh copy: `_rows` may already be a sorted view here (#710).
     const originalRows = this._sortState ? [...baseRows] : baseRows;
 
     // Re-apply core sort before plugins so sorted order is maintained on data refresh.
     // This runs BEFORE processRows so grouping/filtering work on sorted data.
-    // skipOriginalOrderSave=true: we already saved __originalOrder above.
-    const sortedRows = reapplyCoreSort(this, originalRows, true);
+    const sortedRows = reapplyCoreSort(this, originalRows);
 
     // Let plugins process rows (they may add, remove, transform rows)
     // Plugins can add markers for specialized rendering via the renderRow hook
-    const processedRows = this.#pluginManager?.processRows(sortedRows) ?? sortedRows;
+    const pluginManager = this.#pluginManager;
+    const processedRows = pluginManager
+      ? this.#scheduler.runRowHooks(() => pluginManager.processRows(sortedRows))
+      : sortedRows;
 
     // Store processed rows for rendering
     // Note: processedRows may contain group markers that plugins handle via renderRow hook
     this._rows = processedRows as T[];
-
-    // Mark row ID map dirty rather than rebuilding eagerly. The map is O(n) to build
-    // (≈130ms at 1M rows) and is only consumed by getRow / _getRowEntry / plugin
-    // afterRender hooks via #ensureRowIdMap. Most renders never read it, so the lazy
-    // rebuild eliminates the cost from the initial-render hot path while preserving
-    // the invariant that the map is current at read time.
-    this.#rowIdMapDirty = true;
+    // The `_rows` setter marks the row ID map dirty for a lazy rebuild via #ensureRowIdMap.
+    this._markRowModelCurrent();
 
     // Position cache rebuild is NOT needed here — the scheduler always calls
     // refreshVirtualWindow(force=true) after _schedulerProcessRows(), which
@@ -2177,35 +2323,37 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
   #ariaState: AriaState = createAriaState();
 
   /** Updates ARIA row/col counts. Delegates to aria.ts module. */
-  _updateAriaCounts(rowCount: number, colCount: number): void {
-    updateAriaCounts(this.#ariaState, this.__rowsBodyEl, this._bodyEl, rowCount, colCount);
+  _updateAriaCounts(rowCount: number): void {
+    // aria-rowcount includes the header rows so it is never below the last
+    // data row's aria-rowindex (#586). aria-colcount counts every visible column,
+    // not just a `windowColumns` window (#642) — reading the getter refreshes it.
+    const colCount = this._visibleColumns && this.#visibleColumnCount;
+    updateAriaCounts(
+      this.#ariaState,
+      this.__rowsBodyEl,
+      this._bodyEl,
+      rowCount,
+      colCount,
+      this.__cachedHeaderRowCount ?? 1,
+    );
   }
 
   // --- Methods exposed for extracted managers ---
 
   /** @internal Request a render at the given phase through the scheduler. */
-  _requestSchedulerPhase(phase: RenderPhase, source: string): void {
+  _requestSchedulerPhase(phase: RenderPhase, source?: string): void {
     this.#scheduler.requestPhase(phase, source);
-  }
-
-  /** @internal Plugin-specific row height override. */
-  _getPluginRowHeight(row: T, index: number): number | undefined {
-    return this.#pluginManager?.getRowHeight?.(row, index);
-  }
-
-  /** @internal Let plugins adjust the virtual start index backwards. */
-  _adjustPluginVirtualStart(start: number, scrollTop: number, rowHeight: number): number | undefined {
-    return this.#pluginManager?.adjustVirtualStart(start, scrollTop, rowHeight);
   }
 
   /** @internal Run plugin afterRender hooks. */
   _afterPluginRender(): void {
     this.#pluginManager?.afterRender();
-  }
-
-  /** @internal Emit a plugin event through the plugin manager. */
-  _emitPluginEvent(event: string, detail: unknown): void {
-    this.#pluginManager?.emitPluginEvent(event, detail);
+    // Plugins (GroupingColumns) insert/remove header rows in afterRender, AFTER
+    // the rows were stamped — re-sync the header-row offset of aria-rowindex (#583)
+    // and the header share of aria-rowcount (#586). The counts call is cached, so
+    // it is a no-op unless the header count actually moved.
+    syncHeaderRowCount(this);
+    this._updateAriaCounts(this._rows.length);
   }
 
   // --- Scheduler pipeline methods ---
@@ -2215,9 +2363,10 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     this.#configManager.parseLightDomColumns(this);
     this.#configManager.merge();
     this.#updatePluginConfigs();
-    validatePluginProperties(this.#effectiveConfig, this.#pluginManager?.getPlugins() ?? [], this.id);
-    validatePluginConfigRules(this.#pluginManager?.getPlugins() ?? [], this.id);
-    validatePluginIncompatibilities(this.#pluginManager?.getPlugins() ?? [], this.id);
+    const plugins = this.#plugins;
+    validatePluginProperties(this.#effectiveConfig, plugins, this.id);
+    validatePluginConfigRules(plugins, this.id);
+    validatePluginIncompatibilities(plugins, this.id);
     this.#updateAriaLabels();
     this.#baseColumns = [...this._columns];
   }
@@ -2237,14 +2386,29 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     renderHeader(this);
   }
 
+  /** @internal Request a HEADER render (header DOM and plugin afterRender, no row-model rebuild). */
+  _schedulerRequestHeader(): void {
+    this.#scheduler.requestPhase(RenderPhase.HEADER, 'resize-header-replay');
+  }
+
   /** @internal Update CSS grid template (COLUMNS phase). */
   _schedulerUpdateTemplate(): void {
     updateTemplate(this);
   }
 
+  /**
+   * @internal Re-window the rendered columns (HEADER-phase flush after `requestColumnWindowRender`):
+   * drop the cached window and reconcile pooled cells by field instead of rebuilding them.
+   */
+  _schedulerRewindow(): void {
+    this.#visibleColumnsCache = undefined;
+    this.__windowEpoch = ++this.__rowRenderEpoch;
+    updateTemplate(this);
+  }
+
   /** @internal Run afterRender hooks and post-render bookkeeping (STYLE phase). */
   _schedulerAfterRender(): void {
-    this.#pluginManager?.afterRender();
+    this._afterPluginRender();
 
     // Recompute the empty-state overlay AFTER plugin afterRender so plugins
     // that mutate `_rows` or row visibility (server-side, tree, grouping,
@@ -2253,11 +2417,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
     // Recalculate spacer height after plugins modify the DOM in afterRender.
     if (this._virtualization.enabled && this._virtualization.totalHeightEl) {
-      queueMicrotask(() => {
-        if (!this._virtualization.totalHeightEl) return;
-        const newTotalHeight = this.#virtManager.calculateTotalSpacerHeight(this._rows.length);
-        this._virtualization.totalHeightEl.style.height = `${newTotalHeight}px`;
-      });
+      queueMicrotask(() => this.#virtManager.writeSpacerHeight(this._rows.length));
     }
 
     // Auto-size columns on first render if fitMode is 'fixed'
@@ -2275,7 +2435,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // now that rows exist in the DOM.
     this.#virtManager.afterRenderRowHeights();
 
-    // Show loading overlay if loading was set before the grid root was created.
+    // Show loading overlay if loading was set before the grid root was created, and
+    // rebuild it if a gridConfig merged since it was shown changed `loadingRenderer`.
     if (this.#loading) {
       this.#updateLoadingOverlay();
     }
@@ -2389,21 +2550,39 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
   /**
    * Update the loading overlay visibility.
-   * Called when `loading` property changes.
+   * Called when `loading` property changes, and after every render while loading so an
+   * overlay built before a pending `gridConfig` merge picks up the merged `loadingRenderer` (#949).
    */
   #updateLoadingOverlay(): void {
     const gridRoot = this.querySelector('.tbw-grid-root');
     if (!gridRoot) return;
 
     if (this.#loading) {
-      // Create overlay if it doesn't exist
+      const renderer = this.#effectiveConfig?.loadingRenderer;
+      if (this.#loadingOverlayEl && this.#loadingOverlayRenderer !== renderer) {
+        this.#removeLoadingOverlay();
+      }
       if (!this.#loadingOverlayEl) {
-        this.#loadingOverlayEl = createLoadingOverlay(this.#effectiveConfig?.loadingRenderer);
+        this.#loadingOverlayEl = createLoadingOverlay(renderer);
+        this.#loadingOverlayRenderer = renderer;
       }
       showLoadingOverlay(gridRoot, this.#loadingOverlayEl);
     } else {
-      hideLoadingOverlay(this.#loadingOverlayEl);
+      this.#removeLoadingOverlay();
     }
+  }
+
+  /**
+   * Remove the cached loading overlay. It is recreated on the next show (like the empty
+   * overlay): framework adapters drop the portals of detached containers, so a re-shown
+   * cached overlay would come back empty. Release adapter content while still connected.
+   */
+  #removeLoadingOverlay(): void {
+    if (!this.#loadingOverlayEl) return;
+    this.__frameworkAdapter?.unmount?.(this.#loadingOverlayEl);
+    hideLoadingOverlay(this.#loadingOverlayEl);
+    this.#loadingOverlayEl = undefined;
+    this.#loadingOverlayRenderer = undefined;
   }
 
   /**
@@ -2427,21 +2606,21 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     );
   }
 
+  /** The rendered row element of a row ID, or `null` when unknown or virtualized out. */
+  #renderedRowById(rowId: string): HTMLElement | null | undefined {
+    this.#ensureRowIdMap();
+    const entry = this.#rowIdMap.get(rowId);
+    return entry && this.findRenderedRowElement?.(entry.index);
+  }
+
   /**
    * Update a row's loading state in the DOM.
    * @param rowId - The row's unique identifier
    * @param loading - Whether the row is loading
    */
   #updateRowLoadingState(rowId: string, loading: boolean): void {
-    // Find the row element by row ID
-    this.#ensureRowIdMap();
-    const rowData = this.#rowIdMap.get(rowId);
-    if (!rowData) return;
-
-    const rowEl = this.findRenderedRowElement?.(rowData.index);
-    if (!rowEl) return;
-
-    setRowLoadingState(rowEl, loading, this.#effectiveConfig?.loadingRenderer, this.__frameworkAdapter);
+    const rowEl = this.#renderedRowById(rowId);
+    if (rowEl) setRowLoadingState(rowEl, loading, this.#effectiveConfig?.loadingRenderer, this.__frameworkAdapter);
   }
 
   /**
@@ -2451,17 +2630,10 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @param loading - Whether the cell is loading
    */
   #updateCellLoadingState(rowId: string, field: string, loading: boolean): void {
-    // Find the row element by row ID
-    this.#ensureRowIdMap();
-    const rowData = this.#rowIdMap.get(rowId);
-    if (!rowData) return;
-
-    const rowEl = this.findRenderedRowElement?.(rowData.index);
-    if (!rowEl) return;
-
+    const rowEl = this.#renderedRowById(rowId);
     // Find the cell by field
     const colIndex = this._visibleColumns.findIndex((c) => c.field === field);
-    if (colIndex < 0) return;
+    if (!rowEl || colIndex < 0) return;
 
     // Match the `data-col` marker rather than indexing `children`: a plugin-rendered
     // custom row (responsive card, group header) and the row-loading overlay also live
@@ -2496,7 +2668,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
       this.#initialColumnState = undefined; // Clear to avoid re-applying
       // Temporarily merge config so applyState has columns to work with
       this.#configManager.merge();
-      const plugins = (this.#pluginManager?.getAll() ?? []) as BaseGridPlugin[];
+      const plugins = this.#plugins;
       this.#configManager.applyState(state, plugins);
     }
 
@@ -2507,31 +2679,37 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     }
 
     // Request full render through scheduler - batches with framework adapter work
-    this.#scheduler.requestPhase(RenderPhase.FULL, 'setup');
+    this.#scheduler.requestPhase(RenderPhase.FULL);
+  }
+
+  /**
+   * Read the scroll geometry into the pooled plugin scroll event (no allocation per frame).
+   * Callers read BEFORE any DOM write: reading after one forces a synchronous layout.
+   */
+  #readScrollGeometry(scrollTop: number): ScrollEvent {
+    const fauxScrollbar = getRowWindow(this)?.viewport?.()?.container ?? this._virtualization.container;
+    const scrollArea = this.#scrollAreaEl;
+    const e = this.#pooledScrollEvent;
+    e.scrollTop = scrollTop;
+    e.scrollLeft = scrollArea?.scrollLeft ?? 0;
+    e.scrollHeight = fauxScrollbar?.scrollHeight ?? 0;
+    e.scrollWidth = scrollArea?.scrollWidth ?? 0;
+    e.clientHeight = fauxScrollbar?.clientHeight ?? 0;
+    e.clientWidth = scrollArea?.clientWidth ?? 0;
+    return e;
   }
 
   /** @internal Shared dispatch for native internal and explicitly configured external scrolling. */
   _onScrollBatched(scrollTop: number): void {
-    // PERF: Read all geometry values BEFORE DOM writes to avoid forced synchronous layout.
-    // refreshVirtualWindow and onScrollRender write to the DOM (transforms, innerHTML, attributes).
-    // Reading geometry after those writes forces the browser to synchronously compute layout.
-    // By reading first, we batch reads together, then do all writes.
-    //
-    // Reads are unconditional now because the public `tbw-scroll` event always fires
-    // (and needs scrollHeight/clientHeight for its detail). The plugin pooled-event
-    // path also consumes these values when #hasScrollPlugins is true.
-    const fauxScrollbar = getRowWindow(this)?.viewport?.()?.container ?? this._virtualization.container;
-    const scrollArea = this.#scrollAreaEl;
-    const scrollLeft = scrollArea?.scrollLeft ?? 0;
-    const scrollHeight = fauxScrollbar?.scrollHeight ?? 0;
-    const scrollWidth = scrollArea?.scrollWidth ?? 0;
-    const clientHeight = fauxScrollbar?.clientHeight ?? 0;
-    const clientWidth = scrollArea?.clientWidth ?? 0;
+    // PERF: Read all geometry values BEFORE DOM writes (refreshVirtualWindow, onScrollRender)
+    // to avoid forced synchronous layout. Reads are unconditional: the public `tbw-scroll`
+    // event always fires and needs scrollHeight/clientHeight; plugins get the pooled event.
+    const geometry = this.#readScrollGeometry(scrollTop);
+    const { scrollHeight, clientHeight } = geometry;
     const virt = this._virtualization;
     virt.scrollFrame = { scrollTop: virt.container?.scrollTop ?? scrollTop };
     try {
       // Faux scrollbar pattern: content never scrolls, just update transforms
-      // Old content stays visible until new transforms are applied
       const windowChanged = this.refreshVirtualWindow(false);
 
       // Let plugins reapply visual state to recycled DOM elements
@@ -2553,18 +2731,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
         }, 100);
       }
 
-      // Dispatch to plugins (using cached flag and pooled event object to avoid GC)
-      // Geometry values were read before DOM writes above - use pre-read values.
-      if (this.#hasScrollPlugins) {
-        const scrollEvent = this.#pooledScrollEvent;
-        scrollEvent.scrollTop = scrollTop;
-        scrollEvent.scrollLeft = scrollLeft;
-        scrollEvent.scrollHeight = scrollHeight;
-        scrollEvent.scrollWidth = scrollWidth;
-        scrollEvent.clientHeight = clientHeight;
-        scrollEvent.clientWidth = clientWidth;
-        this.#pluginManager?.onScroll(scrollEvent);
-      }
+      // Dispatch to plugins (cached flag; geometry was read before the DOM writes above).
+      if (this.#hasScrollPlugins) this.#pluginManager?.onScroll(geometry);
     } finally {
       virt.scrollFrame = null;
     }
@@ -2619,49 +2787,14 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @fires cell-click - Emitted after plugins process the click, with full cell context
    */
   _dispatchCellClick(event: MouseEvent, rowIndex: number, colIndex: number, cellEl: HTMLElement): boolean {
-    const row = this._rows[rowIndex];
     // colIndex from data-col is a visible-column index (rendering uses _visibleColumns).
     // Use _visibleColumns so the resolved column matches the clicked cell.
-    const col = this._visibleColumns[colIndex];
-    if (!row || !col) return false;
+    if (!this._rows[rowIndex] || !this._visibleColumns[colIndex]) return false;
 
-    const field = col.field;
-    const value = readCellField(row, field);
-
-    // Emit cell-activate FIRST (cancelable) - consumers can prevent plugin behavior
-    const activateEvent = new CustomEvent('cell-activate', {
-      cancelable: true,
-      bubbles: true,
-      composed: true,
-      detail: {
-        rowIndex,
-        colIndex,
-        column: col,
-        field,
-        value,
-        row,
-        cellEl,
-        trigger: 'pointer' as const,
-        originalEvent: event,
-      },
-    });
-    this.dispatchEvent(activateEvent);
-
-    // If consumer canceled, don't let plugins handle it
-    if (activateEvent.defaultPrevented) {
-      return true; // Treated as "handled"
-    }
-
-    const cellClickEvent: CellClickEvent = {
-      row,
-      rowIndex,
-      colIndex,
-      column: col,
-      field,
-      value,
-      cellEl,
-      originalEvent: event,
-    };
+    // Emit cell-activate FIRST (cancelable) - consumers can prevent plugin behavior.
+    // A cancelled activation is treated as "handled".
+    const cellClickEvent = dispatchCellActivate(this, rowIndex, colIndex, cellEl, 'pointer', event);
+    if (!cellClickEvent) return true;
 
     // Let plugins handle (editing, selection, etc.)
     const handled = this.#pluginManager?.onCellClick(cellClickEvent) ?? false;
@@ -2718,35 +2851,6 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
   }
 
   /**
-   * Dispatch a keyboard event to the plugin system.
-   * Returns true if any plugin handled the event.
-   */
-  _dispatchKeyDown(event: KeyboardEvent): boolean {
-    return this.#pluginManager?.onKeyDown(event) ?? false;
-  }
-
-  /**
-   * Get horizontal scroll boundary offsets from plugins.
-   * Used by keyboard navigation to ensure focused cells are fully visible
-   * when plugins like pinned columns obscure part of the scroll area.
-   */
-  _getHorizontalScrollOffsets(
-    rowEl?: HTMLElement,
-    focusedCell?: HTMLElement,
-  ): { left: number; right: number; skipScroll?: boolean } {
-    return this.#pluginManager?.getHorizontalScrollOffsets(rowEl, focusedCell) ?? { left: 0, right: 0 };
-  }
-
-  /**
-   * Get vertical scroll boundary offsets from plugins.
-   * Used by keyboard navigation so a focused row is not left hidden beneath an
-   * overlay such as the sticky-rows clones (WCAG 2.2 SC 2.4.11).
-   */
-  _getVerticalScrollOffsets(focusedRowIndex?: number): { top: number; bottom: number; skipScroll?: boolean } {
-    return this.#pluginManager?.getVerticalScrollOffsets(focusedRowIndex) ?? { top: 0, bottom: 0 };
-  }
-
-  /**
    * Query plugins with a simplified API.
    * This is a convenience wrapper around `queryPlugins` that uses a flat signature.
    *
@@ -2766,84 +2870,6 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    */
   query<T>(type: string, context: unknown): T[] {
     return this.#pluginManager?.queryPlugins<T>({ type, context }) ?? [];
-  }
-
-  /**
-   * Dispatch cell mouse events for drag operations.
-   * Returns true if any plugin started a drag.
-   * @group Event Dispatching
-   * @internal Plugin API - called by event-delegation.ts
-   */
-  _dispatchCellMouseDown(event: CellMouseEvent): boolean {
-    return this.#pluginManager?.onCellMouseDown(event) ?? false;
-  }
-
-  /**
-   * Dispatch cell mouse move during drag.
-   * @group Event Dispatching
-   * @internal Plugin API - called by event-delegation.ts
-   */
-  _dispatchCellMouseMove(event: CellMouseEvent): void {
-    this.#pluginManager?.onCellMouseMove(event);
-  }
-
-  /**
-   * Dispatch cell mouse up to end drag.
-   * @group Event Dispatching
-   * @internal Plugin API - called by event-delegation.ts
-   */
-  _dispatchCellMouseUp(event: CellMouseEvent): void {
-    this.#pluginManager?.onCellMouseUp(event);
-  }
-
-  /**
-   * Call afterCellRender hook on all plugins.
-   * This is called by rows.ts for each cell after it's rendered,
-   * allowing plugins to modify cells during render rather than
-   * requiring expensive post-render DOM queries.
-   *
-   * @group Plugin Hooks
-   * @internal Plugin API - called by rows.ts
-   */
-  _afterCellRender(context: AfterCellRenderContext<T>): void {
-    // Cast needed because PluginManager uses unknown for row type
-    this.#pluginManager?.afterCellRender(context as AfterCellRenderContext);
-  }
-
-  /**
-   * Check if any plugin has registered an afterCellRender hook.
-   * Used to skip the hook call entirely for performance when no plugins need it.
-   *
-   * @group Plugin Hooks
-   * @internal Plugin API - called by rows.ts
-   */
-  _hasAfterCellRenderHook(): boolean {
-    return this.#pluginManager?.hasAfterCellRenderHook() ?? false;
-  }
-
-  /**
-   * Call afterRowRender hook on all plugins that have registered for it.
-   * Called by rows.ts after each row is completely rendered.
-   *
-   * @param context - Context containing row data, index, and DOM element
-   *
-   * @group Plugin Hooks
-   * @internal Plugin API - called by rows.ts
-   */
-  _afterRowRender(context: AfterRowRenderContext<T>): void {
-    // Cast needed because PluginManager uses unknown for row type
-    this.#pluginManager?.afterRowRender(context as AfterRowRenderContext);
-  }
-
-  /**
-   * Check if any plugin has registered an afterRowRender hook.
-   * Used to skip the hook call entirely for performance when no plugins need it.
-   *
-   * @group Plugin Hooks
-   * @internal Plugin API - called by rows.ts
-   */
-  _hasAfterRowRenderHook(): boolean {
-    return this.#pluginManager?.hasAfterRowRenderHook() ?? false;
   }
 
   /**
@@ -2871,7 +2897,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * such as container resize or dynamic style changes.
    *
    * @group Lifecycle
-   * @returns Promise that resolves when the render cycle completes
+   * @returns Promise that resolves when the render cycle completes, or rejects if it throws
    *
    * @example
    * ```typescript
@@ -2886,9 +2912,9 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // If nothing is pending, request FULL for backward compatibility
     // (callers may depend on forceLayout triggering a complete rebuild).
     if (this.#scheduler.pendingPhase === 0) {
-      this.#scheduler.requestPhase(RenderPhase.FULL, 'forceLayout');
+      this.#scheduler.requestPhase(RenderPhase.FULL);
     }
-    return this.#scheduler.whenReady();
+    return this.#scheduler.whenPendingReady();
   }
 
   /**
@@ -3295,7 +3321,9 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * The currently focused cell position, or `null` if no rows are loaded.
    *
    * Returns a snapshot object with the row index, visible column index, and
-   * the field name of the focused column.
+   * the field name of the focused column. With column virtualization, `colIndex`
+   * indexes the rendered columns and is `-1` while the focused column is scrolled
+   * out of view; `field` always names the focused column.
    *
    * @group Focus & Navigation
    *
@@ -3308,7 +3336,10 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * ```
    */
   get focusedCell(): { rowIndex: number; colIndex: number; field: string } | null {
-    return this.#focusManager.focusedCell;
+    const cell = this.#focusManager.focusedCell;
+    // Parked off-window: the column windowing plugin knows which column has focus.
+    if (cell?.colIndex === -1) cell.field = this.query<ColumnConfig<T>>('offWindowFocus', undefined)[0]?.field ?? '';
+    return cell;
   }
 
   /**
@@ -3538,7 +3569,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * ```
    */
   getColumnState(): GridColumnState {
-    const plugins = this.#pluginManager?.getAll() ?? [];
+    const plugins = this.#plugins;
     return this.#configManager.collectState(plugins as BaseGridPlugin[]);
   }
 
@@ -3591,11 +3622,12 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * changes (visibility, order, sort).
    */
   #applyColumnState(state: GridColumnState): void {
-    // Snapshot column order, visibility, and sort before applying state
+    // Snapshot column order, visibility, sort, and the rendered set before applying state
     const prevColumns = this._columns;
     const prevSort = this._sortState;
+    const prevRendered = this._visibleColumns;
 
-    const plugins = (this.#pluginManager?.getAll() ?? []) as BaseGridPlugin[];
+    const plugins = this.#plugins;
     this.#configManager.applyState(state, plugins);
 
     // If the applied state contains sort entries, plugins may have updated
@@ -3612,10 +3644,16 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     if (!hasPluginSort && this.#isWidthOnlyChange(prevColumns, prevSort)) {
       // Invalidate visible columns cache (configManager bypasses grid._columns setter)
       this.#visibleColumnsCache = undefined;
+      // Widths move a `windowColumns` window (#603): a changed rendered set needs new header/body cells.
+      const rendered = this._visibleColumns;
+      if (rendered.length !== prevRendered.length || rendered.some((c, i) => c.field !== prevRendered[i].field)) {
+        this.#setup();
+        return;
+      }
       // Update CSS grid-template-columns — O(m) column count
       updateTemplate(this);
       // Notify plugins via afterRender hooks
-      this.#scheduler.requestPhase(RenderPhase.STYLE, 'column-width');
+      this.#scheduler.requestPhase(RenderPhase.STYLE);
       return;
     }
 
@@ -3694,44 +3732,21 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * ```
    */
   sort(field: string | null, direction?: 'asc' | 'desc'): void {
-    const external = isExternalSort(this);
-    // Clear sort
-    if (field === null) {
-      if (!this._sortState) return;
-      const prevField = this._sortState.field;
-      this._sortState = null;
-      if (external) {
-        // Controlled sort: the caller owns row order — keep it.
-        this.__originalOrder = [];
-        renderHeader(this);
-      } else {
-        this.__rowRenderEpoch++;
-        for (let i = 0; i < this._rowPool.length; i++) this._rowPool[i].__epoch = -1;
-        this._rows = this.__originalOrder.slice();
-        this.__originalOrder = [];
-        renderHeader(this);
-        this.refreshVirtualWindow(true);
-      }
-      this.dispatchEvent(new CustomEvent('sort-change', { detail: { field: prevField, direction: 0 } }));
-      this._pluginManager?.emitPluginEvent?.('sort-change', { field: prevField, direction: 0 });
-      this.requestStateChange?.();
-      return;
-    }
-
+    const sorted = this._sortState?.field;
     // External sort keeps sort keys that have no column (e.g. a hidden sort key):
     // a stand-in column carries the field for the event and announcement.
     const col =
-      (this._columns as ColumnConfig<T>[]).find((c) => c.field === field) ??
-      (external ? ({ field } as ColumnConfig<T>) : undefined);
-    if (!col) return;
-
-    if (direction) {
-      // Explicit direction
-      if (!this._sortState && !external) this.__originalOrder = this._rows.slice();
-      applySort(this, col, direction === 'desc' ? -1 : 1);
-    } else {
-      // Toggle: delegates to existing cycle logic
-      toggleSort(this, col);
+      (this._columns as ColumnConfig<T>[]).find((c) => c.field === (field ?? sorted)) ??
+      (isExternalSort(this) && (field ?? sorted) != null ? ({ field: field ?? sorted } as ColumnConfig<T>) : undefined);
+    if (field === null) {
+      this.#initialSortCleared = true;
+      // Clear sort — the column may be gone; the event and announcement still name its field.
+      if (sorted != null) clearSort(this, col ?? { field: sorted });
+      else cancelPendingSort(this);
+    } else if (col) {
+      // An explicit direction, or toggle through the header click cycle.
+      if (direction) applySort(this, col, direction === 'desc' ? -1 : 1);
+      else toggleSort(this, col);
     }
   }
   // #endregion
@@ -3747,7 +3762,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @internal Plugin API
    */
   requestStateChange(): void {
-    const plugins = (this.#pluginManager?.getAll() ?? []) as BaseGridPlugin[];
+    const plugins = this.#plugins;
     this.#configManager.requestStateChange(plugins);
   }
 
@@ -3769,10 +3784,9 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
   resetColumnState(): void {
     // Clear initial state
     this.#initialColumnState = undefined;
-    this.__originalOrder = [];
 
     // Use ConfigManager to reset state
-    const plugins = (this.#pluginManager?.getAll() ?? []) as BaseGridPlugin[];
+    const plugins = this.#plugins;
     this.#configManager.resetState(plugins);
 
     // Re-initialize columns from config
@@ -3864,7 +3878,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     // Request COLUMNS phase to reprocess columns (including column groups) and render header
     // #render() rebuilds the DOM with an empty header-row, so we need COLUMNS phase (5)
     // which includes processColumns (for column groups), processRows, and renderHeader
-    this.#scheduler.requestPhase(RenderPhase.COLUMNS, 'shellRefresh');
+    this.#scheduler.requestPhase(RenderPhase.COLUMNS);
   }
   // #endregion
 
@@ -3877,6 +3891,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * Use this to style custom cell renderers, editors, or detail panels.
    *
    * Uses adoptedStyleSheets for efficiency - styles survive DOM rebuilds.
+   * Sheets are adopted while the grid is connected: removing the grid from the
+   * document un-adopts them, and re-inserting it adopts them again.
    *
    * @group Custom Styles
    * @param id - Unique identifier for the style block (for removal/updates)
@@ -3906,8 +3922,8 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
     }
     sheet.replaceSync(css);
 
-    // Update adoptedStyleSheets to include all custom sheets
-    this.#updateAdoptedStyleSheets();
+    // A disconnected grid adopts its sheets on connect (see #725).
+    if (this.isConnected) this.#updateAdoptedStyleSheets();
   }
 
   /**
@@ -3917,9 +3933,10 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    * @param id - The ID used when registering the styles
    */
   unregisterStyles(id: string): void {
-    if (this.#customStyleSheets.delete(id)) {
-      this.#updateAdoptedStyleSheets();
-    }
+    const sheet = this.#customStyleSheets.get(id);
+    if (!sheet) return;
+    this.#customStyleSheets.delete(id);
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== sheet);
   }
 
   /**
@@ -3937,14 +3954,15 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
    */
   #updateAdoptedStyleSheets(): void {
     const customSheets = Array.from(this.#customStyleSheets.values());
-
-    // Start with document's existing sheets (excluding any we've added before)
-    // We track custom sheets by their presence in our map
-    const existingSheets = document.adoptedStyleSheets.filter(
-      (sheet) => !Array.from(this.#customStyleSheets.values()).includes(sheet),
-    );
-
+    const existingSheets = document.adoptedStyleSheets.filter((sheet) => !customSheets.includes(sheet));
     document.adoptedStyleSheets = [...existingSheets, ...customSheets];
+  }
+
+  /** Un-adopt this grid's sheets but keep them registered, so a reconnect can re-adopt them. */
+  #removeAdoptedStyleSheets(): void {
+    if (!this.#customStyleSheets.size) return;
+    const customSheets = Array.from(this.#customStyleSheets.values());
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => !customSheets.includes(sheet));
   }
   // #endregion
 
@@ -4107,7 +4125,7 @@ export class DataGridElement<T = any> extends HTMLElement implements InternalGri
 
     // Request a COLUMNS phase render through the scheduler
     // This batches with any other pending work (e.g., afterConnect)
-    this.#scheduler.requestPhase(RenderPhase.COLUMNS, 'refreshColumns');
+    this.#scheduler.requestPhase(RenderPhase.COLUMNS);
   }
   // #endregion
 

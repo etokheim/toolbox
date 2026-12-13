@@ -62,7 +62,7 @@ interface Employee {
 }
 
 function EmployeeGrid() {
-  const [employees, setEmployees] = useState<Employee[]>([
+  const [employees] = useState<Employee[]>([
     { id: 1, name: 'Alice', department: 'Engineering', salary: 95000 },
     { id: 2, name: 'Bob', department: 'Marketing', salary: 75000 },
     { id: 3, name: 'Charlie', department: 'Sales', salary: 85000 },
@@ -77,7 +77,6 @@ function EmployeeGrid() {
         { field: 'department', header: 'Department', sortable: true },
         { field: 'salary', header: 'Salary', type: 'number' },
       ]}
-      onRowsChange={setEmployees}
     />
   );
 }
@@ -618,6 +617,38 @@ function MyComponent() {
 }
 ```
 
+### Feature Hooks and DataGridRef
+
+Feature hooks accept a CSS selector, grid element, `DataGridRef`, or a ref to either. Pass the
+`DataGrid` ref when a toolbar or other parent component needs to control a grid rendered below it:
+
+```tsx
+import { useRef } from 'react';
+import { DataGrid, type DataGridRef } from '@toolbox-web/grid-react';
+import { useGridSelection } from '@toolbox-web/grid-react/features/selection';
+import { useGridExport } from '@toolbox-web/grid-react/features/export';
+
+function EmployeePage() {
+  const gridRef = useRef<DataGridRef<Employee>>(null);
+  const { selectAll } = useGridSelection(gridRef);
+  const { exportToCsv } = useGridExport(gridRef);
+
+  return (
+    <>
+      <button onClick={selectAll}>Select all</button>
+      <button onClick={() => exportToCsv('employees.csv')}>Export CSV</button>
+      <DataGrid ref={gridRef} rows={employees} selection="row" export />
+    </>
+  );
+}
+```
+
+When a feature hook is used inside the `<DataGrid>` subtree, its argument may be omitted and the
+grid is resolved from React context. Selector strings remain supported for existing integrations;
+selector and ref targets are re-resolved when a grid mounts or disconnects, a selector match changes,
+or a ref points to a different grid on render. Hook methods resolve the current target when called, so retained
+methods do not keep using an earlier grid.
+
 ## Event Handling
 
 ### Via Props
@@ -853,6 +884,7 @@ import type {
   GridDetailContext,
   GridToolPanelContext,
   DataGridRef,
+  GridTarget,
   DataGridProps,
   // Feature props
   FeatureProps,
@@ -875,10 +907,11 @@ import type {
 | `gridConfig`         | `GridConfig`                               | Full configuration object                      |
 | `fitMode`            | `'stretch' \| 'fit-columns' \| 'auto-fit'` | Column sizing mode                             |
 | `customStyles`       | `string`                                   | CSS injected via `document.adoptedStyleSheets` |
-| `onRowsChange`       | `(rows: TRow[]) => void`                   | Rows changed callback                          |
-| `onCellEdit`         | `(event: CustomEvent) => void`             | Cell edited callback                           |
-| `onRowClick`         | `(event: CustomEvent) => void`             | Row clicked callback                           |
-| `onChangedRowsReset` | `(event: CustomEvent) => void`             | Changed rows state was reset                   |
+| `onDataChange`       | `(detail, event) => void`                  | Row data changed (assignment, insert, remove)  |
+| `onCellCommit`       | `(detail, event) => void`                  | Cell edit committed                            |
+| `onRowClick`         | `(detail, event) => void`                  | Row clicked callback                           |
+| `onChangedRowsReset` | `(detail, event) => void`                  | Changed rows state was reset                   |
+| `onRowsChange`       | `(rows: TRow[]) => void`                   | **Deprecated** — never fires; removed in v4    |
 
 **Feature Props** (require corresponding feature import):
 
@@ -922,6 +955,9 @@ import type {
 | `editor`    | `(ctx: ColumnEditorContext<TRow, TValue>) => ReactNode` | Custom editor (context type from `@toolbox-web/grid`)   |
 
 ### DataGridRef Methods
+
+`DataGridRef` can also be passed directly to React feature hooks, or through the ref object returned
+by `useRef`, to target a grid from a parent component.
 
 | Method                    | Description                 |
 | ------------------------- | --------------------------- |

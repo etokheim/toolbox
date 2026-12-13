@@ -175,7 +175,7 @@ describe('CellEntry controls and adjacent row-checkbox owner', () => {
       const name = grid.querySelector('[data-name="Parent"]');
       nameUnmount.mockClear();
       const activate = vi.fn();
-      const keys = vi.spyOn(grid, '_dispatchKeyDown');
+      const keys = vi.spyOn(grid._pluginManager, 'onKeyDown');
       grid.addEventListener('cell-activate', activate);
       adjacent.addEventListener('cell-activate', activate);
       grid.addEventListener('cell-click', activate);

@@ -11,6 +11,7 @@
 
 import { readCellField } from '../../core/internal/value-accessor';
 import type { ColumnConfig, ColumnEditorContext } from '../../core/types';
+import { formatLocalDate } from '../shared/local-date';
 import type { DateEditorParams, NumberEditorParams, SelectEditorParams, TextEditorParams } from './types';
 
 // ============================================================================
@@ -28,19 +29,24 @@ type AnyColumn = ColumnConfig<any>;
 // Utilities
 // ============================================================================
 
+function resolveLiveEditorRow(ctx: ColumnEditorContext): unknown {
+  const grid = ctx.grid as (typeof ctx.grid & {
+    _getRowEntry?: (rowId: string) => { row: unknown } | undefined;
+  }) | undefined;
+  return ctx.rowId && grid?._getRowEntry
+    ? grid._getRowEntry(ctx.rowId)?.row ?? ctx.row
+    : ctx.row;
+}
+
+function resolveLiveEditorValue(ctx: ColumnEditorContext): unknown {
+  return readCellField(resolveLiveEditorRow(ctx) as Record<string, unknown>, ctx.field);
+}
+
 /** Resolve column.options (handles both array and function forms) */
 function resolveOptions(column: AnyColumn): ColumnOption[] {
   const raw = column.options;
   if (!raw) return [];
   return typeof raw === 'function' ? raw() : raw;
-}
-
-/** Format a Date as YYYY-MM-DD string */
-function toISODate(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
 }
 
 // ============================================================================
@@ -62,6 +68,8 @@ function createNumberEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HT
 
     const commit = () => {
       if (input.value === '') {
+        const liveValue = resolveLiveEditorValue(ctx);
+        if (liveValue == null) return;
         if (column.nullable) {
           ctx.commit(null);
         } else {
@@ -100,13 +108,7 @@ function createDateEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HTML
     const input = document.createElement('input');
     input.type = 'date';
 
-    // Set initial value - handle both Date objects and string dates
-    if (ctx.value instanceof Date) {
-      input.valueAsDate = ctx.value;
-    } else if (typeof ctx.value === 'string' && ctx.value) {
-      // String date like "2019-10-09" - set directly as value
-      input.value = ctx.value.split('T')[0]; // Handle ISO strings too
-    }
+    setInputValue(input, ctx.value, column);
     if (params?.min) input.min = params.min;
     if (params?.max) input.max = params.max;
     if (params?.placeholder) input.placeholder = params.placeholder;
@@ -121,7 +123,7 @@ function createDateEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HTML
           const fallback = params?.default;
           if (typeof ctx.value === 'string' || typeof fallback === 'string') {
             // String mode: use default string or today as YYYY-MM-DD
-            ctx.commit(typeof fallback === 'string' ? fallback : toISODate(fallback ?? new Date()));
+            ctx.commit(typeof fallback === 'string' ? fallback : formatLocalDate(fallback ?? new Date()));
           } else {
             // Date object mode
             ctx.commit(fallback instanceof Date ? fallback : new Date());
@@ -129,12 +131,7 @@ function createDateEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HTML
         }
         return;
       }
-      if (typeof ctx.value === 'string') {
-        // Original was string, return string in YYYY-MM-DD format
-        ctx.commit(input.value);
-      } else {
-        ctx.commit(input.valueAsDate);
-      }
+      ctx.commit(readDateValue(input, column, readCellField(ctx.row, ctx.field) ?? ctx.value));
     };
 
     input.addEventListener('change', commit);
@@ -217,12 +214,15 @@ function createSelectEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HT
       if (column.multi) {
         const next = readMultiSelectValue(select, column);
         // Compare with the row, not a local cache: a vetoed commit leaves it unchanged, so blur retries.
-        if (isSameEditorValue(readCellField(ctx.row, ctx.field), next)) return;
+        if (isSameEditorValue(readCellField(resolveLiveEditorRow(ctx) as Record<string, unknown>, ctx.field), next)) return;
         ctx.commit(next);
       } else if (column.nullable && select.value === NULLABLE_BLANK_VALUE) {
         ctx.commit(null);
       } else {
-        ctx.commit(select.value);
+        const selected = Array.from(select.options).find((option) => option.selected);
+        const next = selected && optionValues.has(selected) ? optionValues.get(selected) : select.value;
+        if (isSameEditorValue(resolveLiveEditorValue(ctx), next)) return;
+        ctx.commit(next);
       }
     };
 
@@ -251,9 +251,12 @@ function createTextEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HTML
     // Commit function preserves original type when possible
     const commit = () => {
       const inputVal = input.value;
+      const liveValue = resolveLiveEditorValue(ctx);
+      if (inputVal === (typeof liveValue === 'string' ? liveValue.replace(/[\n\r]/g, '') : liveValue != null ? String(liveValue) : '')) return;
 
       // Empty input handling
       if (inputVal === '') {
+        if (liveValue == null) return;
         if (column.nullable) {
           ctx.commit(null);
         } else {
@@ -269,8 +272,9 @@ function createTextEditor(column: AnyColumn): (ctx: ColumnEditorContext) => HTML
         return;
       }
       // Preserve numeric type for custom column types (e.g., currency)
-      if (typeof ctx.value === 'number') {
-        ctx.commit(Number(inputVal));
+      if (typeof liveValue === 'number') {
+        const next = Number(inputVal);
+        if (!Number.isNaN(next)) ctx.commit(next);
       } else {
         ctx.commit(inputVal);
       }
@@ -340,11 +344,21 @@ function readDateValue(input: HTMLInputElement, column?: AnyColumn, originalValu
     if (typeof originalValue === 'string') return originalValue || new Date().toISOString().slice(0, 10);
     return (originalValue as Date) ?? new Date();
   }
-  // Preserve original type: if original was a string, return string (YYYY-MM-DD format)
-  if (typeof originalValue === 'string') {
-    return input.value; // input.value is already in YYYY-MM-DD format
+  if (originalValue instanceof Date) {
+    if (input.value === formatLocalDate(originalValue)) return originalValue;
+    const [year, month, day] = input.value.split('-').map(Number);
+    const result = new Date(originalValue.getTime());
+    result.setFullYear(year, month - 1, day);
+    return result;
   }
-  return input.valueAsDate;
+  if (typeof originalValue === 'string') {
+    return input.value === originalValue.split('T')[0] ? originalValue : input.value;
+  }
+  const [year, month, day] = input.value.split('-').map(Number);
+  const result = new Date(0);
+  result.setHours(0, 0, 0, 0);
+  result.setFullYear(year, month - 1, day);
+  return result;
 }
 
 /**
@@ -353,11 +367,22 @@ function readDateValue(input: HTMLInputElement, column?: AnyColumn, originalValu
  */
 function readTextInputValue(input: HTMLInputElement, column?: AnyColumn, originalValue?: unknown): unknown {
   // For text inputs, check if original value was a number to preserve type
-  if (typeof originalValue === 'number') return readNumericValue(input.value, column);
-  // Nullable text: empty → null; non-nullable: empty → ''
-  if (input.value === '' && (originalValue === null || originalValue === undefined)) {
-    return column?.nullable ? null : '';
+  if (typeof originalValue === 'number') {
+    if (input.value === String(originalValue)) return originalValue;
+    const next = readNumericValue(input.value, column);
+    return typeof next === 'number' && Number.isNaN(next) ? originalValue : next;
   }
+  if (typeof originalValue === 'boolean') {
+    if (input.value === String(originalValue)) return originalValue;
+  }
+  if (originalValue instanceof Date) {
+    if (input.value === String(originalValue)) return originalValue;
+  }
+  if (Array.isArray(originalValue)) {
+    if (input.value === String(originalValue)) return originalValue;
+  }
+  // Untouched nullish values must not be converted by native readers.
+  if (input.value === '' && (originalValue === null || originalValue === undefined)) return originalValue;
   // Preserve values with characters <input> can't represent (newlines, etc.)
   if (typeof originalValue === 'string' && input.value === originalValue.replace(/[\n\r]/g, '')) {
     return originalValue;
@@ -380,6 +405,14 @@ function readTextControlValue(
   // (before the numeric branch, which would turn it into NaN). Mirrors createSelectEditor's commit.
   if (input instanceof HTMLSelectElement && column?.nullable && input.value === NULLABLE_BLANK_VALUE) {
     return null;
+  }
+  if (input instanceof HTMLSelectElement) {
+    const selected = Array.from(input.options).find((option) => option.selected);
+    if (selected && optionValues.has(selected)) {
+      const next = optionValues.get(selected);
+      if (originalValue === next) return originalValue;
+      return next;
+    }
   }
   // Check column type OR original value type — preserves numeric type for
   // custom column types (e.g., currency).
@@ -408,6 +441,9 @@ export function getInputValue(
     case 'checkbox':
       return input.checked;
     case 'number':
+      if (input.value === '' && (originalValue === null || originalValue === undefined)) {
+        return originalValue;
+      }
       return readNumericValue(input.value, column);
     case 'date':
       return readDateValue(input, column, originalValue);
@@ -434,7 +470,7 @@ export function setInputValue(
   } else if (input instanceof HTMLInputElement && input.type === 'checkbox') {
     input.checked = !!value;
   } else if (input instanceof HTMLInputElement && input.type === 'date' && value instanceof Date) {
-    input.valueAsDate = value;
+    input.value = formatLocalDate(value);
   } else if (input instanceof HTMLInputElement && input.type === 'date' && typeof value === 'string') {
     input.value = value.split('T')[0];
   } else {
@@ -456,6 +492,12 @@ function writeSelectValue(select: HTMLSelectElement, value: unknown, nullable: b
   } else if (value == null && Array.from(select.options).some((o) => isBlankSentinel(o, nullable))) {
     select.value = NULLABLE_BLANK_VALUE;
   } else {
+    const configured = Array.from(select.options).find((option) =>
+      optionValues.has(option) && optionValues.get(option) === value);
+    if (configured) {
+      select.selectedIndex = configured.index;
+      return;
+    }
     select.value = String(value ?? '');
   }
 }
@@ -480,11 +522,13 @@ function writeMultiSelectValue(select: HTMLSelectElement, value: unknown, nullab
 }
 
 /**
- * Whether a value re-read from an editor equals the cell's original value. Arrays
- * (multi-select) compare as sets, since the DOM reports selections in option order
- * and every read yields a new array instance.
+ * Whether a value re-read from an editor equals the cell's original value.
+ * Dates compare by timestamp and arrays (multi-select) compare as sets.
  */
 export function isSameEditorValue(originalValue: unknown, value: unknown): boolean {
+  if (originalValue instanceof Date && value instanceof Date) {
+    return originalValue.getTime() === value.getTime();
+  }
   if (Array.isArray(originalValue) && Array.isArray(value)) {
     const original = new Set(originalValue);
     const next = new Set(value);

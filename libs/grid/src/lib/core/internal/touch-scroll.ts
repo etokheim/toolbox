@@ -18,6 +18,18 @@
  * changes during scrolling (e.g., responsive card mode with variable-height rows).
  */
 
+import { isRTL } from './utils';
+
+function canScrollHorizontally(scrollArea: HTMLElement, delta: number): boolean {
+  if (!delta) return false;
+  const { scrollLeft, scrollWidth, clientWidth } = scrollArea;
+  const maxScroll = scrollWidth - clientWidth;
+  if (isRTL(scrollArea)) {
+    return delta < 0 ? scrollLeft > -maxScroll : scrollLeft < 0;
+  }
+  return delta > 0 ? scrollLeft < maxScroll : scrollLeft > 0;
+}
+
 // #region Types
 export interface TouchScrollState {
   startY: number | null;
@@ -69,6 +81,7 @@ export function resetTouchState(state: TouchScrollState): void {
   state.lastX = null;
   state.lastTime = null;
   state.locked = false;
+  state.activePointerId = null;
 }
 
 /**
@@ -146,8 +159,7 @@ export function handleTouchMove(
     }
 
     if (elements.scrollArea) {
-      const { scrollLeft, scrollWidth, clientWidth } = elements.scrollArea;
-      const canScrollX = (incrX > 0 && scrollLeft < scrollWidth - clientWidth) || (incrX < 0 && scrollLeft > 0);
+      const canScrollX = canScrollHorizontally(elements.scrollArea, incrX);
 
       if (canScrollX) {
         elements.scrollArea.scrollLeft += incrX;
@@ -238,21 +250,24 @@ function startMomentumScroll(state: TouchScrollState, elements: TouchScrollEleme
 
   const animate = () => {
     const now = performance.now();
-    const elapsed = now - lastFrameTime;
+    const elapsed = Math.min(now - lastFrameTime, 50);
     lastFrameTime = now;
 
     // Apply friction proportional to actual elapsed time.
     const frames = elapsed / 16;
     const decay = Math.pow(friction, frames);
+    const initialVelocityY = state.velocityY;
+    const initialVelocityX = state.velocityX;
     state.velocityY *= decay;
     state.velocityX *= decay;
 
-    // Convert velocity (px/ms) to per-frame scroll amount (~16ms per frame)
-    const scrollY = state.velocityY * 16;
-    const scrollX = state.velocityX * 16;
+    // Integrate the exponential velocity curve over the elapsed interval.
+    const decayRate = -Math.log(friction) / 16;
+    const scrollY = decayRate > 0 ? (initialVelocityY * (1 - decay)) / decayRate : 0;
+    const scrollX = decayRate > 0 ? (initialVelocityX * (1 - decay)) / decayRate : 0;
 
-    const movingY = Math.abs(scrollY) >= minFrameScroll;
-    const movingX = Math.abs(scrollX) >= minFrameScroll;
+    const movingY = Math.abs(state.velocityY * 16) >= minFrameScroll;
+    const movingX = Math.abs(state.velocityX * 16) >= minFrameScroll;
 
     // Only apply scroll when per-frame amount is visible (>= 1px).
     // Without this guard, a delayed rAF callback (e.g. 400ms gap from
@@ -291,6 +306,8 @@ export function setupTouchScrollListeners(
   elements: TouchScrollElements,
   signal: AbortSignal,
 ): void {
+  resetTouchState(state);
+
   gridContentEl.addEventListener(
     'pointerdown',
     (e: PointerEvent) => {
@@ -462,9 +479,7 @@ export function setupWheelScrollListeners(
 
       if (isHorizontal && scrollArea) {
         const delta = e.shiftKey ? e.deltaY : e.deltaX;
-        const { scrollLeft, scrollWidth, clientWidth } = scrollArea;
-        const canScroll = (delta > 0 && scrollLeft < scrollWidth - clientWidth) || (delta < 0 && scrollLeft > 0);
-        if (canScroll) {
+        if (canScrollHorizontally(scrollArea, delta)) {
           e.preventDefault();
           scrollArea.scrollLeft += delta;
         } else guardHorizontalEdge(e, scrollArea);

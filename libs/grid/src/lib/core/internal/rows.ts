@@ -1,5 +1,13 @@
 import { FOCUSABLE_EDITOR_SELECTOR, GridClasses } from '../constants';
-import type { ColumnInternal, ColumnViewRenderer, GridHost, InternalGrid, RowElementInternal } from '../types';
+import type {
+  ColumnInternal,
+  ColumnViewRenderer,
+  GridHost,
+  InternalGrid,
+  RowElementInternal,
+  TypeDefault,
+} from '../types';
+import { ariaColIndex } from './aria';
 import { canRetainControl, consumeCellContentInvalidation, isControlEvent, releaseCell } from './control-lifecycle';
 import {
   CELL_CLASS_ERROR,
@@ -10,11 +18,12 @@ import {
   warnDiagnostic,
 } from './diagnostics';
 import { ensureCellVisible } from './keyboard';
-import { parkCellLoadingOverlay, setCellLoadingState, setRowLoadingState } from './loading';
+import { parkCellLoadingOverlay, removeCellLoadingOverlay, setCellLoadingState, setRowLoadingState } from './loading';
 import { clearRowForRebuild, releasePooledRow } from './row-teardown';
+import { isSyntheticRow } from './row-utils';
 import { evalTemplateString, finalCellScrub, setSanitizedHTML } from './sanitize';
 import { booleanCellHTML, clearCellFocus, formatDateValue, getRowIndexFromCell } from './utils';
-import { resolveCellValue } from './value-accessor';
+import { accessorCacheIdentity, resolveCellValue } from './value-accessor';
 import { getRowWindow } from './row-window';
 import { getRowFlow } from './row-flow';
 import { tryResolveRowId } from './row-identity';
@@ -23,46 +32,34 @@ import { tryResolveRowId } from './row-identity';
 export type RenderRowHook = (row: any, rowEl: HTMLElement, rowIndex: number) => boolean;
 
 // #region Type Defaults Resolution
+/** The framework adapter's app-level type default for `col.type`, if any. */
+function adapterTypeDefault<TRow>(grid: InternalGrid<TRow>, col: ColumnInternal<TRow>) {
+  return col.type ? grid.__frameworkAdapter?.getTypeDefault?.<TRow>(col.type, grid._hostElement) : undefined;
+}
+
 /**
  * Resolves the renderer for a column using the priority chain:
  * 1. Column-level (`column.renderer` / `column.viewRenderer`)
- *    NOTE: typeDefaults are applied to columns at config merge time,
- *    so columns with matching types already have their renderer set.
- * 2. App-level (framework adapter's `getTypeDefault`)
+ *    NOTE: typeDefaults from gridConfig are applied to columns at config merge time
+ *    (`ConfigManager.#applyTypeDefaultsToColumns()`), so they already appear as `col.renderer`.
+ * 2. App-level (framework adapter's `getTypeDefault`, registered dynamically)
  * 3. Returns undefined (caller uses built-in or fallback)
  */
 export function resolveRenderer<TRow>(
   grid: InternalGrid<TRow>,
   col: ColumnInternal<TRow>,
 ): ColumnViewRenderer<TRow, unknown> | undefined {
-  // 1. Column-level renderer (highest priority)
-  // NOTE: typeDefaults from gridConfig are applied to columns at config merge time
-  // by ConfigManager.#applyTypeDefaultsToColumns(), so they appear here as col.renderer
-  const columnRenderer = col.renderer || col.viewRenderer;
-  if (columnRenderer) return columnRenderer;
+  return col.renderer || col.viewRenderer || adapterRenderer(adapterTypeDefault(grid, col)) || undefined;
+}
 
-  // No type specified - no type defaults to check
-  if (!col.type) return undefined;
-
-  // 2. App-level registry (via framework adapter)
-  // This is for framework adapters that register type defaults dynamically
-  const adapter = grid.__frameworkAdapter;
-  if (adapter?.getTypeDefault) {
-    const appDefault = adapter.getTypeDefault<TRow>(col.type, grid._hostElement);
-    if (appDefault?.renderer) {
-      return appDefault.renderer;
-    }
-  }
-
-  // 3. No custom renderer - caller uses built-in/fallback
-  return undefined;
+/** An adapter type default's renderer; `viewRenderer` is an alias, as on columns. */
+function adapterRenderer<TRow>(typeDefault: TypeDefault<TRow> | undefined) {
+  return typeDefault?.renderer || typeDefault?.viewRenderer;
 }
 
 /**
  * Resolves the format function for a column using the priority chain:
- * 1. Column-level (`column.format`)
- *    NOTE: typeDefaults are applied to columns at config merge time,
- *    so columns with matching types already have their format set.
+ * 1. Column-level (`column.format`) — typeDefaults are merged in at config time, as above.
  * 2. App-level (framework adapter's `getTypeDefault`)
  * 3. Returns undefined (caller uses built-in or fallback)
  */
@@ -70,26 +67,8 @@ export function resolveFormat<TRow>(
   grid: InternalGrid<TRow>,
   col: ColumnInternal<TRow>,
 ): ((value: unknown, row: TRow) => string) | undefined {
-  // 1. Column-level format (highest priority)
-  // NOTE: typeDefaults from gridConfig are applied to columns at config merge time
-  // by ConfigManager.#applyTypeDefaultsToColumns(), so they appear here as col.format
-  if (col.format) return col.format;
-
-  // No type specified - no type defaults to check
-  if (!col.type) return undefined;
-
-  // 2. App-level registry (via framework adapter)
-  // This is for framework adapters that register type defaults dynamically
-  const adapter = grid.__frameworkAdapter;
-  if (adapter?.getTypeDefault) {
-    const appDefault = adapter.getTypeDefault<TRow>(col.type, grid._hostElement);
-    if (appDefault?.format) {
-      return appDefault.format as (value: unknown, row: TRow) => string;
-    }
-  }
-
-  // 3. No custom format - caller uses built-in/fallback
-  return undefined;
+  return (col.format || adapterTypeDefault(grid, col)?.format || undefined) as
+    ((value: unknown, row: TRow) => string) | undefined;
 }
 // #endregion
 
@@ -128,7 +107,7 @@ function clearEditingState(rowEl: RowElementInternal): void {
  * Dynamic attributes (data-col, data-row, etc.) are set after cloning.
  */
 const cellTemplate = document.createElement('template');
-cellTemplate.innerHTML = '<div class="cell" role="gridcell" part="cell"></div>';
+cellTemplate.innerHTML = '<div class="cell" role="gridcell" part="cell" aria-selected="false"></div>';
 
 /**
  * Row template for cloning. Pre-configured with static attributes.
@@ -157,8 +136,7 @@ export function createRowFromTemplate(): HTMLDivElement {
  * Invalidate the cell cache (call when rows or columns change).
  */
 export function invalidateCellCache(grid: InternalGrid): void {
-  grid.__cellDisplayCache = undefined;
-  grid.__cellCacheEpoch = undefined;
+  grid.__cellsDirty = true;
   grid.__hasSpecialColumns = undefined; // Reset fast-path check
 }
 
@@ -209,7 +187,7 @@ function emitAfterCellRender(
   rowIndex: number,
   value: unknown,
 ): void {
-  grid._afterCellRender?.({
+  grid._pluginManager?.afterCellRender({
     row: rowData,
     rowIndex,
     column: col,
@@ -221,16 +199,85 @@ function emitAfterCellRender(
 }
 
 /**
- * Number of header rows above the data rows (1, or 2 when a column-group header
- * row is present). Cached on the grid — used to offset `aria-rowindex`.
+ * This grid's header rows (`role="row"` children of its `.header`), in DOM order.
+ * Scoped to `_headerRowEl`'s parent so a nested grid (detail panel, cell renderer)
+ * with its own header rows is never counted. A header taken out of the
+ * accessibility tree (`aria-hidden="true"` — the Responsive plugin in card mode,
+ * where it is also `display: none`) contributes no rows. `null` when the host has
+ * no cached header ref (test mocks).
+ *
+ * This is a PLUGIN contract, read when `syncHeaderRowCount` runs after plugin
+ * `afterRender` hooks — a plugin that hides its header writes the attribute in
+ * `afterRender` and the count follows in the same frame. `.header` is internal
+ * DOM, not public API: an attribute flipped on it from outside a render is not
+ * observed, and the count catches up on the next render.
+ */
+function ownHeaderRows(grid: GridHost): NodeListOf<Element> | null {
+  const header = grid._headerRowEl?.parentElement;
+  return header ? header.querySelectorAll(':scope:not([aria-hidden="true"]) > [role="row"]') : null;
+}
+
+/**
+ * Probe the DOM for the number of header rows above the data rows (1, or 2 when
+ * a column-group header row is present). Zero is legitimate: `renderHeader`
+ * drops `role="row"` from a header with no columns, so nothing is advertised
+ * that a screen reader cannot reach. Hosts without a header ref (test mocks)
+ * count as a single header row.
+ */
+function probeHeaderRowCount(grid: GridHost): number {
+  return ownHeaderRows(grid)?.length ?? 1;
+}
+
+/**
+ * Number of header rows above the data rows, cached on the grid and used to
+ * offset `aria-rowindex`. The cache is refreshed by {@link syncHeaderRowCount}
+ * after plugin `afterRender` hooks — the only place header structure changes.
  */
 function resolveHeaderRowCount(grid: GridHost): number {
   let headerRowCount = grid.__cachedHeaderRowCount;
   if (headerRowCount === undefined) {
-    headerRowCount = grid.querySelector('.header-group-row') ? 2 : 1;
+    headerRowCount = probeHeaderRowCount(grid);
     grid.__cachedHeaderRowCount = headerRowCount;
   }
   return headerRowCount;
+}
+
+/**
+ * Re-sync `aria-rowindex` with the header structure after plugins have mutated
+ * the header DOM (#583).
+ *
+ * `GroupingColumnsPlugin.afterRender()` inserts/removes `.header-group-row`
+ * AFTER `renderHeader` stamped `.header-row` as row 1 and `renderVisibleRows`
+ * stamped the data rows with the then-current header count, so both can be
+ * stale by one. This numbers the header rows 1..n in DOM order and, when the
+ * count changed, shifts every pooled data row by the delta — in the same frame,
+ * without requesting another ROWS render. The per-row `__ariaRowIndex` guard
+ * keeps subsequent renders consistent with the shifted values.
+ *
+ * @returns true when the header row count changed and data rows were re-stamped
+ */
+export function syncHeaderRowCount(grid: GridHost): boolean {
+  const headerRows = ownHeaderRows(grid);
+  if (headerRows) {
+    for (let i = 0; i < headerRows.length; i++) {
+      const index = String(i + 1);
+      if (headerRows[i].getAttribute('aria-rowindex') !== index) headerRows[i].setAttribute('aria-rowindex', index);
+    }
+  }
+
+  const previous = grid.__cachedHeaderRowCount;
+  const current = headerRows?.length ?? 1;
+  if (previous === current) return false;
+  grid.__cachedHeaderRowCount = current;
+  if (previous === undefined) return false;
+
+  const delta = current - previous;
+  for (const rowEl of grid._rowPool) {
+    if (rowEl.__ariaRowIndex === undefined) continue;
+    rowEl.__ariaRowIndex += delta;
+    rowEl.setAttribute('aria-rowindex', String(rowEl.__ariaRowIndex));
+  }
+  return true;
 }
 
 /**
@@ -345,6 +392,7 @@ function reconcileRow(
   epoch: number | undefined,
   structureValid: boolean,
   dataRefChanged: boolean,
+  contentDirty: boolean | undefined,
 ): void {
   const hasEditing = hasEditingCells(rowEl);
   // In grid edit mode every row carries editors — but only rows that were NOT
@@ -357,25 +405,18 @@ function reconcileRow(
     (!dataRefChanged && (!!grid._isGridEditMode || (grid._activeEditRows ?? -1) >= 0)) ||
     grid._activeEditRows === rowIndex;
 
-  if (!structureValid) {
-    if (hasEditing && isActivelyEditedRow) {
-      // Correct row and it owns live editors — preserve them.
-      fastPatchRow(grid, rowEl, rowData, rowIndex);
-      rowEl.__rowDataRef = rowData;
-      return;
+  if (!structureValid || (hasEditing && !isActivelyEditedRow)) {
+    const windowOnly = epoch !== undefined && grid.__windowEpoch === epoch && !dataRefChanged && !rowEl.__isCustomRow;
+    if ((hasEditing && isActivelyEditedRow) || windowOnly) {
+      // Re-key editors/window cells instead of patching by position. An outgoing editor may
+      // commit on blur, so its row must still patch non-editing cells and derived values.
+      rewindowRow(grid, rowEl, rowData, rowIndex, windowOnly && !contentDirty && !hasEditing);
+    } else {
+      const retainUtilityViews = !hasEditing && !rowEl.__isCustomRow && rowEl.__epoch !== epoch;
+      resetCustomRow(rowEl);
+      if (hasEditing) clearEditingState(rowEl);
+      renderInlineRow(grid, rowEl, rowData, rowIndex, retainUtilityViews);
     }
-    const retainUtilityViews = !hasEditing && !rowEl.__isCustomRow && rowEl.__epoch !== epoch;
-    resetCustomRow(rowEl);
-    if (hasEditing) clearEditingState(rowEl);
-    renderInlineRow(grid, rowEl, rowData, rowIndex, retainUtilityViews);
-    rowEl.__epoch = epoch;
-    rowEl.__rowDataRef = rowData;
-    return;
-  }
-
-  if (hasEditing && !isActivelyEditedRow) {
-    clearEditingState(rowEl);
-    renderInlineRow(grid, rowEl, rowData, rowIndex);
     rowEl.__epoch = epoch;
     rowEl.__rowDataRef = rowData;
     return;
@@ -461,20 +502,6 @@ function applyRowClass(grid: GridHost, rowEl: HTMLElement, rowData: any): void {
 }
 
 /**
- * Rows a plugin synthesized (group headers, pivot aggregates, loading placeholders) are not
- * consumer data, so `rowClass` — typed as `(row: TRow) => …` — must never be invoked with them.
- */
-function isSyntheticRow(row: any): boolean {
-  return (
-    row != null &&
-    (row.__isGroupRow === true ||
-      row.__loading === true ||
-      row.__pivotIsGrandTotal === true ||
-      row.__pivotRowKey !== undefined)
-  );
-}
-
-/**
  * Render / patch the visible window of rows [start, end) using a recyclable DOM pool.
  * Newly required row elements are created and appended; excess are detached.
  * Uses an epoch counter to force full row rebuilds when structural changes (like columns) occur.
@@ -490,122 +517,160 @@ export function renderVisibleRows(
 ): void {
   const window = getRowWindow(grid);
   window?.select(start, end);
+  const contentDirty = grid.__cellsDirty;
+  grid.__cellsDirty = false;
   const needed = window ? window.indices.length : Math.max(0, end - start);
   const bodyEl = grid._bodyEl;
   const columns = grid._visibleColumns;
   const colLen = columns.length;
   const headerRowCount = resolveHeaderRowCount(grid);
 
-  if (window) grid._rowPool = window.reconcile(grid._rowPool, createRowFromTemplate);
-  syncRowPool(grid, start, needed, bodyEl);
+  // One outer batch spans pool reconciliation AND the render pass: a shrink releases rows whose
+  // adapter-cached content (e.g. Angular card components) may be re-mounted into a surviving row
+  // below, so deferred teardown must not flush until the final window is mounted.
+  const adapter = grid.__frameworkAdapter;
+  adapter?.beginBatch?.(grid);
+  try {
+    if (window) grid._rowPool = window.reconcile(grid._rowPool, createRowFromTemplate);
+    syncRowPool(grid, start, needed, bodyEl);
 
-  // Check if any plugin has a renderRow hook (cache this)
-  const hasRenderRowPlugins = renderRowHook && grid.__hasRenderRowPlugins !== false;
+    // Check if any plugin has a renderRow hook (cache this)
+    const hasRenderRowPlugins = renderRowHook && grid.__hasRenderRowPlugins !== false;
 
-  // Check if any plugin wants row-level hooks (avoid overhead when not needed)
-  const hasRowHook = grid._hasAfterRowRenderHook?.() ?? false;
+    // Check if any plugin wants row-level hooks (avoid overhead when not needed)
+    const hasRowHook = grid._pluginManager?.hasAfterRowRenderHook() ?? false;
 
-  // Plugin-rendered rows need rowClass re-applied after the hook, so hoist the check.
-  const hasRowClass = !!grid.effectiveConfig?.rowClass;
+    // Plugin-rendered rows need rowClass re-applied after the hook, so hoist the check.
+    const hasRowClass = !!grid.effectiveConfig?.rowClass;
 
-  // Cache variable-height function for per-row CSS variable override
-  const varHeightFn =
-    grid._virtualization?.variableHeights && typeof grid.effectiveConfig?.rowHeight === 'function'
-      ? (grid.effectiveConfig.rowHeight as (row: unknown, index: number) => number | undefined)
-      : null;
+    // Cache variable-height function for per-row CSS variable override
+    const varHeightFn =
+      grid._virtualization?.variableHeights && typeof grid.effectiveConfig?.rowHeight === 'function'
+        ? (grid.effectiveConfig.rowHeight as (row: unknown, index: number) => number | undefined)
+        : null;
 
-  for (let i = 0; i < needed; i++) {
-    const rowIndex = window ? window.indices[i] : start + i;
-    const rowData = grid._rows[rowIndex];
-    const rowEl = grid._rowPool[i] as RowElementInternal;
-
-    // aria-rowindex is 1-based and accounts for header rows. Pooled rows keep the
-    // same index across most renders (only scrolling shifts them), so guard the
-    // write — an unconditional `setAttribute` costs a string allocation plus an
-    // attribute mutation per row per frame.
-    const ariaRowIndex = rowIndex + headerRowCount + 1;
-    if (rowEl.__ariaRowIndex !== ariaRowIndex) {
-      rowEl.__ariaRowIndex = ariaRowIndex;
-      rowEl.setAttribute('aria-rowindex', String(ariaRowIndex));
-    }
-
-    // Structural rows must use the same height as the authoritative position cache.
-    if (varHeightFn) {
-      const h = rowData?.__loading === true ? undefined : varHeightFn(rowData, rowIndex);
-      if (h !== undefined && h > 0) {
-        rowEl.style.setProperty('--tbw-row-height', `${h}px`);
-      } else {
-        rowEl.style.removeProperty('--tbw-row-height');
+    for (let i = 0; i < needed; i++) {
+      const rowIndex = window ? window.indices[i] : start + i;
+      const rowData = grid._rows[rowIndex];
+      const rowEl = grid._rowPool[i] as RowElementInternal;
+      if (!varHeightFn && rowEl.__rowHeightOverride) {
+        if (rowEl.style.getPropertyValue('--tbw-row-height') === rowEl.__rowHeightOverride) {
+          rowEl.style.removeProperty('--tbw-row-height');
+        }
+        rowEl.__rowHeightOverride = undefined;
       }
-    }
 
-    // Let plugins handle custom row rendering (e.g., group rows)
-    const dataRefChanged = rowEl.__rowDataRef !== rowData;
-    if (dataRefChanged && rowEl.__hasCellLoading) {
-      releaseLoadingCells(grid, rowEl, rowEl.children);
-    }
-
-    if (hasRenderRowPlugins) {
-      // Custom renderers wipe the row via replaceChildren(), so a cell holding an
-      // adapter-mounted loader has to be released first — even when the row object is
-      // unchanged (e.g. toggling ResponsivePlugin's card layout). The hook may still
-      // decline the row, so snapshot the cells now and only release once it claims it.
-      const loadingCells = rowEl.__hasCellLoading ? Array.from(rowEl.children) : undefined;
-      const wasBusy = rowEl.hasAttribute('aria-busy');
-      // A recycled element can still carry the previous row's loading state (a
-      // placeholder's spinner + aria-busy). Custom renderers replace children and
-      // classes but don't own it; grid.setRowLoading() state is re-applied after render.
-      if (dataRefChanged && wasBusy) setRowLoadingState(rowEl, false, undefined, grid.__frameworkAdapter);
-      // An active `setRowLoading()` overlay is wiped by the same replaceChildren(); the
-      // post-pass replay mounts a fresh one, so the wiped loader must be unmounted.
-      const rowLoader =
-        wasBusy && rowEl.hasAttribute('aria-busy')
-          ? rowEl.querySelector<HTMLElement>(':scope > .tbw-row-loading-overlay')
-          : null;
-      if (renderRowHook!(rowData, rowEl, rowIndex)) {
-        if (loadingCells) releaseLoadingCells(grid, rowEl, loadingCells);
-        if (rowLoader && rowLoader.parentNode !== rowEl) grid.__frameworkAdapter?.unmount?.(rowLoader);
-        rowEl.__epoch = epoch;
-        rowEl.__rowDataRef = rowData;
-        // Custom renderers assign `className` wholesale (responsive cards, pivot rows), so
-        // rowClass has to run AFTER the hook — it would otherwise be wiped, or never applied.
-        if (hasRowClass && !isSyntheticRow(rowData)) applyRowClass(grid, rowEl, rowData);
-        if (rowEl.parentNode !== bodyEl) bodyEl.appendChild(rowEl);
-        continue;
+      // aria-rowindex is 1-based and accounts for header rows. Pooled rows keep the
+      // same index across most renders (only scrolling shifts them), so guard the
+      // write — an unconditional `setAttribute` costs a string allocation plus an
+      // attribute mutation per row per frame.
+      const ariaRowIndex = rowIndex + headerRowCount + 1;
+      if (rowEl.__ariaRowIndex !== ariaRowIndex) {
+        rowEl.__ariaRowIndex = ariaRowIndex;
+        rowEl.setAttribute('aria-rowindex', String(ariaRowIndex));
       }
+
+      // Apply per-row variable height via --tbw-row-height before the render hook, so rows a
+      // plugin renders itself (hook claims → `continue`) still match the position cache.
+      // Cells bind to this variable (min-height: var(--tbw-row-height)).
+      // The `measureRowHeight` guard in virtualization-manager.ts prevents this from corrupting s.rowHeight.
+      // Plugin-synthesized rows skip the consumer callback and use plugin, measured, or default height.
+      if (varHeightFn && isSyntheticRow(rowData)) {
+        // Only release a height core itself wrote; a consumer overwrite is left alone.
+        if (rowEl.__rowHeightOverride) {
+          if (rowEl.style.getPropertyValue('--tbw-row-height') === rowEl.__rowHeightOverride) {
+            rowEl.style.removeProperty('--tbw-row-height');
+          }
+          rowEl.__rowHeightOverride = undefined;
+        }
+      } else if (varHeightFn) {
+        const h = varHeightFn(rowData, rowIndex);
+        if (h !== undefined && h > 0) {
+          const override = `${h}px`;
+          rowEl.style.setProperty('--tbw-row-height', override);
+          rowEl.__rowHeightOverride = override;
+        } else {
+          rowEl.style.removeProperty('--tbw-row-height');
+          rowEl.__rowHeightOverride = undefined;
+        }
+      }
+
+      // Let plugins handle custom row rendering (e.g., group rows)
+      const dataRefChanged = rowEl.__rowDataRef !== rowData;
+      if (dataRefChanged && rowEl.__hasCellLoading) {
+        releaseLoadingCells(grid, rowEl, rowEl.children);
+      }
+
+      if (hasRenderRowPlugins) {
+        // Custom renderers wipe the row via replaceChildren(), so a cell holding an
+        // adapter-mounted loader has to be released first — even when the row object is
+        // unchanged (e.g. toggling ResponsivePlugin's card layout). The hook may still
+        // decline the row, so snapshot the cells now and only release once it claims it.
+        if (rowEl.__rowHeightOverride && isSyntheticRow(rowData)) {
+          if (rowEl.style.getPropertyValue('--tbw-row-height') === rowEl.__rowHeightOverride) {
+            rowEl.style.removeProperty('--tbw-row-height');
+          }
+          rowEl.__rowHeightOverride = undefined;
+        }
+        const loadingCells = rowEl.__hasCellLoading ? Array.from(rowEl.children) : undefined;
+        const wasBusy = rowEl.hasAttribute('aria-busy');
+        // A recycled element can still carry the previous row's loading state (a
+        // placeholder's spinner + aria-busy). Custom renderers replace children and
+        // classes but don't own it; grid.setRowLoading() state is re-applied after render.
+        if (dataRefChanged && wasBusy) setRowLoadingState(rowEl, false, undefined, grid.__frameworkAdapter);
+        // An active `setRowLoading()` overlay is wiped by the same replaceChildren(); the
+        // post-pass replay mounts a fresh one, so the wiped loader must be unmounted.
+        const rowLoader =
+          wasBusy && rowEl.hasAttribute('aria-busy')
+            ? rowEl.querySelector<HTMLElement>(':scope > .tbw-row-loading-overlay')
+            : null;
+        if (renderRowHook!(rowData, rowEl, rowIndex)) {
+          if (loadingCells) releaseLoadingCells(grid, rowEl, loadingCells);
+          if (rowLoader && rowLoader.parentNode !== rowEl) grid.__frameworkAdapter?.unmount?.(rowLoader);
+          rowEl.__epoch = epoch;
+          rowEl.__rowDataRef = rowData;
+          // Custom renderers assign `className` wholesale (responsive cards, pivot rows), so
+          // rowClass has to run AFTER the hook — it would otherwise be wiped, or never applied.
+          if (hasRowClass && !isSyntheticRow(rowData)) applyRowClass(grid, rowEl, rowData);
+          if (rowEl.parentNode !== bodyEl) bodyEl.appendChild(rowEl);
+          continue;
+        }
+      }
+
+      let cellCount = rowEl.children.length;
+      // Loading overlay is a non-cell child appended at the end — exclude from cell count
+      // to avoid false structure-invalid detection that causes unnecessary full rebuilds.
+      if (cellCount > colLen && rowEl.lastElementChild?.classList.contains('tbw-row-loading-overlay')) {
+        cellCount--;
+      }
+
+      // A plugin-rendered custom row (group header, loading placeholder) has foreign
+      // cell structure even when its cell count happens to match (single-column grids).
+      let structureValid = rowEl.__epoch === epoch && cellCount === colLen && !rowEl.__isCustomRow;
+      // A valid-looking structure can still have lost an external-view placeholder
+      // when the element was recycled for a different row.
+      if (structureValid && dataRefChanged && hasMissingExternalView(rowEl, columns, colLen)) {
+        structureValid = false;
+      }
+
+      reconcileRow(grid, rowEl, rowData, rowIndex, epoch, structureValid, dataRefChanged, contentDirty);
+
+      applyChangedClass(grid, rowEl, rowData);
+      applyRowClass(grid, rowEl, rowData);
+
+      // Call row-level plugin hook if any plugin registered it
+      if (hasRowHook) {
+        grid._pluginManager?.afterRowRender({
+          row: rowData,
+          rowIndex,
+          rowElement: rowEl,
+        });
+      }
+
+      if (rowEl.parentNode !== bodyEl) bodyEl.appendChild(rowEl);
     }
-
-    let cellCount = rowEl.children.length;
-    // Loading overlay is a non-cell child appended at the end — exclude from cell count
-    // to avoid false structure-invalid detection that causes unnecessary full rebuilds.
-    if (cellCount > colLen && rowEl.lastElementChild?.classList.contains('tbw-row-loading-overlay')) {
-      cellCount--;
-    }
-
-    // A plugin-rendered custom row (group header, loading placeholder) has foreign
-    // cell structure even when its cell count happens to match (single-column grids).
-    let structureValid = rowEl.__epoch === epoch && cellCount === colLen && !rowEl.__isCustomRow;
-    // A valid-looking structure can still have lost an external-view placeholder
-    // when the element was recycled for a different row.
-    if (structureValid && dataRefChanged && hasMissingExternalView(rowEl, columns, colLen)) {
-      structureValid = false;
-    }
-
-    reconcileRow(grid, rowEl, rowData, rowIndex, epoch, structureValid, dataRefChanged);
-
-    applyChangedClass(grid, rowEl, rowData);
-    applyRowClass(grid, rowEl, rowData);
-
-    // Call row-level plugin hook if any plugin registered it
-    if (hasRowHook) {
-      grid._afterRowRender?.({
-        row: rowData,
-        rowIndex,
-        rowElement: rowEl,
-      });
-    }
-
-    if (rowEl.parentNode !== bodyEl) bodyEl.appendChild(rowEl);
+  } finally {
+    adapter?.endBatch?.(grid);
   }
   if (window) {
     window.layout();
@@ -629,9 +694,10 @@ function hasSpecialColumns(grid: GridHost, columns: ColumnInternal[], colsLen: n
   if (cached !== undefined) return cached;
 
   let special = false;
-  const adapter = grid.__frameworkAdapter;
   for (let i = 0; i < colsLen; i++) {
     const col = columns[i];
+    // Adapter-level type defaults (framework adapters); cached per grid, so the eager lookup is cheap.
+    const typeDefault = adapterTypeDefault(grid, col);
     if (
       col.__viewTemplate ||
       col.__compiledView ||
@@ -642,9 +708,8 @@ function hasSpecialColumns(grid: GridHost, columns: ColumnInternal[], colsLen: n
       col.cellClass ||
       col.type === 'date' ||
       col.type === 'boolean' ||
-      // Check for adapter-level type defaults (framework adapters)
-      (col.type && adapter?.getTypeDefault?.(col.type, grid._hostElement)?.renderer) ||
-      (col.type && adapter?.getTypeDefault?.(col.type, grid._hostElement)?.format)
+      adapterRenderer(typeDefault) ||
+      typeDefault?.format
     ) {
       special = true;
       break;
@@ -719,7 +784,7 @@ function patchPlainCells(
 
     const col = columns[i];
     const value = resolveCellValue(rowData, col, rowIndex);
-    cell.textContent = value == null ? '' : String(value);
+    cell.textContent = String(value ?? '');
     if (loader) cell.appendChild(loader);
     // aria-selected only valid for gridcell, not checkbox (but this path has no special cols)
     patchCellFocus(cell, focusRow === rowIndex && focusCol === i);
@@ -732,47 +797,29 @@ function patchPlainCells(
 const UNSAFE_TEMPLATE_RE = /Reflect\.|\bProxy\b|ownKeys\(/;
 
 /**
- * Write the output of a column renderer into the cell.
+ * Evaluate a column's view template — the compiled `__compiledView` first, then the
+ * inline light-DOM `__viewTemplate` — shared by the build and patch paths so both
+ * keep the same template precedence and blocking rules.
  *
- * Renderers may return a string (sanitized HTML), a `Node` (adopted directly),
- * `null`/`undefined` (fall back to the raw value), or a framework-owned handle
- * (left alone — the adapter has already rendered in place).
+ * @returns the template HTML; `null` when the sanitizer's static analysis (compiled)
+ * or {@link UNSAFE_TEMPLATE_RE} (inline) rejected it; `undefined` when `col` has no template.
  */
-function applyRendererOutput(
-  grid: GridHost,
-  cell: HTMLElement,
+function viewTemplateHtml(
   col: ColumnInternal,
-  rowData: any,
+  rowData: Record<string, unknown> | null,
   value: unknown,
-  cellRenderer: ColumnViewRenderer<any, unknown>,
-): void {
-  // Pass cellEl for framework adapters that want to cache per-cell
-  const produced = cellRenderer({
-    row: rowData,
-    value,
-    field: col.field,
-    column: col,
-    grid: grid as any,
-    cellEl: cell,
-  });
-  if (typeof produced === 'string') {
-    // Release editor views before wiping cell content
-    releaseCell(grid, cell);
-    setSanitizedHTML(cell, produced);
-  } else if (produced instanceof Node) {
-    // Skip when the container is already a child of the cell — the framework
-    // adapter reused it and re-rendered in place.
-    if (produced.parentElement !== cell) {
-      releaseCell(grid, cell);
-      cell.innerHTML = '';
-      cell.appendChild(produced);
-    }
-  } else if (produced == null) {
-    // Renderer returned null/undefined - show raw value
-    releaseCell(grid, cell);
-    cell.textContent = value == null ? '' : String(value);
+): string | null | undefined {
+  const compiled = col.__compiledView;
+  if (compiled) {
+    const output = compiled({ row: rowData, value, field: col.field, column: col });
+    return compiled.__blocked ? null : output;
   }
-  // If produced is truthy but not a string or Node, the framework handles it
+  const tpl = col.__viewTemplate;
+  if (tpl) {
+    const rawTpl = tpl.innerHTML;
+    return UNSAFE_TEMPLATE_RE.test(rawTpl) ? null : evalTemplateString(rawTpl, { row: rowData, value });
+  }
+  return undefined;
 }
 
 /**
@@ -808,21 +855,14 @@ function applyFormattedValue(grid: GridHost, cell: HTMLElement, col: ColumnInter
     let displayStr: string;
     try {
       const formatted = formatFn(value, rowData);
-      displayStr = formatted == null ? '' : String(formatted);
+      displayStr = String(formatted ?? '');
     } catch (e) {
       // Log format errors as warnings (user configuration issue)
       warnDiagnostic(FORMAT_ERROR, `Format error in column '${col.field}': ${e}`, grid.id);
-      displayStr = value == null ? '' : String(value);
+      displayStr = String(value ?? '');
     }
     cell.textContent = displayStr;
-  } else if (col.type === 'date') {
-    cell.textContent = formatDateValue(value);
-  } else if (col.type === 'boolean') {
-    // Boolean cells have inner span with checkbox role for ARIA compliance
-    cell.innerHTML = booleanCellHTML(!!value);
-  } else {
-    cell.textContent = value == null ? '' : String(value);
-  }
+  } else renderPlainValue(cell, col, value, false);
 }
 
 /**
@@ -846,33 +886,21 @@ function patchCellContent(
 ): void {
   // Renderer priority chain: column → typeDefaults → adapter → built-in.
   const cellRenderer = resolveRenderer(grid, col);
-  let value: unknown;
+  // External views manage their own state; do not evaluate accessors or disturb their loaders.
+  if (col.externalView && !cellRenderer && !col.__compiledView && !col.__viewTemplate) return;
+  const value = resolveCellValue(rowData, col, rowIndex);
   // Same row object: an active loader is kept, not remounted. The row breadcrumb
   // skips the per-cell DOM query for rows that never showed a cell loader.
   const loader = (rowEl as RowElementInternal).__hasCellLoading ? parkCellLoadingOverlay(cell) : null;
 
   if (cellRenderer) {
     // Must re-invoke to get updated content.
-    value = resolveCellValue(rowData, col, rowIndex);
-    applyRendererOutput(grid, cell, col, rowData, value, cellRenderer);
-  } else if (col.__compiledView) {
-    // Compiled view template — re-evaluate with current row data.
-    value = resolveCellValue(rowData, col, rowIndex);
-    const output = col.__compiledView({ row: rowData, value, field: col.field, column: col });
-    applyTemplateOutput(grid, cell, col.__compiledView.__blocked ? null : output);
-  } else if (col.__viewTemplate) {
-    // Inline view template — re-evaluate with current row data.
-    value = resolveCellValue(rowData, col, rowIndex);
-    const rawTpl = col.__viewTemplate.innerHTML;
-    const html = UNSAFE_TEMPLATE_RE.test(rawTpl) ? null : evalTemplateString(rawTpl, { row: rowData, value });
-    applyTemplateOutput(grid, cell, html);
-  } else if (col.externalView) {
-    // External view cells are mounted once and manage their own state.
-    if (loader) cell.appendChild(loader);
-    return;
+    renderViaRenderer(grid, cell, col, cellRenderer, value, rowData, true);
   } else {
-    value = resolveCellValue(rowData, col, rowIndex);
-    applyFormattedValue(grid, cell, col, rowData, value);
+    // Compiled / inline view template — re-evaluate with current row data.
+    const html = viewTemplateHtml(col, rowData, value);
+    if (html !== undefined) applyTemplateOutput(grid, cell, html);
+    else applyFormattedValue(grid, cell, col, rowData, value);
   }
   if (loader) cell.appendChild(loader);
 
@@ -900,7 +928,7 @@ function fastPatchRow(
   const rowIndexStr = String(rowIndex);
 
   // Check if any plugin wants cell-level hooks (avoid overhead when not needed)
-  const hasCellHook = grid._hasAfterCellRenderHook?.() ?? false;
+  const hasCellHook = grid._pluginManager?.hasAfterCellRenderHook() ?? false;
 
   if (!hasSpecialColumns(grid, columns, colsLen)) {
     patchPlainCells(grid, rowEl, children, columns, minLen, rowData, rowIndex, rowIndexStr, hasCellHook);
@@ -965,6 +993,11 @@ const utilityViewOptions = new WeakMap<
   }
 >();
 
+/** Option keys compared for retention; the accessor identity token is re-minted by every config merge. */
+function utilityOptionKeys(col: ColumnInternal): PropertyKey[] {
+  return Reflect.ownKeys(col).filter((key) => key !== accessorCacheIdentity);
+}
+
 function rememberUtilityView(grid: GridHost, cell: HTMLElement, col: ColumnInternal): void {
   if (
     !col.utility ||
@@ -978,12 +1011,14 @@ function rememberUtilityView(grid: GridHost, cell: HTMLElement, col: ColumnInter
     return;
   const adapter = grid.__frameworkAdapter;
   if (!adapter?.canRetainCellView?.(cell)) return;
-  const options = Reflect.ownKeys(col).map((key): [PropertyKey, unknown] => [key, Reflect.get(col, key)]);
+  const options = utilityOptionKeys(col).map((key): [PropertyKey, unknown] => [key, Reflect.get(col, key)]);
   // Arbitrary nested mutable options have no reliable shallow ownership snapshot.
   if (
     options.some(
       ([key, value]) =>
-        value !== null && typeof value === 'object' && !(key === '__element' && value instanceof HTMLElement),
+        value !== null &&
+        typeof value === 'object' &&
+        !(key === '__element' && value instanceof HTMLElement),
     )
   )
     return;
@@ -1004,7 +1039,7 @@ function canRetainUtilityView(
   )
     return false;
   return (
-    Reflect.ownKeys(column).length === previous.options.length &&
+    utilityOptionKeys(column).length === previous.options.length &&
     previous.options.every(([key, value]) => Object.hasOwn(column, key) && Object.is(Reflect.get(column, key), value))
   );
 }
@@ -1032,7 +1067,7 @@ function retainedUtilityViews(
   for (let i = 0; i < cells.length; i++) {
     const cell = cells[i] as HTMLElement;
     const retainsAdapterView = sameId && canRetainUtilityView(adapter, cell, columns[i]);
-    const controlRetention = canRetainControl(cell, rowData, columns[i], retainsAdapterView);
+      const controlRetention = canRetainControl(cell, rowData, columns[i], retainsAdapterView);
     if (controlRetention === false) continue;
     if (retainsAdapterView || (controlRetention && rowEl.__rowDataRef === rowData)) {
       retained.add(cell);
@@ -1042,11 +1077,11 @@ function retainedUtilityViews(
 }
 
 /** Clone the cell template and stamp the per-cell identity attributes. */
-function buildCellElement(col: ColumnInternal, colIndex: number, rowIndex: number): HTMLDivElement {
+function buildCellElement(grid: GridHost, col: ColumnInternal, colIndex: number, rowIndex: number): HTMLDivElement {
   // Template cloning is 3-4x faster than createElement + setAttribute.
   const cell = createCellFromTemplate();
   // role/class/part are already set in the template; only dynamic attrs here.
-  cell.setAttribute('aria-colindex', String(colIndex + 1)); // aria-colindex is 1-based
+  cell.setAttribute('aria-colindex', ariaColIndex(grid, colIndex));
   cell.setAttribute('data-col', String(colIndex));
   cell.setAttribute('data-row', String(rowIndex));
   cell.setAttribute('data-field', col.field); // Field name for column identification
@@ -1063,6 +1098,7 @@ function renderViaRenderer(
   viewRenderer: ColumnViewRenderer<any>,
   value: unknown,
   rowData: any,
+  replacing?: boolean,
 ): boolean {
   // Pass cellEl for framework adapters that want to cache per-cell
   const produced = viewRenderer({
@@ -1073,7 +1109,9 @@ function renderViaRenderer(
     grid: grid as any,
     cellEl: cell,
   });
+  const adapter = replacing ? grid.__frameworkAdapter : undefined;
   if (typeof produced === 'string') {
+    adapter?.releaseCell?.(cell);
     // Sanitize HTML from viewRenderer to prevent XSS from user-controlled data
     setSanitizedHTML(cell, produced);
     return true;
@@ -1082,12 +1120,13 @@ function renderViaRenderer(
     // Skip when the container is already a child of the cell — the framework
     // adapter reused it and has re-rendered in place.
     if (produced.parentElement !== cell) {
-      cell.textContent = '';
-      cell.appendChild(produced);
+      adapter?.releaseCell?.(cell);
+      cell.replaceChildren(produced);
     }
   } else if (produced == null) {
+    adapter?.releaseCell?.(cell);
     // Renderer returned null/undefined - show raw value
-    cell.textContent = value == null ? '' : String(value);
+    cell.textContent = String(value ?? '');
   }
   // If produced is truthy but not a string or Node (e.g., framework placeholder),
   // don't modify the cell - the framework adapter handles rendering.
@@ -1142,7 +1181,7 @@ function renderPlainValue(cell: HTMLElement, col: ColumnInternal, value: unknown
     // Wrap checkbox in span to satisfy ARIA: gridcell can contain checkbox
     cell.innerHTML = booleanCellHTML(!!value);
   } else {
-    cell.textContent = value == null ? '' : String(value);
+    cell.textContent = String(value ?? '');
   }
 }
 
@@ -1168,31 +1207,16 @@ function renderCellContent(
     return false;
   }
 
-  const compiled = col.__compiledView;
-  if (compiled) {
-    const output = compiled({ row: rowData, value, field: col.field, column: col });
-    const blocked = compiled.__blocked;
-    // Sanitize compiled template output to prevent XSS
-    if (blocked) {
-      // Forcefully clear any residual whitespace text nodes for deterministic emptiness
-      cell.textContent = '';
-      cell.setAttribute('data-blocked-template', '');
-    } else {
-      setSanitizedHTML(cell, output);
-    }
-    return true;
+  const html = viewTemplateHtml(col, rowData, value);
+  if (html === null) {
+    // Blocked template: forcefully clear any residual whitespace text nodes for deterministic emptiness.
+    cell.textContent = '';
+    cell.setAttribute('data-blocked-template', '');
+    return false;
   }
-
-  const tplHolder = col.__viewTemplate;
-  if (tplHolder) {
-    const rawTpl = tplHolder.innerHTML;
-    if (/Reflect\.|\bProxy\b|ownKeys\(/.test(rawTpl)) {
-      cell.textContent = '';
-      cell.setAttribute('data-blocked-template', '');
-      return false;
-    }
-    // Sanitize inline template output to prevent XSS
-    setSanitizedHTML(cell, evalTemplateString(rawTpl, { row: rowData, value }));
+  if (html !== undefined) {
+    // Sanitize template output to prevent XSS
+    setSanitizedHTML(cell, html);
     return true;
   }
 
@@ -1222,15 +1246,8 @@ function scrubRenderedCell(cell: HTMLElement, needsSanitization: boolean): void 
  * Mark keyboard-navigable cells. Event handlers are wired by delegation in
  * `setupCellEventDelegation()`, so only tabindex is set here.
  */
-function applyCellTabIndex(cell: HTMLElement, col: ColumnInternal, rowData: any): void {
-  const isEditable = typeof col.editable === 'function' ? col.editable(rowData) : col.editable;
-  if (isEditable) {
-    cell.tabIndex = 0;
-  } else if (col.type === 'boolean') {
-    // Non-editable boolean cells must NOT toggle on space; they are read-only
-    // and only need a tabindex for focus navigation.
-    if (!cell.hasAttribute('tabindex')) cell.tabIndex = 0;
-  }
+function applyCellTabIndex(cell: HTMLElement, _col: ColumnInternal, _rowData: any): void {
+  cell.tabIndex = -1;
 }
 
 /**
@@ -1251,11 +1268,9 @@ export function renderInlineRow(
   // Pre-cache values used in the loop
   const columns = grid._visibleColumns;
   const colsLen = columns.length;
-  const focusRow = grid._focusRow;
-  const focusCol = grid._focusCol;
 
   // Check if any plugin wants cell-level hooks (avoid overhead when not needed)
-  const hasCellHook = grid._hasAfterCellRenderHook?.() ?? false;
+  const hasCellHook = grid._pluginManager?.hasAfterCellRenderHook() ?? false;
 
   // Use DocumentFragment for batch DOM insertion
   const fragment = document.createDocumentFragment();
@@ -1268,49 +1283,147 @@ export function renderInlineRow(
       rowEl.insertBefore(fragment, previous);
       previous.setAttribute('data-row', String(rowIndex));
       applyCellTabIndex(previous, col, rowData);
-      patchCellFocus(previous, focusRow === rowIndex && focusCol === colIndex);
+      patchCellFocus(previous, grid._focusRow === rowIndex && grid._focusCol === colIndex);
       applyCellClass(grid, previous, col, rowData, rowIndex);
       patchCellContent(grid, rowEl, previous, col, colIndex, rowData, rowIndex, hasCellHook);
       continue;
     }
-    const cell = buildCellElement(col, colIndex, rowIndex);
-
-    let value = resolveCellValue(rowData, col, rowIndex);
-    // Resolve format using priority chain: column → typeDefaults → adapter
-    const formatFn = resolveFormat(grid, col);
-    if (formatFn) {
-      try {
-        value = formatFn(value, rowData);
-      } catch (e) {
-        // Log format errors as warnings (user configuration issue)
-        warnDiagnostic(FORMAT_ERROR, `Format error in column '${col.field}': ${e}`, grid.id);
-      }
-    }
-
-    const needsSanitization = renderCellContent(grid, cell, col, value, rowData, !!formatFn);
-    scrubRenderedCell(cell, needsSanitization);
-    applyCellTabIndex(cell, col, rowData);
-
-    // Initialize focus state (must match fastPatchRow for consistent behavior)
-    if (focusRow === rowIndex && focusCol === colIndex) {
-      cell.classList.add('cell-focus');
-      cell.setAttribute('aria-selected', 'true');
-    } else {
-      cell.setAttribute('aria-selected', 'false');
-    }
-
-    // Apply cellClass callback if configured
-    applyCellClass(grid, cell, col, rowData, rowIndex);
-
-    // Call cell-level plugin hook if any plugin registered it
-    if (hasCellHook) emitAfterCellRender(grid, rowEl, cell, col, colIndex, rowData, rowIndex, value);
-    rememberUtilityView(grid, cell, col);
-
-    fragment.appendChild(cell);
+    fragment.appendChild(renderCell(grid, rowEl, col, colIndex, rowData, rowIndex, hasCellHook));
   }
 
   // Single DOM operation to append all cells
   rowEl.appendChild(fragment);
+}
+
+/** Build and fill one cell of `rowEl` (not yet inserted), including focus state and plugin hooks. */
+function renderCell(
+  grid: GridHost,
+  rowEl: HTMLElement,
+  col: ColumnInternal,
+  colIndex: number,
+  rowData: unknown,
+  rowIndex: number,
+  hasCellHook: boolean,
+): HTMLDivElement {
+  const cell = buildCellElement(grid, col, colIndex, rowIndex);
+
+  let value = resolveCellValue(rowData, col, rowIndex);
+  // Resolve format using priority chain: column → typeDefaults → adapter
+  const formatFn = resolveFormat(grid, col);
+  if (formatFn) {
+    try {
+      value = formatFn(value, rowData);
+    } catch (e) {
+      // Log format errors as warnings (user configuration issue)
+      warnDiagnostic(FORMAT_ERROR, `Format error in column '${col.field}': ${e}`, grid.id);
+    }
+  }
+
+  const needsSanitization = renderCellContent(grid, cell, col, value, rowData, !!formatFn);
+  scrubRenderedCell(cell, needsSanitization);
+  applyCellTabIndex(cell, col, rowData);
+
+  // Initialize focus state (must match fastPatchRow for consistent behavior)
+  patchCellFocus(cell, grid._focusRow === rowIndex && grid._focusCol === colIndex);
+
+  // Apply cellClass callback if configured
+  applyCellClass(grid, cell, col, rowData, rowIndex);
+
+  // Call cell-level plugin hook if any plugin registered it
+  if (hasCellHook) emitAfterCellRender(grid, rowEl, cell, col, colIndex, rowData, rowIndex, value);
+  rememberUtilityView(grid, cell, col);
+  return cell;
+}
+
+/**
+ * Reconcile a moved column window or live editing row by field. Window-only moves keep renderer
+ * content; definition/data changes still patch it. Editors always keep their drafts and focus.
+ */
+function rewindowRow(
+  grid: GridHost,
+  rowEl: RowElementInternal,
+  rowData: unknown,
+  rowIndex: number,
+  windowOnly: boolean,
+): void {
+  const columns = grid._visibleColumns;
+  // null marks a wanted field whose existing cell has not been found.
+  const kept = new Map<string, HTMLElement | null>();
+  for (const col of columns) kept.set(col.field, null);
+  const dropped: HTMLElement[] = [];
+  for (const child of rowEl.children) {
+    const cell = child as HTMLElement;
+    if (!cell.classList.contains('cell')) continue;
+    const field = cell.getAttribute('data-field') ?? '';
+    if (kept.get(field) === null) kept.set(field, cell);
+    else dropped.push(cell);
+  }
+  // Removing a focused editor fires no blur, and editors commit on blur: blur it first so its draft lands.
+  const active = rowEl.ownerDocument.activeElement as HTMLElement | null;
+  if (active && dropped.some((cell) => cell.contains(active))) {
+    active.blur();
+    // Keep keyboard focus in the grid (the host carries it while cell focus is virtual), so the next
+    // key still reaches the grid and reveals the parked column.
+    const now = rowEl.ownerDocument.activeElement;
+    if (!now || now === rowEl.ownerDocument.body) grid._hostElement.focus({ preventScroll: true });
+  }
+  if (dropped.length > 0) {
+    const adapter = grid.__frameworkAdapter;
+    // One adapter batch (as in `clearRowForRebuild`): released portals commit once, not per cell.
+    adapter?.beginBatch?.(grid);
+    try {
+      for (const cell of dropped) {
+        if (cell.classList.contains(GridClasses.EDITING)) {
+          rowEl.__editingCellCount = Math.max(0, (rowEl.__editingCellCount ?? 0) - 1);
+        }
+        // Same release order as `releasePooledRow`: an adapter-rendered cell loader, then the cell's views.
+        removeCellLoadingOverlay(cell, adapter);
+        if (cell.firstElementChild) adapter?.releaseCell?.(cell);
+        cell.remove();
+      }
+    } finally {
+      adapter?.endBatch?.(grid);
+    }
+  }
+  // This row's own bookkeeping only: `clearEditingState` queries descendants, and a nested grid in a
+  // kept renderer cell owns its own `.editing` cells.
+  if (!rowEl.__editingCellCount) {
+    rowEl.__editingCellCount = 0;
+    rowEl.removeAttribute('data-has-editing');
+  }
+
+  const hasCellHook = grid._pluginManager?.hasAfterCellRenderHook() ?? false;
+  const rowIndexStr = String(rowIndex);
+  let next = rowEl.firstElementChild;
+  for (let i = 0; i < columns.length; i++) {
+    const col = columns[i];
+    const cell = kept.get(col.field);
+    kept.delete(col.field);
+    if (!cell) {
+      rowEl.insertBefore(renderCell(grid, rowEl, col, i, rowData, rowIndex, hasCellHook), next);
+      continue;
+    }
+    // Kept cells keep their relative order under a window move; only a reorder moves one.
+    if (cell !== next) rowEl.insertBefore(cell, next);
+    next = cell.nextElementSibling;
+    // `aria-colindex` is absolute: hiding an off-window column shifts it without moving `data-col` (#642).
+    cell.setAttribute('data-col', String(i));
+    cell.setAttribute('aria-colindex', ariaColIndex(grid, i));
+    if (cell.getAttribute('data-row') !== rowIndexStr) cell.setAttribute('data-row', rowIndexStr);
+    // As in `fastPatchRow`: editing cells keep `cellClass` current, but their focus and content belong to the editor.
+    applyCellClass(grid, cell, col, rowData, rowIndex);
+    if (cell.classList.contains(GridClasses.EDITING)) continue;
+    patchCellFocus(cell, grid._focusRow === rowIndex && grid._focusCol === i);
+    if (!windowOnly) patchCellContent(grid, rowEl, cell, col, i, rowData, rowIndex, hasCellHook);
+    else if (hasCellHook) {
+      emitAfterCellRender(grid, rowEl, cell, col, i, rowData, rowIndex, resolveCellValue(rowData, col, rowIndex));
+    }
+  }
+  // A reorder moved a kept cell holding the focused editor; a DOM move drops focus (the input and
+  // its draft survive the move), so give it back.
+  if (active && rowEl.contains(active) && rowEl.ownerDocument.activeElement !== active) {
+    active.focus({ preventScroll: true });
+  }
 }
 // #endregion
 
@@ -1350,8 +1463,8 @@ export function handleRowClick(grid: GridHost, e: MouseEvent, rowEl: HTMLElement
       // If clicking an already-editing cell, just update focus styling and return
       if (cellEl.classList.contains(GridClasses.EDITING)) {
         if (focusChanged) {
-          // Update .cell-focus class to reflect new focus (clear from grid element)
-          clearCellFocus(grid._bodyEl ?? grid);
+          // Update .cell-focus class to reflect new focus
+          clearCellFocus(grid._bodyEl);
           cellEl.classList.add('cell-focus');
         }
         // Prefer the actual click target when it's a focusable element inside the

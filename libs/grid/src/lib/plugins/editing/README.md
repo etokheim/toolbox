@@ -60,7 +60,10 @@ with `editOn: 'manual'`.
 
 [SC 2.1.1 Keyboard](https://www.w3.org/WAI/WCAG22/Understanding/keyboard.html):
 F2 opens one cell and Escape cancels it; editors receive column-based accessible
-names. With `tabToEdit`, boundary Tab/Shift+Tab leaves the grid, supporting
+names. In row and grid modes, Tab and Shift+Tab move between editable cells, skipping rows that have none.
+At the first or last editable cell, on an empty grid, or when nothing is editable, the plugin leaves the key
+to the browser so focus can leave the grid (row mode commits the row first). With `tabToEdit`, boundary
+Tab/Shift+Tab also leaves the grid. This supports
 [SC 2.1.2 No Keyboard Trap](https://www.w3.org/WAI/WCAG22/Understanding/no-keyboard-trap.html).
 
 ## Column Configuration
@@ -108,6 +111,10 @@ gridConfig = {
 - `'date'` — Date picker
 - `'boolean'` — Checkbox toggle
 - `'select'` — Dropdown with options
+
+Date editors show `Date` values using the local calendar day and retain their local time where possible when
+the day changes. Unchanged `Date` and date-string values are preserved; changing a date string
+commits `YYYY-MM-DD`.
 
 ## Events
 

@@ -18,7 +18,9 @@ export function releasePooledRow(adapter: GridHost['__frameworkAdapter'], rowEl:
     const cell = cells[c] as HTMLElement;
     removeCellLoadingOverlay(cell, adapter);
     releaseControl(cell);
-    if (cell.firstElementChild) adapter?.releaseCell?.(cell);
+    // Unconditional: a custom row's child can be an adapter wrapper/host that rendered only text,
+    // an inactive `@if` anchor, or nothing at all, yet still owns a live view. Not a hot path.
+    adapter?.releaseCell?.(cell);
   }
 }
 

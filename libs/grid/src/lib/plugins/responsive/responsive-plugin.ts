@@ -28,9 +28,22 @@
 import { MISSING_BREAKPOINT } from '../../core/internal/diagnostics';
 import { ensureCellVisible } from '../../core/internal/keyboard';
 import { evalTemplateString, setSanitizedHTML } from '../../core/internal/sanitize';
-import { BaseGridPlugin, type GridElement, type PluginManifest, type PluginQuery } from '../../core/plugin/base-plugin';
-import type { GridHost } from '../../core/types';
+import { decodeAriaRowIndex } from '../../core/internal/utils';
+import {
+  BaseGridPlugin,
+  type AfterCellRenderContext,
+  type GridElement,
+  type PluginManifest,
+  type PluginQuery,
+} from '../../core/plugin/base-plugin';
+import type { GridHost, RowElementInternal } from '../../core/types';
 import { PLACEHOLDER_ROW_CLASS } from '../shared/loading-placeholder';
+import {
+  getResponsiveStyleMarkerState,
+  syncResponsiveCellStyleMarkers,
+  syncResponsiveRowStyleMarkers,
+  syncResponsiveStyleMarkers,
+} from '../shared/responsive-style-markers';
 import styles from './responsive.css?inline';
 import type {
   BreakpointConfig,
@@ -74,6 +87,20 @@ const COLUMN_FADE_ID = 'tbw-responsive-column-fade';
 
 /** Present only while columns are collapsing, so column resizing stays instant. */
 const COLUMN_FADE_ATTR = 'data-responsive-column-fade';
+
+/** Responsive-owned marker on the grid's own `.header` in card mode; the CSS hide rule keys on it. */
+const HEADER_HIDDEN_ATTR = 'data-responsive-header-hidden';
+
+const CARD_LAYOUT_TARGETS = [
+  '.tbw-scroll-area',
+  '.rows-body-wrapper',
+  '.footer-row',
+  '.tbw-footer',
+  '.tbw-header-pinned',
+  '.tbw-pinned-rows',
+  '.tbw-aggregation-rows',
+  '.tbw-aggregation-row',
+].join(', ');
 
 /**
  * Cancel this plugin's fades on `cell` and nothing else. Cancelling REJECTS
@@ -552,6 +579,7 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
 
     this.#fadeEndsAt = performance.now() + duration;
     this.gridElement?.setAttribute(COLUMN_FADE_ATTR, '');
+    if (this.gridElement) this.#syncOwnedStyleMarkers();
     clearTimeout(this.#fadeTimer);
     this.#fadeTimer = setTimeout(() => this.#endFadeWindow(), duration);
   }
@@ -563,6 +591,7 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
     this.#fadeOutFields.clear();
     this.#fadeInFields.clear();
     this.gridElement?.removeAttribute(COLUMN_FADE_ATTR);
+    if (this.gridElement) this.#syncOwnedStyleMarkers();
 
     // The fade-out fills forwards to hold the cell at zero until the render that
     // hides it lands. Past the window CSS owns visibility, so releasing the fill
@@ -624,6 +653,10 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
     this.#lastCheckedWidth = undefined;
     this.#hasMeasuredWidth = false;
     this.#lastSwitchAt = Number.NEGATIVE_INFINITY;
+    // A view transition still in flight would otherwise run its update callback
+    // after this teardown and re-apply the card layout (and the header's
+    // aria-hidden) to a grid nothing is left to restore.
+    this.#transitionToken++;
 
     // Every attribute `#syncLayoutAttributes()` writes styles the grid on its own
     // — `[data-responsive-animate]` transitions rows even in table mode — so a
@@ -633,6 +666,8 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       this.gridElement.removeAttribute('data-responsive-animate');
       this.gridElement.removeAttribute('data-responsive-hide-header');
       this.gridElement.removeAttribute('data-responsive-transition');
+      this.#releaseHiddenHeader();
+      this.#syncOwnedStyleMarkers();
       for (const cell of this.gridElement.querySelectorAll(
         '.cell[data-responsive-hidden], .cell[data-responsive-value-only]',
       )) {
@@ -665,8 +700,18 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
    * In multi-breakpoint mode, applies whenever there's an active breakpoint.
    */
   override afterRender(): void {
-    // Measure card height for virtualization calculations
+    // Before core's header-row sync, so the row indices settle in this frame.
+    this.#syncHeaderAccessibility();
+    this.#syncOwnedStyleMarkers();
+    // Measure only after fresh rows have their card layout markers.
     this.#measureCardHeightFromDOM();
+    const attachedGrid = this.grid;
+    if (attachedGrid.getPluginByName('pinnedRows')) {
+      queueMicrotask(() => {
+        // PinnedRows can add chrome after this hook runs.
+        if (this.grid === attachedGrid) this.#syncOwnedStyleMarkers();
+      });
+    }
 
     // In single breakpoint mode, only apply when responsive
     // In multi-breakpoint mode, apply when there's an active breakpoint
@@ -725,6 +770,20 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
         cell.removeAttribute('aria-hidden');
       }
     }
+  }
+
+  override afterCellRender(context: AfterCellRenderContext): void {
+    const host = this.gridElement;
+    syncResponsiveCellStyleMarkers(
+      context.cellElement,
+      host.hasAttribute('data-responsive-animate'),
+      host.hasAttribute('data-responsive-transition'),
+    );
+  }
+
+  /** Reapply card markers to rows created or recycled by virtualized scrolling. */
+  override onScrollRender(): void {
+    this.#syncOwnedRowStyleMarkers();
   }
 
   /**
@@ -854,15 +913,24 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
     const token = ++this.#transitionToken;
 
     // Names must exist on the outgoing rows before the snapshot is taken.
-    if (morph !== 'none') this.#setMorphNames(morph);
+    const cellNames = morph !== 'none' ? this.#setMorphNames(morph) : undefined;
     host.setAttribute('data-responsive-transition', '');
+    this.#syncOwnedStyleMarkers();
 
     const transition = startViewTransition(async () => {
+      // Superseded or detached while the snapshot was being taken: applying
+      // the layout now would write to a grid this switch no longer owns.
+      if (token !== this.#transitionToken) return;
       this.#applyResponsiveState();
       // The render scheduler batches into rAF, which still runs inside the
       // update callback — so awaiting here captures the finished new layout.
       await this.#internalGrid.forceLayout?.();
-      if (morph !== 'none') this.#setMorphNames(morph);
+      // `detach()` may have cleared the names during the await.
+      if (token !== this.#transitionToken) return;
+      if (morph !== 'none') {
+        this.#clearMorphNames();
+        this.#setMorphNames(morph, cellNames);
+      }
     });
 
     const cleanup = (): void => {
@@ -870,6 +938,7 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       // attribute its successor is mid-flight on would abort that successor.
       if (token !== this.#transitionToken) return;
       host.removeAttribute('data-responsive-transition');
+      this.#syncOwnedStyleMarkers();
       if (morph !== 'none') this.#clearMorphNames();
     };
     transition.finished.then(cleanup, cleanup);
@@ -920,13 +989,28 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
   }
 
   /**
+   * This grid's own rendered rows. Scoped to `_bodyEl` because a nested grid
+   * (detail panel, cell renderer) restarts its data indices at 0 — host-wide,
+   * its rows would take the same morph names and the UA skips the transition.
+   */
+  #ownRows(): HTMLElement[] {
+    const body = this.#internalGrid._bodyEl;
+    return body ? Array.from(body.querySelectorAll<HTMLElement>(':scope > .data-grid-row')) : [];
+  }
+
+  /**
    * Give every rendered row a stable `view-transition-name` so the compositor
    * animates each row from its table position to its card position.
    */
-  #setMorphNames(granularity: MorphGranularity): void {
-    const rows = this.gridElement.querySelectorAll<HTMLElement>('.data-grid-row[aria-rowindex]');
-    for (const row of rows) {
-      const rowIndex = row.getAttribute('aria-rowindex');
+  #setMorphNames(granularity: MorphGranularity, outgoingCellNames?: Set<string>): Set<string> {
+    const cellNames = outgoingCellNames ?? new Set<string>();
+    for (const row of this.#ownRows()) {
+      // Data index decoded from the GRID-stamped aria-rowindex, never from content:
+      // the header leaves the row count on the switch into card mode, so the raw
+      // ARIA index shifts mid-transition, and a custom card's own `data-row`
+      // belongs to the renderer (every card could say 0).
+      const rowIndex = decodeAriaRowIndex(row);
+      if (rowIndex < 0) continue;
       if (granularity === 'rows') {
         row.style.setProperty('view-transition-name', `${this.#morphPrefix}${rowIndex}`);
         continue;
@@ -935,9 +1019,12 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       // of the row's own snapshot and animate both against each other.
       for (const cell of row.querySelectorAll<HTMLElement>(':scope > .cell[aria-colindex]')) {
         const name = `${this.#cellMorphPrefix}${rowIndex}-${cell.getAttribute('aria-colindex')}`;
+        if (outgoingCellNames && !outgoingCellNames.has(name)) continue;
         cell.style.setProperty('view-transition-name', name);
+        cellNames.add(name);
       }
     }
+    return cellNames;
   }
 
   /**
@@ -950,7 +1037,8 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
   #resolveMorphGranularity(): MorphGranularity {
     const animation = this.#animation;
     if (animation === 'morph-cells') {
-      const cells = this.gridElement.querySelectorAll('.data-grid-row > .cell[aria-colindex]').length;
+      let cells = 0;
+      for (const row of this.#ownRows()) cells += row.querySelectorAll(':scope > .cell[aria-colindex]').length;
       if (cells > 0 && cells <= MAX_MORPH_CELLS) return 'cells';
       return 'rows';
     }
@@ -959,18 +1047,21 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
 
   /** Remove morph names so recycled rows and cells do not carry stale identities. */
   #clearMorphNames(): void {
-    const named = this.gridElement.querySelectorAll<HTMLElement>('.data-grid-row, .data-grid-row > .cell');
-    for (const el of named) {
-      el.style.removeProperty('view-transition-name');
+    for (const row of this.#ownRows()) {
+      row.style.removeProperty('view-transition-name');
+      for (const cell of row.querySelectorAll<HTMLElement>(':scope > .cell')) {
+        cell.style.removeProperty('view-transition-name');
+      }
     }
   }
 
   /** Original row height before entering responsive mode, for restoration on exit */
   #originalRowHeight?: number;
 
-  /** The host attributes every responsive CSS rule keys off. */
+  /** Synchronize host state and the per-element markers used by responsive CSS. */
   #syncLayoutAttributes(): void {
     this.gridElement.toggleAttribute('data-responsive', this.#isResponsive);
+    this.#syncHeaderAccessibility();
 
     // The keyframe fade is the no-view-transition path only. Leaving it on
     // would replay the card-enter animation the moment the transition ends.
@@ -985,6 +1076,113 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       'data-responsive-hide-header',
       this.#isResponsive && this.config.hideHeader === true,
     );
+    this.#syncOwnedStyleMarkers();
+  }
+
+  /**
+   * Mark only this grid's style targets. Responsive CSS uses these markers
+   * instead of host descendant selectors, which would include nested grids.
+   */
+  #syncOwnedStyleMarkers(): void {
+    const state = this.#syncOwnedRowStyleMarkers();
+    this.#internalGrid._headerRowEl?.toggleAttribute(COLUMN_FADE_ATTR, state.columnFade);
+
+    for (const target of this.gridElement.querySelectorAll<HTMLElement>(CARD_LAYOUT_TARGETS)) {
+      const owner = target.closest('tbw-grid, [data-tbw-grid]');
+      if (owner && owner !== this.gridElement) continue;
+      target.toggleAttribute('data-responsive-card', state.cardMode);
+    }
+
+    this.#syncOwnedStickyRowMarkers(state);
+  }
+
+  #syncOwnedRowStyleMarkers(): ReturnType<typeof getResponsiveStyleMarkerState> {
+    const state = getResponsiveStyleMarkerState(this.gridElement);
+    for (const row of this.#ownRows()) syncResponsiveStyleMarkers(row, state);
+    return state;
+  }
+
+  #syncOwnedStickyRowMarkers(
+    state: ReturnType<typeof getResponsiveStyleMarkerState> = getResponsiveStyleMarkerState(this.gridElement),
+  ): void {
+    for (const row of this.gridElement.querySelectorAll<HTMLElement>('.tbw-sticky-rows > .tbw-sticky-row')) {
+      const owner = row.closest('tbw-grid, [data-tbw-grid]');
+      if (owner && owner !== this.gridElement) continue;
+      syncResponsiveStyleMarkers(row, state);
+    }
+  }
+
+  /** This grid's own `.header` (not a nested grid's); `undefined` before the DOM is built. */
+  get #ownHeader(): HTMLElement | undefined {
+    return this.#internalGrid._headerRowEl?.parentElement ?? undefined;
+  }
+
+  /**
+   * The header this plugin hid in card mode: the `aria-hidden` it had before
+   * (`null` = absent) and whether the `"true"` now on it is ours to undo.
+   */
+  #hiddenHeader?: { el: HTMLElement; previousAriaHidden: string | null; ownsAriaHidden: boolean };
+
+  /**
+   * Card mode hides the whole header, which removes it from the accessibility
+   * tree. Two attributes go on the grid's OWN header, written together:
+   * `data-responsive-header-hidden` — the Responsive-owned marker the CSS hide
+   * rule keys on (so a nested grid's header is never hidden by this grid, even
+   * one a consumer marked `aria-hidden`) — and `aria-hidden="true"`, so core
+   * stops counting its rows in `aria-rowcount` / the `aria-rowindex` offset
+   * (PR #590 review).
+   *
+   * Follows the APPLIED `data-responsive` attribute, not `#isResponsive`: during a
+   * view transition the flag flips synchronously while the DOM change waits for
+   * the update callback, and a render in between must not hide a header that is
+   * still visibly in table mode (or un-hide one still in the card snapshot).
+   *
+   * `aria-hidden` ownership is per ELEMENT with the prior value remembered: a
+   * `"true"` that was already there (consumer or another plugin on the same
+   * contract) is left alone; a rebuilt header is a new element, so the old one is
+   * released first and the new one is judged on its own attribute; on release the
+   * previous value (including an explicit `"false"`) is restored, not just removed.
+   */
+  #syncHeaderAccessibility(): void {
+    const header = this.#ownHeader;
+    if (!header) return;
+    if (!this.gridElement.hasAttribute('data-responsive')) {
+      this.#releaseHiddenHeader();
+      return;
+    }
+    const hidden = this.#hiddenHeader;
+    if (hidden && hidden.el !== header) this.#releaseHiddenHeader();
+    if (hidden?.el === header) {
+      header.setAttribute(HEADER_HIDDEN_ATTR, '');
+      const current = header.getAttribute('aria-hidden');
+      if (current !== 'true') {
+        // Either ours was stripped, or the other owner withdrew theirs. The header
+        // is still display:none, so it must stay out of the accessibility tree —
+        // take ownership now and remember what to restore on exit.
+        if (!hidden.ownsAriaHidden) {
+          hidden.ownsAriaHidden = true;
+          hidden.previousAriaHidden = current;
+        }
+        header.setAttribute('aria-hidden', 'true');
+      }
+      return;
+    }
+    const previousAriaHidden = header.getAttribute('aria-hidden');
+    const ownsAriaHidden = previousAriaHidden !== 'true';
+    this.#hiddenHeader = { el: header, previousAriaHidden, ownsAriaHidden };
+    header.setAttribute(HEADER_HIDDEN_ATTR, '');
+    if (ownsAriaHidden) header.setAttribute('aria-hidden', 'true');
+  }
+
+  /** Drop the hide marker and restore the header's previous `aria-hidden` if ours; no-op unless one is hidden. */
+  #releaseHiddenHeader(): void {
+    const hidden = this.#hiddenHeader;
+    if (!hidden) return;
+    this.#hiddenHeader = undefined;
+    hidden.el.removeAttribute(HEADER_HIDDEN_ATTR);
+    if (!hidden.ownsAriaHidden) return;
+    if (hidden.previousAriaHidden === null) hidden.el.removeAttribute('aria-hidden');
+    else hidden.el.setAttribute('aria-hidden', hidden.previousAriaHidden);
   }
 
   /**
@@ -993,6 +1191,8 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
    */
   #applyResponsiveState(): void {
     this.#syncLayoutAttributes();
+    // Recompute any column window only after the new layout is applied.
+    this.requestColumnWindowRender();
 
     // Cast to internal type for virtualization access
     const internalGrid = this.#internalGrid;
@@ -1044,6 +1244,8 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
    * @returns `true` if rendered (prevents default), `void` for default rendering
    */
   override renderRow(row: unknown, rowEl: HTMLElement, rowIndex: number): boolean | void {
+    syncResponsiveRowStyleMarkers(rowEl, getResponsiveStyleMarkerState(this.gridElement));
+
     // Only override when in responsive mode AND cardRenderer is provided
     if (!this.#isResponsive || !this.config.cardRenderer) {
       return; // Let default rendering proceed
@@ -1055,11 +1257,18 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       return; // Let GroupingRowsPlugin handle group row rendering
     }
 
-    // Clear existing content
-    rowEl.replaceChildren();
-
-    // Call user's cardRenderer to get custom content
+    // Resolve the replacement before teardown so a cached Angular component
+    // that returns the existing host remains mounted and retains local state.
     const cardContent = this.config.cardRenderer(row as T, rowIndex);
+    if (rowEl.firstElementChild !== cardContent) {
+      this.grid.__frameworkAdapter?.unmount?.(rowEl);
+      rowEl.replaceChildren(cardContent);
+    } else {
+      // Already mounted: drop stray siblings (e.g. a wiped row loader) WITHOUT re-inserting the host —
+      // a move disconnects/reconnects nested custom elements (a `<tbw-grid>` in a card loses its plugins).
+      for (const node of Array.from(rowEl.childNodes)) if (node !== cardContent) node.remove();
+    }
+    (rowEl as RowElementInternal).__isCustomRow = true;
 
     // Reset className - clears any stale classes from previous use (e.g., 'group-row' from recycled element)
     // This follows the same pattern as GroupingRowsPlugin which sets className explicitly
@@ -1075,7 +1284,7 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       rowEl.style.height = `${this.#getCardHeight()}px`;
     }
 
-    // Append the custom card content
+    // The card was inserted above; it is exposed as a single cell.
     // The row keeps `role="row"`, which may only own cell-ish children (WCAG
     // 1.3.1 / axe `aria-required-children`). A card collapses the whole record
     // into one box, so it is exposed as a single spanning gridcell — unless the
@@ -1084,7 +1293,6 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       cardContent.setAttribute('role', 'gridcell');
       cardContent.setAttribute('aria-colindex', '1');
     }
-    rowEl.appendChild(cardContent);
 
     return true; // We handled rendering
   }
@@ -1364,18 +1572,17 @@ export class ResponsivePlugin<T = unknown> extends BaseGridPlugin<ResponsivePlug
       }
     }
 
-    // Defer virtualization refresh to avoid nested render cycles
-    // This is called from afterRender, so we can't call refreshVirtualWindow synchronously
-    // Use scheduler's VIRTUALIZATION phase to batch properly and avoid duplicate afterRender calls
+    // Defer the direct refresh to avoid re-entering afterRender.
     if (needsRefresh && !this.#pendingRefresh) {
       this.#pendingRefresh = true;
       queueMicrotask(() => {
         this.#pendingRefresh = false;
         // Only refresh if still attached and in responsive mode
         if (this.grid && this.#isResponsive) {
-          // Request virtualization phase through grid's public API
-          // This goes through the scheduler which batches and handles afterRender properly
           this.#internalGrid.refreshVirtualWindow?.(true, true);
+          // Earlier renderers can claim rows (e.g. loading placeholders), skipping
+          // our per-row/cell hooks as well as this refresh's lifecycle hooks.
+          this.#syncOwnedRowStyleMarkers();
         }
       });
     }

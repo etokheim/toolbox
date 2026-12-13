@@ -317,14 +317,15 @@ export class MyGridComponent {}
 
 ### TbwEditor
 
-Use `*tbwEditor` for custom cell editors. The adapter automatically listens for `commit` and `cancel` events from your component, so you don't need to manually wire up callbacks:
+Use `*tbwEditor` for custom cell editors. The adapter auto-wires editors that extend `BaseGridEditor`; other components bind `onCommit` / `onCancel` from the template context:
 
 ```typescript
 import { Component, output } from '@angular/core';
 import { Grid, TbwRenderer } from '@toolbox-web/grid-angular';
 import { TbwEditor } from '@toolbox-web/grid-angular/features/editing';
 
-// Your editor component just needs to emit 'commit' and 'cancel' events
+// A plain component with `commit`/`cancel` outputs, bound explicitly below.
+// (Extend `BaseGridEditor` and call `commitValue()` to skip the bindings.)
 @Component({
   selector: 'app-status-editor',
   template: `
@@ -346,7 +347,12 @@ export class StatusEditorComponent {
     <tbw-grid [rows]="rows" [gridConfig]="config">
       <tbw-grid-column field="status" editable>
         <app-status-badge *tbwRenderer="let value" [value]="value" />
-        <app-status-editor *tbwEditor="let value" [value]="value" />
+        <app-status-editor
+          *tbwEditor="let value; onCommit as onCommit; onCancel as onCancel"
+          [value]="value"
+          (commit)="onCommit($event)"
+          (cancel)="onCancel()"
+        />
       </tbw-grid-column>
     </tbw-grid>
   `,
@@ -365,7 +371,7 @@ export class MyGridComponent {}
 | `onCancel`  | `Function`        | Callback to cancel (optional with auto-wire)           |
 | `control`   | `AbstractControl` | FormControl for cell (when using FormArray+FormGroups) |
 
-> **Auto-wiring:** If your editor component emits a `commit` event with the new value, the adapter automatically calls the grid's commit function. Similarly for `cancel`. This means you can skip the explicit `onCommit`/`onCancel` bindings!
+> **Auto-wiring:** If your editor component extends `BaseGridEditor`, `commitValue()` / `cancelEdit()` reach the grid automatically, so you can skip the explicit `onCommit`/`onCancel` bindings (keeping them still commits once). Editors that don't extend it can dispatch native `commit` / `cancel` DOM `CustomEvent`s (value in `detail`); a plain Angular `output()` alone needs an explicit `(commit)="onCommit($event)"` binding.
 
 ### Custom Header Templates
 
@@ -940,6 +946,8 @@ tbw-grid.form-disabled {
 
 For fine-grained control over validation and form state at the cell level, use a `FormArray` of `FormGroup`s. This approach exposes the `FormControl` for each cell in the editor context, allowing custom editors to bind directly:
 
+Sorting, filtering, and grouping keep each displayed row bound to its source `FormGroup`; edits, cancellation, and validation do not rely on the display index.
+
 ```typescript
 import { Component, input, output } from '@angular/core';
 import { FormArray, FormControl, FormGroup, ReactiveFormsModule, Validators } from '@angular/forms';
@@ -1207,6 +1215,25 @@ export class TextFilterComponent extends BaseFilterPanel {
 | `gridConfig`   | `GridConfig<TRow>` | Grid config with optional component class support |
 | `customStyles` | `string`           | Custom CSS styles to inject into the grid         |
 
+### Grid Directive Properties
+
+| Property  | Type              | Description                                                                         |
+| --------- | ----------------- | ----------------------------------------------------------------------------------- |
+| `element` | `DataGridElement` | The `<tbw-grid>` host element. Reach it with `viewChild(Grid)` or a template query. |
+
+### Feature Accessor Targets
+
+`injectGridSelection()`, `injectGridFiltering()`, `injectGridExport()`, `injectGridPrint()` and
+`injectGridUndoRedo()` act on the first grid in the component by default. To pick a grid, pass a
+`GridTarget`: a CSS selector (scoped to the component), a `Signal` such as `viewChild(Grid)`, the
+`Grid` directive, an `ElementRef`, or the grid element. Signal targets are re-read when they change, so
+a grid inside `@if` or `@defer` is picked up when it renders:
+
+```typescript
+readonly details = viewChild('details', { read: Grid });
+readonly gridExport = injectGridExport(this.details);
+```
+
 ### Grid Directive Outputs
 
 | Output              | Type                                       | Description                  |
@@ -1269,6 +1296,9 @@ import type {
   // Events
   CellCommitEvent,
   RowCommitEvent,
+  // Feature accessor targets
+  GridTarget,
+  GridTargetSource,
   // Primary config exports - use these
   GridConfig,
   ColumnConfig,

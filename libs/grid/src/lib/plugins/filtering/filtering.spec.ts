@@ -1,15 +1,18 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BLANK_FILTER_VALUE,
+  compileFilters,
   computeFilterCacheKey,
   filterRows,
   getUniqueValues,
   getUniqueValuesBatch,
   matchesFilter,
   normalizeValuesHandlerResult,
+  toFilterDateTime,
 } from './filter-model';
 import { FilteringPlugin } from './filtering-plugin';
 import type { FilterModel } from './types';
+import type { ColumnConfig } from '../../core/types';
 
 describe('filter-model', () => {
   // Sample data for testing
@@ -395,6 +398,91 @@ describe('filter-model', () => {
     });
   });
 
+  // #762: date-panel bounds are `YYYY-MM-DD` strings and must select whole local days.
+  describe.each(['Europe/Oslo', 'America/New_York'])('matchesFilter - Date day bounds (%s)', (tz) => {
+    let previousTz: string | undefined;
+    beforeEach(() => {
+      previousTz = process.env.TZ;
+      process.env.TZ = tz;
+    });
+    afterEach(() => {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    });
+
+    const days = (rows: { id: number }[], filter: Omit<FilterModel, 'field' | 'type'>) =>
+      filterRows(rows, [{ field: 'when', type: 'date', ...filter } as FilterModel]).map((r) => r.id);
+
+    const localRows = () => [
+      { id: 10, when: new Date(2024, 0, 10) },
+      { id: 15, when: new Date(2024, 0, 15) },
+      { id: 20, when: new Date(2024, 0, 20) },
+    ];
+
+    it('selects local-midnight Dates by calendar day', () => {
+      expect(days(localRows(), { operator: 'greaterThanOrEqual', value: '2024-01-15' })).toEqual([15, 20]);
+      expect(days(localRows(), { operator: 'lessThanOrEqual', value: '2024-01-15' })).toEqual([10, 15]);
+      expect(days(localRows(), { operator: 'between', value: '2024-01-15', valueTo: '2024-01-15' })).toEqual([15]);
+      expect(days(localRows(), { operator: 'greaterThan', value: '2024-01-15' })).toEqual([20]);
+      expect(days(localRows(), { operator: 'lessThan', value: '2024-01-15' })).toEqual([10]);
+    });
+
+    it('includes every time of day on the upper-bound day', () => {
+      const rows = [
+        { id: 1, when: new Date(2024, 0, 15, 0, 0) },
+        { id: 2, when: new Date(2024, 0, 15, 9, 30) },
+        { id: 3, when: new Date(2024, 0, 15, 23, 59, 59, 999).toISOString() },
+        { id: 4, when: new Date(2024, 0, 16, 0, 0) },
+      ];
+      expect(days(rows, { operator: 'lessThanOrEqual', value: '2024-01-15' })).toEqual([1, 2, 3]);
+      expect(days(rows, { operator: 'between', value: '2024-01-15', valueTo: '2024-01-15' })).toEqual([1, 2, 3]);
+    });
+
+    it('treats date-only cell strings as the same calendar day', () => {
+      const rows = [
+        { id: 14, when: '2024-01-14' },
+        { id: 15, when: '2024-01-15' },
+        { id: 16, when: '2024-01-16' },
+      ];
+      expect(days(rows, { operator: 'between', value: '2024-01-15', valueTo: '2024-01-15' })).toEqual([15]);
+      expect(days(rows, { operator: 'greaterThanOrEqual', value: '2024-01-15' })).toEqual([15, 16]);
+    });
+
+    it('keeps exact-instant bounds for epoch-ms thresholds', () => {
+      const at = new Date(2024, 0, 15, 9, 30).getTime();
+      const rows = [
+        { id: 1, when: new Date(at) },
+        { id: 2, when: new Date(at + 1) },
+      ];
+      expect(days(rows, { operator: 'between', value: at, valueTo: at })).toEqual([1]);
+    });
+  });
+
+  it('keeps a skipped local day distinct from its neighbours (Pacific/Apia 2011-12-30)', () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = 'Pacific/Apia';
+    try {
+      const rows = [
+        { id: 29, when: '2011-12-29' },
+        { id: 30, when: '2011-12-30' },
+        { id: 31, when: '2011-12-31' },
+      ];
+      const ids = (filter: Omit<FilterModel, 'field' | 'type'>) =>
+        filterRows(rows, [{ field: 'when', type: 'date', ...filter } as FilterModel]).map((r) => r.id);
+      for (const day of ['2011-12-29', '2011-12-30', '2011-12-31']) {
+        expect(ids({ operator: 'between', value: day, valueTo: day })).toEqual([Number(day.slice(8))]);
+        // Quick filter "Show only" stores the cell's exact instant.
+        const at = toFilterDateTime(day);
+        expect(ids({ operator: 'between', value: at, valueTo: at })).toEqual([Number(day.slice(8))]);
+      }
+      expect(ids({ operator: 'lessThan', value: '2011-12-31' })).toEqual([29, 30]);
+      expect(ids({ operator: 'greaterThan', value: '2011-12-29' })).toEqual([30, 31]);
+    } finally {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    }
+  });
+
   describe('matchesFilter - Set operators', () => {
     describe('in', () => {
       it('should match when value is in the set', () => {
@@ -683,6 +771,29 @@ describe('filter-model', () => {
       const notBlankFilter: FilterModel = { field: 'totalQty', type: 'number', operator: 'notBlank', value: '' };
       expect(matchesFilter(rows[0] as Record<string, unknown>, notBlankFilter, false, qtyExtractor)).toBe(true);
       expect(matchesFilter(rows[1] as Record<string, unknown>, notBlankFilter, false, qtyExtractor)).toBe(false);
+    });
+  });
+
+  describe('compileFilters', () => {
+    it('combines filters with AND logic into one predicate', () => {
+      const match = compileFilters([
+        { field: 'age', type: 'number', operator: 'greaterThan', value: 26 },
+        { field: 'city', type: 'text', operator: 'equals', value: 'new york' },
+      ]);
+      expect(sampleRows.filter(match).map((r) => r.name)).toEqual(['Alice', 'Diana']);
+    });
+
+    it('honours caseSensitive and per-field extractors', () => {
+      expect(
+        compileFilters([{ field: 'name', type: 'text', operator: 'equals', value: 'alice' }], true)(sampleRows[0]),
+      ).toBe(false);
+      const extractors = new Map([['name', (_v: unknown, row: Record<string, unknown>) => `x${row.name}`]]);
+      const match = compileFilters(
+        [{ field: 'name', type: 'text', operator: 'equals', value: 'xBob' }],
+        false,
+        extractors,
+      );
+      expect(sampleRows.filter(match).map((r) => r.name)).toEqual(['Bob']);
     });
   });
 
@@ -1256,6 +1367,668 @@ describe('FilteringPlugin class', () => {
     grid._cleanup();
   });
 
+  it('ignores superseded async filterHandler responses', async () => {
+    let resolveFirst!: (rows: unknown[]) => void;
+    let resolveSecond!: (rows: unknown[]) => void;
+    const filterHandler = vi
+      .fn<(_: unknown[], __: unknown[]) => Promise<unknown[]>>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+    const plugin = new FilteringPlugin({ filterHandler });
+    const grid = createGridMock();
+    plugin.attach(grid as any);
+
+    plugin.clearAllFilters();
+    plugin.setFilter('name', { type: 'text', operator: 'contains', value: 'Carol' });
+
+    resolveSecond([{ id: 2, name: 'Carol' }]);
+    await Promise.resolve();
+    expect(grid.rows).toEqual([{ id: 2, name: 'Carol' }]);
+
+    resolveFirst([{ id: 1, name: 'Alice' }]);
+    await Promise.resolve();
+    expect(grid.rows).toEqual([{ id: 2, name: 'Carol' }]);
+    grid._cleanup();
+  });
+
+  it('clears aria-busy when an async filterHandler rejects', async () => {
+    const plugin = new FilteringPlugin({ filterHandler: () => Promise.reject(new Error('unavailable')) });
+    const grid = createGridMock();
+    plugin.attach(grid as any);
+
+    plugin.clearAllFilters();
+    expect(grid._hostElement.hasAttribute('aria-busy')).toBe(true);
+    await Promise.resolve();
+
+    expect(grid._hostElement.hasAttribute('aria-busy')).toBe(false);
+    grid._cleanup();
+  });
+
+  it('discards a pending filterHandler result after source rows change', async () => {
+    let resolveHandler!: (rows: unknown[]) => void;
+    const originalRows = [{ id: 1, name: 'Alice' }];
+    const replacementRows = [{ id: 2, name: 'Dave' }];
+    const plugin = new FilteringPlugin({
+      filterHandler: () =>
+        new Promise((resolve) => {
+          resolveHandler = resolve;
+        }),
+    });
+    const grid = createGridMock(originalRows);
+    plugin.attach(grid as any);
+
+    plugin.setFilter('name', { type: 'text', operator: 'contains', value: 'A' });
+    expect(grid._hostElement.hasAttribute('aria-busy')).toBe(true);
+
+    grid.rows = replacementRows;
+    grid.sourceRows = replacementRows;
+    resolveHandler([originalRows[0]]);
+    await Promise.resolve();
+
+    expect(grid.rows).toBe(replacementRows);
+    expect(grid._hostElement.hasAttribute('aria-busy')).toBe(false);
+    grid._cleanup();
+  });
+
+  it('discards a pending filterHandler result after filters are cleared', async () => {
+    let resolveHandler!: (rows: unknown[]) => void;
+    let callCount = 0;
+    const plugin = new FilteringPlugin({
+      filterHandler: () =>
+        ++callCount === 1
+          ? new Promise((resolve) => {
+              resolveHandler = resolve;
+            })
+          : [],
+    });
+    const grid = createGridMock([{ id: 1, name: 'Alice' }]);
+    plugin.attach(grid as any);
+
+    plugin.setFilter('name', { type: 'text', operator: 'contains', value: 'A' });
+    plugin.setFilterModel([]);
+
+    resolveHandler([{ id: 1, name: 'Alice' }]);
+    await Promise.resolve();
+
+    expect(callCount).toBe(2);
+    expect(grid.rows).toEqual([]);
+    expect(grid._hostElement.hasAttribute('aria-busy')).toBe(false);
+    grid._cleanup();
+  });
+
+  it('discards a pending filterHandler result after column-state restoration', async () => {
+    let resolveHandler!: (rows: unknown[]) => void;
+    const originalRows = [{ id: 1, name: 'Alice' }];
+    const plugin = new FilteringPlugin({
+      trackColumnState: true,
+      filterHandler: () =>
+        new Promise((resolve) => {
+          resolveHandler = resolve;
+        }),
+    });
+    const grid = createGridMock(originalRows);
+    plugin.attach(grid as any);
+
+    plugin.setFilter('name', { type: 'text', operator: 'contains', value: 'A' });
+    plugin.applyColumnState('name', {
+      field: 'name',
+      order: 1,
+      visible: true,
+      filter: { type: 'text', operator: 'contains', value: 'Carol' },
+    });
+    plugin.onColumnStateOrderApplied();
+
+    resolveHandler([{ id: 2, name: 'Carol' }]);
+    await Promise.resolve();
+
+    expect(grid.rows).toBe(originalRows);
+    expect(grid._hostElement.hasAttribute('aria-busy')).toBe(false);
+    grid._cleanup();
+  });
+
+  describe('context-menu slot (#922)', () => {
+    type Item = { id: string; label: string; subMenu?: Item[]; action: () => void };
+    const columns = [{ field: 'name' }, { field: 'age' }];
+    const menuFor = (plugin: FilteringPlugin, field: string) =>
+      plugin.handleQuery({
+        type: 'getContextMenuItems',
+        context: { isHeader: true, column: { field }, field },
+      }) as Item[] | undefined;
+
+    it('contributes nothing while no filter is active', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([], columns);
+      plugin.attach(grid as any);
+
+      expect(menuFor(plugin, 'name')).toBeUndefined();
+      grid._cleanup();
+    });
+
+    it('renders a lone applicable clear action inline', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([], columns);
+      plugin.attach(grid as any);
+      plugin.setFilter('name', { type: 'text', operator: 'contains', value: 'A' });
+
+      // This column holds the only filter → "clear all" would be identical, so only "Clear Filter".
+      expect(menuFor(plugin, 'name')?.map((i) => i.id)).toEqual(['filtering/clear-column-filter']);
+      // Another column is filtered → only "Clear All Filters" applies here.
+      expect(menuFor(plugin, 'age')?.map((i) => i.id)).toEqual(['filtering/clear-all-filters']);
+      grid._cleanup();
+    });
+
+    it('nests both clear actions under one Clear Filters slot when both apply', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([], columns);
+      plugin.attach(grid as any);
+      plugin.setFilter('name', { type: 'text', operator: 'contains', value: 'A' });
+      plugin.setFilter('age', { type: 'number', operator: 'greaterThan', value: 30 });
+
+      const items = menuFor(plugin, 'name') as Item[];
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({ id: 'filtering/clear-filters', label: 'Clear Filters' });
+      expect(items[0].subMenu?.map((i) => i.id)).toEqual([
+        'filtering/clear-column-filter',
+        'filtering/clear-all-filters',
+      ]);
+
+      items[0].subMenu?.[0].action();
+      expect(plugin.isFieldFiltered('name')).toBe(false);
+      expect(plugin.isFieldFiltered('age')).toBe(true);
+      grid._cleanup();
+    });
+  });
+
+  describe('type-level filterPanelRenderer (#953)', () => {
+    const tagCol = { field: 'tags', type: 'tag' };
+    const openPanel = (grid: ReturnType<typeof createGridMock>, plugin: FilteringPlugin) => {
+      const button = document.createElement('button');
+      grid._hostElement.appendChild(button);
+      plugin['toggleFilterPanel']('tags', tagCol as any, button);
+      return document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+    };
+    const renderInto = (text: string) =>
+      vi.fn((panel: HTMLElement) => {
+        panel.append(Object.assign(document.createElement('div'), { className: 'custom', textContent: text }));
+      });
+
+    it('falls back to the framework adapter type default, passing the owning grid', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ tags: 'a' }], [tagCol]);
+      const adapterRenderer = renderInto('adapter');
+      const getTypeDefault = vi.fn(() => ({ filterPanelRenderer: adapterRenderer }));
+      Object.assign(grid, { __frameworkAdapter: { getTypeDefault } });
+      plugin.attach(grid as any);
+
+      const panel = openPanel(grid, plugin);
+      expect(getTypeDefault).toHaveBeenCalledWith('tag', grid._hostElement);
+      expect(adapterRenderer).toHaveBeenCalledWith(panel, expect.objectContaining({ field: 'tags' }));
+      expect(panel.querySelector('.custom')?.textContent).toBe('adapter');
+
+      plugin['closeFilterPanel']();
+      grid._cleanup();
+    });
+
+    it('prefers the gridConfig type default over the adapter one', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ tags: 'a' }], [tagCol]);
+      const gridRenderer = renderInto('grid');
+      const adapterRenderer = renderInto('adapter');
+      Object.assign(grid.effectiveConfig, { typeDefaults: { tag: { filterPanelRenderer: gridRenderer } } });
+      Object.assign(grid, { __frameworkAdapter: { getTypeDefault: () => ({ filterPanelRenderer: adapterRenderer }) } });
+      plugin.attach(grid as any);
+
+      const panel = openPanel(grid, plugin);
+      expect(panel.querySelector('.custom')?.textContent).toBe('grid');
+      expect(adapterRenderer).not.toHaveBeenCalled();
+
+      plugin['closeFilterPanel']();
+      grid._cleanup();
+    });
+  });
+
+  describe('context-menu slots (#919)', () => {
+    type Item = {
+      id: string;
+      label: string;
+      title?: string;
+      separator?: boolean;
+      subMenu?: Item[];
+      subPanel?: (container: HTMLElement, ctx: { close(): void; back(): void }) => void | (() => void);
+      action: () => void;
+    };
+    const rows = [{ name: 'Acme' }, { name: 'Beta' }, { name: '' }];
+    const nameCol = { field: 'name' };
+    const headerMenu = (plugin: FilteringPlugin, column: Record<string, unknown> = nameCol) =>
+      plugin.handleQuery({
+        type: 'getContextMenuItems',
+        context: { isHeader: true, column, field: column.field, rowIndex: -1, row: null },
+      }) as Item[] | undefined;
+    const cellMenu = (
+      plugin: FilteringPlugin,
+      row: Record<string, unknown>,
+      column: Record<string, unknown> = nameCol,
+    ) =>
+      plugin.handleQuery({
+        type: 'getContextMenuItems',
+        context: { isHeader: false, column, field: column.field, rowIndex: 0, row, value: row[column.field as string] },
+      }) as Item[] | undefined;
+    const setup = (config: ConstructorParameters<typeof FilteringPlugin>[0] = { showInContextMenu: true }) => {
+      const plugin = new FilteringPlugin(config);
+      const grid = createGridMock(rows, [nameCol]);
+      plugin.attach(grid as any);
+      return { plugin, grid };
+    };
+    const childIds = (items: Item[] | undefined) => items?.[0].subMenu?.map((i) => (i.separator ? '---' : i.id));
+
+    it('contributes nothing to cells by default, and no header panel slot', () => {
+      const { plugin, grid } = setup({});
+      expect(cellMenu(plugin, rows[0])).toBeUndefined();
+      plugin.setFilter('name', { type: 'set', operator: 'notIn', value: ['Beta'] });
+      expect(headerMenu(plugin)?.map((i) => i.id)).toEqual(['filtering/clear-column-filter']);
+      grid._cleanup();
+    });
+
+    it('honours per-target options', () => {
+      const { plugin, grid } = setup({ showInContextMenu: { cells: true } });
+      expect(headerMenu(plugin)).toBeUndefined();
+      expect(cellMenu(plugin, rows[0])?.map((i) => i.id)).toEqual(['filtering/quick-filter']);
+      grid._cleanup();
+    });
+
+    it('skips non-filterable and utility columns, header or cell', () => {
+      const { plugin, grid } = setup();
+      for (const column of [
+        { field: 'name', filterable: false },
+        { field: '__select', utility: true },
+      ]) {
+        expect(headerMenu(plugin, column)).toBeUndefined();
+        expect(cellMenu(plugin, rows[0], column)).toBeUndefined();
+      }
+      grid._cleanup();
+    });
+
+    it("uses the grid's filter icon, like the header button (#934)", () => {
+      const { plugin, grid } = setup();
+      const icons = () =>
+        [headerMenu(plugin)![0], cellMenu(plugin, rows[0])![0]].map((i) => (i as { icon?: string }).icon);
+      expect(icons()).toEqual(['<span data-icon="filter"></span>', '<span data-icon="filter"></span>']);
+
+      Object.assign(grid.gridConfig, { icons: { filter: '<span class="material-icons">filter_alt</span>' } });
+      expect(icons()).toEqual(Array(2).fill('<span class="material-icons">filter_alt</span>'));
+
+      const el = document.createElement('i');
+      el.className = 'my-filter';
+      Object.assign(grid.gridConfig, { icons: { filter: el } });
+      expect(icons()).toEqual(Array(2).fill('<i class="my-filter"></i>'));
+      grid._cleanup();
+    });
+
+    it("gives the clear actions the grid's close icon (#938)", () => {
+      const { plugin, grid } = setup({});
+      plugin.setFilter('name', { type: 'set', operator: 'notIn', value: ['Beta'] });
+      const clearIcon = () => (headerMenu(plugin)![0] as { icon?: string }).icon;
+      expect(clearIcon()).toBe('<span data-icon="close"></span>');
+
+      Object.assign(grid.gridConfig, { icons: { close: '<b>x</b>' } });
+      expect(clearIcon()).toBe('<b>x</b>');
+      grid._cleanup();
+    });
+
+    describe('header: Filters ▸ panel flyout', () => {
+      it('is the only filtering item, replacing the clear actions', () => {
+        const { plugin, grid } = setup();
+        plugin.setFilter('name', { type: 'set', operator: 'notIn', value: ['Beta'] });
+        const items = headerMenu(plugin) as Item[];
+        expect(items).toHaveLength(1);
+        expect(items[0]).toMatchObject({ id: 'filtering/open-filter-panel', label: 'Filters' });
+        expect(typeof items[0].subPanel).toBe('function');
+        grid._cleanup();
+      });
+
+      it('renders the same panel as the header filter button', () => {
+        const { plugin, grid } = setup();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const cleanup = headerMenu(plugin)![0].subPanel!(container, { close: vi.fn(), back: vi.fn() });
+        const flyoutPanel = container.querySelector('.tbw-filter-panel.tbw-filter-panel-flyout') as HTMLElement;
+        expect(flyoutPanel).not.toBeNull();
+        expect(flyoutPanel.hasAttribute('popover')).toBe(false);
+        const flyoutShape = [...flyoutPanel.children].map((c) => c.className);
+        (cleanup as () => void)();
+        expect(container.children).toHaveLength(0);
+
+        const headerRow = document.createElement('div');
+        headerRow.className = 'header-row';
+        const button = document.createElement('button');
+        headerRow.appendChild(button);
+        document.body.appendChild(headerRow);
+        plugin['toggleFilterPanel']('name', nameCol as any, button);
+        const headerPanel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+        expect([...headerPanel.children].map((c) => c.className)).toEqual(flyoutShape);
+        expect(flyoutShape.length).toBeGreaterThan(0);
+
+        plugin['closeFilterPanel']();
+        headerRow.remove();
+        container.remove();
+        grid._cleanup();
+      });
+
+      it('applying closes the menu; the flyout cleanup does not re-close it', () => {
+        const { plugin, grid } = setup();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const close = vi.fn();
+        const cleanup = headerMenu(plugin)![0].subPanel!(container, { close, back: vi.fn() }) as () => void;
+
+        const apply = [...container.querySelectorAll('button')].find((b) => b.textContent === 'Apply')!;
+        apply.click();
+        expect(close).toHaveBeenCalledTimes(1);
+        expect(container.querySelector('.tbw-filter-panel')).toBeNull();
+        cleanup();
+        expect(close).toHaveBeenCalledTimes(1);
+
+        // A flyout closed by ContextMenu (pointer left / Escape) never closes the menu.
+        const close2 = vi.fn();
+        const cleanup2 = headerMenu(plugin)![0].subPanel!(container, { close: close2, back: vi.fn() }) as () => void;
+        cleanup2();
+        expect(close2).not.toHaveBeenCalled();
+        expect(plugin['panelElement']).toBeNull();
+        container.remove();
+        grid._cleanup();
+      });
+
+      it('closes the menu when a custom renderer dismisses the panel synchronously (PR #927)', () => {
+        const { plugin, grid } = setup({
+          showInContextMenu: true,
+          filterPanelRenderer: (panel, params) => {
+            panel.append(document.createElement('div'));
+            params.closePanel();
+          },
+        });
+        const container = document.createElement('div');
+        const close = vi.fn();
+        headerMenu(plugin)![0].subPanel!(container, { close, back: vi.fn() });
+        expect(close).toHaveBeenCalledTimes(1);
+        expect(plugin['panelFlyoutClose']).toBeNull();
+        grid._cleanup();
+      });
+
+      it('opening the header button panel replaces a flyout panel and closes its menu', () => {
+        const { plugin, grid } = setup();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const close = vi.fn();
+        headerMenu(plugin)![0].subPanel!(container, { close, back: vi.fn() });
+
+        const button = document.createElement('button');
+        document.body.appendChild(button);
+        plugin['toggleFilterPanel']('name', nameCol as any, button);
+        expect(close).toHaveBeenCalledTimes(1);
+        expect(container.querySelector('.tbw-filter-panel')).toBeNull();
+        expect(document.body.querySelector(':scope > .tbw-filter-panel')).not.toBeNull();
+
+        plugin['closeFilterPanel']();
+        button.remove();
+        container.remove();
+        grid._cleanup();
+      });
+    });
+
+    describe('cells: Filter ▸ quick filter', () => {
+      it('offers show only / exclude for the cell value, plus applicable clear actions', () => {
+        const { plugin, grid } = setup();
+        let items = cellMenu(plugin, rows[0]) as Item[];
+        expect(items[0]).toMatchObject({ id: 'filtering/quick-filter', label: 'Filter' });
+        expect(items[0].subMenu?.map((i) => i.label)).toEqual(['Show only "Acme"', 'Exclude "Acme"']);
+
+        plugin.setFilter('name', { type: 'set', operator: 'notIn', value: ['Beta'] });
+        expect(childIds(cellMenu(plugin, rows[0]))).toEqual([
+          'filtering/show-only',
+          'filtering/exclude',
+          '---',
+          'filtering/clear-column-filter',
+        ]);
+        plugin.setFilter('other', { type: 'text', operator: 'contains', value: 'x' });
+        items = cellMenu(plugin, rows[0]) as Item[];
+        expect(childIds(items)?.slice(3)).toEqual(['filtering/clear-column-filter', 'filtering/clear-all-filters']);
+        expect(items[0].subMenu?.[3].label).toBe('Clear Column Filter');
+        grid._cleanup();
+      });
+
+      it('set column: show only replaces the filter with `in`, exclude composes like unticking', () => {
+        const { plugin, grid } = setup();
+        plugin.setFilter('name', { type: 'set', operator: 'notIn', value: ['Beta'] });
+        cellMenu(plugin, rows[0])![0].subMenu![1].action();
+        expect(plugin.getFilter('name')).toMatchObject({ type: 'set', operator: 'notIn', value: ['Beta', 'Acme'] });
+
+        cellMenu(plugin, rows[0])![0].subMenu![0].action();
+        expect(plugin.getFilter('name')).toMatchObject({ type: 'set', operator: 'in', value: ['Acme'] });
+
+        // Exclude on an `in` filter keeps `in` (the panel round-trip preserves the operator).
+        plugin.setFilter('name', { type: 'set', operator: 'in', value: ['Acme', 'Beta'] });
+        cellMenu(plugin, rows[1])![0].subMenu![1].action();
+        expect(plugin.getFilter('name')).toMatchObject({ operator: 'in', value: ['Acme'] });
+        grid._cleanup();
+      });
+
+      it('set column: a blank cell filters on the blank sentinel', () => {
+        const { plugin, grid } = setup();
+        const sub = cellMenu(plugin, rows[2])![0].subMenu!;
+        expect(sub[0].label).toBe(`Show only "${BLANK_FILTER_VALUE}"`);
+        sub[1].action();
+        expect(plugin.getFilter('name')).toMatchObject({ operator: 'notIn', value: [BLANK_FILTER_VALUE] });
+        grid._cleanup();
+      });
+
+      it('number/date column: show only is a one-value range, exclude is notEquals, blank uses blank operators', () => {
+        const { plugin, grid } = setup();
+        const age = { field: 'age', type: 'number' };
+        const sub = cellMenu(plugin, { age: 42 }, age)![0].subMenu!;
+        sub[0].action();
+        expect(plugin.getFilter('age')).toMatchObject({ type: 'number', operator: 'between', value: 42, valueTo: 42 });
+        sub[1].action();
+        expect(plugin.getFilter('age')).toMatchObject({ type: 'number', operator: 'notEquals', value: 42 });
+
+        const blank = cellMenu(plugin, { age: null }, age)![0].subMenu!;
+        blank[0].action();
+        expect(plugin.getFilter('age')).toMatchObject({ operator: 'blank' });
+        blank[1].action();
+        expect(plugin.getFilter('age')).toMatchObject({ operator: 'notBlank' });
+
+        const date = new Date(2026, 0, 15);
+        cellMenu(plugin, { hired: date }, { field: 'hired', type: 'date' })![0].subMenu![0].action();
+        expect(plugin.getFilter('hired')).toMatchObject({ operator: 'between', value: date.getTime() });
+
+        // filterType wins over type: a numeric column shown as a set filter uses set semantics.
+        cellMenu(plugin, { age: 42 }, { ...age, filterType: 'set' })![0].subMenu![0].action();
+        expect(plugin.getFilter('age')).toMatchObject({ type: 'set', operator: 'in', value: [42] });
+        grid._cleanup();
+      });
+
+      it('labels with the formatted value, truncating long text into the title', () => {
+        const { plugin, grid } = setup();
+        const long = 'A very long company name that does not fit';
+        const column = { field: 'name', format: (v: unknown) => `<${v}>` };
+        const [showOnly] = cellMenu(plugin, { name: long }, column)![0].subMenu!;
+        expect(showOnly.title).toBe(`<${long}>`);
+        expect(showOnly.label).toBe(`Show only "${`<${long}>`.slice(0, 23)}…"`);
+        showOnly.action();
+        expect(plugin.getFilter('name')?.value).toEqual([long]);
+
+        const [short] = cellMenu(plugin, { name: 'Acme' }, column)![0].subMenu!;
+        expect(short).toMatchObject({ label: 'Show only "<Acme>"', title: undefined });
+        grid._cleanup();
+      });
+
+      it('localizes labels with the value interpolated', () => {
+        const { plugin, grid } = setup();
+        (grid.effectiveConfig as Record<string, unknown>).locale = {
+          'filter.cellMenuLabel': 'Filtrer',
+          'filter.showOnly': 'Vis bare «{value}»',
+        };
+        const items = cellMenu(plugin, rows[0])!;
+        expect(items[0].label).toBe('Filtrer');
+        expect(items[0].subMenu?.[0].label).toBe('Vis bare «Acme»');
+        grid._cleanup();
+      });
+
+      it('multi-valued cells get only the clear actions', () => {
+        const { plugin, grid } = setup();
+        const tags = { field: 'tags', filterValue: (v: unknown) => v };
+        expect(cellMenu(plugin, { tags: ['a', 'b'] }, tags)).toBeUndefined();
+        plugin.setFilter('tags', { type: 'set', operator: 'in', value: ['a'] });
+        expect(childIds(cellMenu(plugin, { tags: ['a', 'b'] }, tags))).toEqual(['filtering/clear-column-filter']);
+        grid._cleanup();
+      });
+
+      it('skips group and loading rows', () => {
+        const { plugin, grid } = setup();
+        expect(cellMenu(plugin, { __isGroupRow: true, name: 'Acme' })).toBeUndefined();
+        expect(cellMenu(plugin, { __loading: true })).toBeUndefined();
+        grid._cleanup();
+      });
+
+      it('exclude edits an `in` list directly, keeping values outside the loaded rows (PR #927)', () => {
+        const { plugin, grid } = setup();
+        plugin.setFilter('name', { type: 'set', operator: 'in', value: ['Acme', 'Remote Co', null] });
+        cellMenu(plugin, rows[0])![0].subMenu![1].action();
+        expect(plugin.getFilter('name')).toMatchObject({ operator: 'in', value: ['Remote Co', null] });
+        grid._cleanup();
+      });
+
+      it('number columns treat extracted NaN and empty strings as blank (PR #927)', () => {
+        const { plugin, grid } = setup();
+        for (const extracted of [NaN, '']) {
+          const column = { field: 'age', type: 'number', filterValue: () => extracted };
+          cellMenu(plugin, { age: 1 }, column)![0].subMenu![0].action();
+          expect(plugin.getFilter('age')).toMatchObject({ operator: 'blank' });
+        }
+        grid._cleanup();
+      });
+
+      it('a date exclusion still matches after a JSON column-state round-trip (PR #927)', () => {
+        const { plugin, grid } = setup();
+        const date = new Date(2026, 0, 15);
+        const column = { field: 'hired', type: 'date' };
+        cellMenu(plugin, { hired: date }, column)![0].subMenu![1].action();
+        const restored = JSON.parse(JSON.stringify(plugin.getFilter('hired'))) as FilterModel;
+        const data = [{ hired: new Date(date.getTime()) }, { hired: new Date(2026, 0, 16) }];
+        expect(filterRows(data, [restored])).toEqual([data[1]]);
+        grid._cleanup();
+      });
+
+      it('an async valuesHandler panel keeps a quick `in` filter on unchanged Apply (PR #927)', async () => {
+        const valuesHandler = vi.fn(async () => ['Acme', 'Beta', 'Gamma']);
+        const { plugin, grid } = setup({ showInContextMenu: true, valuesHandler });
+        cellMenu(plugin, rows[0])![0].subMenu![0].action();
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        headerMenu(plugin)![0].subPanel!(container, { close: vi.fn(), back: vi.fn() });
+        await vi.waitFor(() => expect(container.querySelector('.tbw-filter-loading')).toBeNull());
+        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Apply')!.click();
+        expect(plugin.getFilter('name')).toMatchObject({ operator: 'in', value: ['Acme'] });
+        container.remove();
+        grid._cleanup();
+      });
+
+      it('set columns with a valueAccessor keep the quick filter when the panel reopens (PR #927)', () => {
+        const { plugin, grid } = setup();
+        const column = { field: 'company', valueAccessor: ({ row }: { row: any }) => row.info.n };
+        const data = [{ info: { n: 'X' } }, { info: { n: 'Y' } }];
+        grid.rows = data;
+        grid.sourceRows = data;
+        (grid.effectiveConfig as Record<string, unknown>).columns = [column];
+        cellMenu(plugin, data[0], column)![0].subMenu![0].action();
+        expect(plugin.getUniqueValues('company')).toEqual(['X', 'Y']);
+        expect([...plugin['excludedValues'].get('company')!]).toEqual(['Y']);
+        grid._cleanup();
+      });
+
+      it('exclude removes NaN from an `in` list (SameValueZero, PR #927)', () => {
+        const { plugin, grid } = setup();
+        const column = { field: 'score', filterType: 'set' };
+        cellMenu(plugin, { score: NaN }, column)![0].subMenu![0].action();
+        expect(plugin.getFilter('score')?.value).toEqual([NaN]);
+        cellMenu(plugin, { score: NaN }, column)![0].subMenu![1].action();
+        expect(plugin.getFilter('score')?.value).toEqual([]);
+        grid._cleanup();
+      });
+
+      it('date columns store ISO datetime-string bounds as epoch ms (PR #927)', () => {
+        const { plugin, grid } = setup();
+        const iso = '2026-01-15T12:00:00Z';
+        const column = { field: 'hired', type: 'date' };
+        cellMenu(plugin, { hired: iso }, column)![0].subMenu![0].action();
+        expect(plugin.getFilter('hired')).toMatchObject({ value: Date.parse(iso), valueTo: Date.parse(iso) });
+        // The generated range keeps the clicked row — numeric strings stay numeric, like `toNumeric`.
+        // A date-only cell must resolve to the same (local-midnight) instant as the predicate (#762).
+        const previousTz = process.env.TZ;
+        process.env.TZ = 'America/New_York';
+        try {
+          for (const hired of [iso, '0', '2026-01-15']) {
+            cellMenu(plugin, { hired }, column)![0].subMenu![0].action();
+            expect(filterRows([{ hired }], [plugin.getFilter('hired')!])).toEqual([{ hired }]);
+          }
+        } finally {
+          if (previousTz === undefined) delete process.env.TZ;
+          else process.env.TZ = previousTz;
+        }
+        grid._cleanup();
+      });
+
+      it('passes replacement rows through and keeps the async row count current', async () => {
+        let resolveHandler!: (rows: unknown[]) => void;
+        const filterHandler = vi.fn(
+          () =>
+            new Promise<unknown[]>((resolve) => {
+              resolveHandler = resolve;
+            }),
+        );
+        const { plugin, grid } = setup({ showInContextMenu: true, filterHandler });
+
+        cellMenu(plugin, rows[0])![0].subMenu![0].action();
+        expect(filterHandler).toHaveBeenCalledOnce();
+        resolveHandler([{ id: 1, name: 'Acme' }]);
+        await Promise.resolve();
+
+        const replacementRows = [
+          { id: 2, name: 'Dave' },
+          { id: 3, name: 'Erin' },
+          { id: 4, name: 'Frank' },
+        ];
+        grid.rows = replacementRows;
+        grid.sourceRows = replacementRows;
+        Reflect.set(plugin, 'cachedResult', [{ id: 1, name: 'Acme' }]);
+
+        expect(plugin.processRows(replacementRows)).toBe(replacementRows);
+        expect(plugin.getFilteredRowCount()).toBe(3);
+        grid._cleanup();
+      });
+
+      it('routes through filterHandler like the panel', () => {
+        const filterHandler = vi.fn(() => [rows[0]]);
+        const { plugin, grid } = setup({ showInContextMenu: true, filterHandler });
+        cellMenu(plugin, rows[0])![0].subMenu![0].action();
+        expect(filterHandler).toHaveBeenCalledWith(
+          [{ field: 'name', type: 'set', operator: 'in', value: ['Acme'] }],
+          rows,
+        );
+        grid._cleanup();
+      });
+    });
+  });
+
   it('should remove a filter when passing null', () => {
     const plugin = new FilteringPlugin();
     const grid = createGridMock();
@@ -1501,6 +2274,332 @@ describe('FilteringPlugin class', () => {
     grid._cleanup();
   });
 
+  it('getPanelValueRows cascades local set-filter values from the other active filters', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+      { country: 'Sweden', grade: 'C' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+
+    const panelRows = plugin['getPanelValueRows']('grade');
+
+    expect(panelRows).toEqual([rows[0], rows[1]]);
+    grid._cleanup();
+  });
+
+  it('getFilterPanelValues returns a fresh cascading snapshot and preserves getUniqueValues semantics', async () => {
+    const rows = [
+      { country: 'Norway', grade: ['A', 'B'] },
+      { country: 'Norway', grade: ['B'] },
+      { country: 'Sweden', grade: ['C'] },
+    ];
+    const columns = [
+      { field: 'country', filterable: true },
+      { field: 'grade', filterable: true, filterValue: (value: unknown) => value as string[] },
+    ];
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, columns);
+    Object.assign(grid.effectiveConfig, { columns });
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('grade', { type: 'set', operator: 'in', value: ['C'] });
+
+    expect(await plugin.getFilterPanelValues('grade')).toEqual(['A', 'B']);
+    expect(plugin.getUniqueValues('grade')).toEqual(['A', 'B', 'C']);
+
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Sweden'] });
+    expect(await plugin.getFilterPanelValues('grade')).toEqual(['C']);
+    grid._cleanup();
+  });
+
+  it('getFilterPanelValues passes other filters to valuesHandler and normalizes its values', async () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Sweden', grade: 'B' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const valuesHandler = vi.fn(async () => [{ value: 'A', label: 'Alpha' }, { value: null, label: 'Blank' }]);
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading', valuesHandler });
+    const grid = createGridMock(rows, columns);
+    Object.assign(grid.effectiveConfig, { columns });
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('grade', { type: 'set', operator: 'in', value: ['B'] });
+
+    await expect(plugin.getFilterPanelValues('grade')).resolves.toEqual(['A', BLANK_FILTER_VALUE]);
+    expect(valuesHandler).toHaveBeenCalledWith(
+      'grade',
+      columns[1],
+      { filters: [expect.objectContaining({ field: 'country', operator: 'in' })] },
+    );
+    grid._cleanup();
+  });
+
+  it('getFilterPanelValues propagates valuesHandler failures', async () => {
+    const columns = [{ field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin({
+      valuesHandler: async () => {
+        throw new Error('values unavailable');
+      },
+    });
+    const grid = createGridMock([{ grade: 'A' }], columns);
+    Object.assign(grid.effectiveConfig, { columns });
+    plugin.attach(grid as any);
+
+    await expect(plugin.getFilterPanelValues('grade')).rejects.toThrow('values unavailable');
+    grid._cleanup();
+  });
+
+  it('getFilterPanelValues rejects fields without a configured column', async () => {
+    const columns = [{ field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin();
+    const grid = createGridMock([{ grade: 'A' }], columns);
+    Object.assign(grid.effectiveConfig, { columns });
+    plugin.attach(grid as any);
+
+    await expect(plugin.getFilterPanelValues('missing')).rejects.toThrow(
+      "Cannot get filter panel values for unknown field 'missing'",
+    );
+    grid._cleanup();
+  });
+
+  it('keeps all-mode panel values unchanged and the default processRows hot path unchanged', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+      { country: 'Sweden', grade: 'C' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin();
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+
+    expect(plugin['getPanelValueRows']('grade')).toEqual(rows);
+    expect(plugin.processRows(rows)).toEqual([rows[0], rows[1]]);
+    grid._cleanup();
+  });
+
+  it('merges cascading in/notIn selections so hidden values survive a panel reapply', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+      { country: 'Sweden', grade: 'C' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('grade', { type: 'set', operator: 'in', value: ['C', 'A'] });
+
+    plugin['applySetFilter']('grade', ['B'], undefined, ['A', 'B']);
+    expect(plugin.getFilter('grade')).toMatchObject({ operator: 'in', value: ['C', 'A'] });
+
+    plugin.setFilter('grade', { type: 'set', operator: 'notIn', value: ['C'] });
+    plugin['applySetFilter']('grade', ['B'], undefined, ['A', 'B']);
+    expect(plugin.getFilter('grade')).toMatchObject({ operator: 'notIn', value: ['C', 'B'] });
+    grid._cleanup();
+  });
+
+  it('preserves hidden boolean inclusion selections when merging cascading filters', () => {
+    const rows = [
+      { country: 'Norway', active: true },
+      { country: 'Sweden', active: false },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'active', filterable: true }];
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('active', { type: 'boolean', operator: 'in', value: [true, false] });
+
+    plugin['applySetFilter']('active', [true], undefined, [true]);
+
+    expect(plugin.getFilter('active')).toMatchObject({ type: 'boolean', operator: 'in', value: [false] });
+    grid._cleanup();
+  });
+
+  it('preserves an empty cascading in inclusion instead of clearing the filter', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('grade', { type: 'set', operator: 'in', value: ['A', 'B'] });
+
+    plugin['applySetFilter']('grade', ['A', 'B'], undefined, ['A', 'B']);
+
+    expect(plugin.getFilter('grade')).toMatchObject({ operator: 'in', value: [] });
+    grid._cleanup();
+  });
+
+  it('Select All clears an existing in filter in default all mode', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin();
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('grade', { type: 'set', operator: 'in', value: ['A'] });
+
+    plugin['applySetFilter']('grade', [], undefined, ['A', 'B']);
+
+    expect(plugin.getFilter('grade')).toBeUndefined();
+    grid._cleanup();
+  });
+
+  it('keeps full cascading notIn exclusions in panel state', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+      { country: 'Sweden', grade: 'C' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('grade', { type: 'set', operator: 'notIn', value: ['C'] });
+
+    const visibleExcluded = plugin['resolveExcludedValues']('grade', ['A', 'B']);
+
+    expect([...visibleExcluded]).toEqual([]);
+    const fullExclusions = plugin['excludedValues'].get('grade');
+    expect(fullExclusions ? [...fullExclusions] : []).toEqual(['C']);
+    grid._cleanup();
+  });
+
+  it('opens, applies, and reopens a cascading set-filter panel without losing hidden selections', () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+      { country: 'Sweden', grade: 'C' },
+    ];
+    const countryColumn = { field: 'country', filterable: true };
+    const gradeColumn = { field: 'grade', filterable: true };
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, [countryColumn, gradeColumn]);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    plugin.setFilter('grade', { type: 'set', operator: 'notIn', value: ['C'] });
+
+    const openGradePanel = () => {
+      const button = document.createElement('button');
+      grid._hostElement.appendChild(button);
+      plugin['openPanel']('grade', gradeColumn, button);
+      const panel = plugin['panelElement'];
+      if (!panel) throw new Error('Grade filter panel did not open');
+      return panel;
+    };
+    const getCheckbox = (panel: HTMLElement, value: string) =>
+      panel.querySelector<HTMLInputElement>(`.tbw-filter-checkbox[data-value="${value}"]`);
+
+    let panel = openGradePanel();
+    expect(getCheckbox(panel, 'A')?.checked).toBe(true);
+    expect(getCheckbox(panel, 'B')?.checked).toBe(true);
+    expect(getCheckbox(panel, 'C')).toBeNull();
+
+    const gradeB = getCheckbox(panel, 'B');
+    if (gradeB) {
+      gradeB.checked = false;
+      gradeB.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    panel.querySelector<HTMLButtonElement>('.tbw-filter-apply-btn')?.click();
+    expect(plugin.getFilter('grade')).toMatchObject({ operator: 'notIn', value: ['C', 'B'] });
+
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Sweden'] });
+    panel = openGradePanel();
+    expect(getCheckbox(panel, 'C')?.checked).toBe(false);
+
+    plugin.clearFieldFilter('country');
+    panel = openGradePanel();
+    expect(getCheckbox(panel, 'A')?.checked).toBe(true);
+    expect(getCheckbox(panel, 'B')?.checked).toBe(false);
+    expect(getCheckbox(panel, 'C')?.checked).toBe(false);
+
+    plugin['closeFilterPanel']();
+    grid._cleanup();
+  });
+
+  it('uses cascading number and date bounds in built-in panels', () => {
+    const rows = [
+      { country: 'Norway', score: 20, joined: '2026-01-02' },
+      { country: 'Norway', score: 30, joined: '2026-01-03' },
+      { country: 'Sweden', score: 100, joined: '2026-12-20' },
+    ];
+    const countryColumn = { field: 'country', filterable: true };
+    const scoreColumn: ColumnConfig = { field: 'score', filterable: true, filterType: 'number' };
+    const joinedColumn: ColumnConfig = { field: 'joined', filterable: true, filterType: 'date' };
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading' });
+    const grid = createGridMock(rows, [countryColumn, scoreColumn, joinedColumn]);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+
+    const button = document.createElement('button');
+    grid._hostElement.appendChild(button);
+    plugin['openPanel']('score', scoreColumn, button);
+    const scorePanel = plugin['panelElement'];
+    const scoreInputs = scorePanel
+      ? [...scorePanel.querySelectorAll<HTMLInputElement>('.tbw-filter-range-input')]
+      : [];
+    expect(scoreInputs.map((input) => input.value)).toEqual(['20', '30']);
+    scorePanel?.querySelector<HTMLButtonElement>('.tbw-filter-apply-btn')?.click();
+    expect(plugin.getFilter('score')).toBeUndefined();
+    plugin['closeFilterPanel']();
+
+    plugin['openPanel']('joined', joinedColumn, button);
+    const datePanel = plugin['panelElement'];
+    const dateInputs = datePanel
+      ? [...datePanel.querySelectorAll<HTMLInputElement>('.tbw-filter-date-input')]
+      : [];
+    expect(dateInputs.map((input) => input.value)).toEqual(['2026-01-02', '2026-01-03']);
+    datePanel?.querySelector<HTMLButtonElement>('.tbw-filter-apply-btn')?.click();
+    expect(plugin.getFilter('joined')).toBeUndefined();
+    plugin['closeFilterPanel']();
+    grid._cleanup();
+  });
+
+  it('passes other active filters to the async valuesHandler in cascading mode', async () => {
+    const rows = [
+      { country: 'Norway', grade: 'A' },
+      { country: 'Norway', grade: 'B' },
+      { country: 'Sweden', grade: 'C' },
+    ];
+    const columns = [{ field: 'country', filterable: true }, { field: 'grade', filterable: true }];
+    const valuesHandler = vi.fn(async () => ['A', 'B']);
+    const plugin = new FilteringPlugin({ valuesMode: 'cascading', valuesHandler });
+    const grid = createGridMock(rows, columns);
+    plugin.attach(grid as any);
+    plugin.setFilter('country', { type: 'set', operator: 'in', value: ['Norway'] });
+    const button = document.createElement('button');
+    grid._hostElement.appendChild(button);
+
+    plugin['openPanel']('grade', columns[1] as any, button);
+    await vi.waitFor(() => expect(valuesHandler).toHaveBeenCalled());
+
+    expect(valuesHandler).toHaveBeenCalledWith(
+      'grade',
+      columns[1],
+      {
+        filters: [expect.objectContaining({ field: 'country', operator: 'in' })],
+      },
+    );
+    plugin['closeFilterPanel']();
+    grid._cleanup();
+  });
+
   it('getUniqueValues should fall back to processed rows when sourceRows is empty (ServerSide regression)', () => {
     // ServerSidePlugin owns the data: sourceRows (`#rows`) is empty, processed `rows`
     // contains the plugin's managedNodes (loaded blocks + `__loading` placeholders).
@@ -1712,6 +2811,221 @@ describe('FilteringPlugin class', () => {
     expect(filter?.operator).toBe('contains');
     expect(filter?.value).toBe('Alice');
     grid._cleanup();
+  });
+
+  describe('column-state restore notification (#647)', () => {
+    const nameState = (value?: unknown) => ({
+      field: 'name',
+      order: 0,
+      visible: true,
+      ...(value === undefined ? {} : { filter: { type: 'set' as const, operator: 'in', value } }),
+    });
+
+    function setup() {
+      const plugin = new FilteringPlugin({ trackColumnState: true });
+      const grid = createGridMock();
+      const emitPluginEvent = vi.fn();
+      (grid as any)._pluginManager = { emitPluginEvent, subscribe: vi.fn(), unsubscribeAll: vi.fn() };
+      (grid as any).requestStateChange = vi.fn();
+      plugin.attach(grid as any);
+      return { plugin, grid, emitPluginEvent };
+    }
+
+    function seedInitialFilter(plugin: FilteringPlugin, clearNotifications: () => void) {
+      plugin.applyColumnState('name', nameState(['A']));
+      plugin.onColumnStateOrderApplied();
+      clearNotifications();
+    }
+
+    it('emits one plugin-bus filter-change after a restore that changed the model', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+
+      plugin.applyColumnState('name', nameState(['A']));
+      plugin.applyColumnState('age', { field: 'age', order: 1, visible: true });
+      expect(emitPluginEvent).not.toHaveBeenCalled();
+      plugin.onColumnStateOrderApplied();
+
+      expect(emitPluginEvent).toHaveBeenCalledTimes(1);
+      expect(emitPluginEvent).toHaveBeenCalledWith('filter-change', {
+        filters: [expect.objectContaining({ field: 'name', value: ['A'] })],
+        source: 'column-state',
+      });
+      // A restore is not a user edit: no public event and no state-change request.
+      expect(grid.dispatchEvent).not.toHaveBeenCalled();
+      expect((grid as any).requestStateChange).not.toHaveBeenCalled();
+      grid._cleanup();
+    });
+
+    it('stays silent when the restored filter equals the current one', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      seedInitialFilter(plugin, () => emitPluginEvent.mockClear());
+
+      plugin.applyColumnState('name', nameState(['A']));
+      plugin.applyColumnState('age', { field: 'age', order: 1, visible: true });
+      plugin.onColumnStateOrderApplied();
+
+      expect(emitPluginEvent).not.toHaveBeenCalled();
+      grid._cleanup();
+    });
+
+    it('copies filter arrays from applied column state', () => {
+      const { plugin, grid } = setup();
+      const values = ['A'];
+
+      plugin.applyColumnState('name', nameState(values));
+      values[0] = 'B';
+
+      expect(plugin.getFilter('name')?.value).toEqual(['A']);
+      grid._cleanup();
+    });
+
+    it('copies Date values at both column-state boundaries', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      const dateState = (value: Date) => ({
+        field: 'age',
+        order: 1,
+        visible: true,
+        filter: { type: 'date' as const, operator: 'greaterThan' as const, value },
+      });
+      const sourceDate = new Date(Date.UTC(2025, 0, 1));
+      const activeDate = new Date(sourceDate);
+
+      plugin.applyColumnState('age', dateState(sourceDate));
+      plugin.onColumnStateOrderApplied();
+      sourceDate.setTime(0);
+
+      expect(plugin.getFilter('age')?.value).toEqual(activeDate);
+
+      const snapshot = plugin.getColumnState('age');
+      const snapshotDate = snapshot?.filter?.value;
+      if (!(snapshotDate instanceof Date)) throw new Error('Expected a Date filter value');
+
+      emitPluginEvent.mockClear();
+      plugin.applyColumnState('age', dateState(snapshotDate));
+      plugin.onColumnStateOrderApplied();
+      expect(emitPluginEvent).not.toHaveBeenCalled();
+
+      snapshotDate.setTime(Date.UTC(2025, 0, 2));
+      expect(plugin.getFilter('age')?.value).toEqual(activeDate);
+
+      plugin.applyColumnState('age', dateState(snapshotDate));
+      plugin.onColumnStateOrderApplied();
+      const restoredDate = new Date(snapshotDate);
+      snapshotDate.setTime(Date.UTC(2025, 0, 3));
+
+      expect(plugin.getFilter('age')?.value).toEqual(restoredDate);
+      expect(emitPluginEvent).toHaveBeenCalledTimes(1);
+      grid._cleanup();
+    });
+
+    it('emits when reapplying a mutated column-state snapshot', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      seedInitialFilter(plugin, () => emitPluginEvent.mockClear());
+
+      const snapshot = plugin.getColumnState('name');
+      const values = snapshot?.filter?.value;
+      if (!Array.isArray(values)) throw new Error('Expected a set-filter value array');
+      values[0] = 'B';
+
+      plugin.applyColumnState('name', { ...nameState(), ...snapshot });
+      plugin.onColumnStateOrderApplied();
+
+      expect(plugin.getFilter('name')?.value).toEqual(['B']);
+      expect(emitPluginEvent).toHaveBeenCalledWith('filter-change', {
+        filters: [expect.objectContaining({ field: 'name', value: ['B'] })],
+        source: 'column-state',
+      });
+      grid._cleanup();
+    });
+
+    it('compares set-filter values by membership rather than order', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      const first = { id: 1 };
+      const second = { id: 2 };
+
+      plugin.applyColumnState('name', nameState([first, second]));
+      plugin.onColumnStateOrderApplied();
+      emitPluginEvent.mockClear();
+
+      plugin.applyColumnState('name', nameState([second, first]));
+      plugin.onColumnStateOrderApplied();
+
+      expect(emitPluginEvent).not.toHaveBeenCalled();
+      grid._cleanup();
+    });
+
+    it('treats distinct object references as changed set-filter state', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      const first = { id: 1 };
+      const second = { id: 1 };
+
+      plugin.applyColumnState('name', nameState([first]));
+      plugin.onColumnStateOrderApplied();
+      emitPluginEvent.mockClear();
+
+      plugin.applyColumnState('name', nameState([second]));
+      plugin.onColumnStateOrderApplied();
+
+      const values = plugin.getFilter('name')?.value;
+      if (!Array.isArray(values)) throw new Error('Expected a set-filter value array');
+      expect(values[0]).toBe(second);
+      expect(emitPluginEvent).toHaveBeenCalledTimes(1);
+      grid._cleanup();
+    });
+
+    it('treats Infinity and null as distinct restored numeric thresholds', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      const numberState = (value: unknown) => ({
+        field: 'age',
+        order: 0,
+        visible: true,
+        filter: { type: 'number' as const, operator: 'greaterThan' as const, value },
+      });
+
+      plugin.applyColumnState('age', numberState(Infinity));
+      plugin.onColumnStateOrderApplied();
+      emitPluginEvent.mockClear();
+
+      plugin.applyColumnState('age', numberState(null));
+      plugin.onColumnStateOrderApplied();
+
+      expect(plugin.getFilter('age')?.value).toBeNull();
+      expect(emitPluginEvent).toHaveBeenCalledTimes(1);
+      grid._cleanup();
+    });
+
+    it('compares BigInt filter values without JSON serialization', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      const textState = (value: bigint) => ({
+        field: 'name',
+        order: 0,
+        visible: true,
+        filter: { type: 'text' as const, operator: 'contains' as const, value },
+      });
+
+      plugin.applyColumnState('name', textState(BigInt(1)));
+      plugin.onColumnStateOrderApplied();
+      emitPluginEvent.mockClear();
+
+      expect(() => plugin.applyColumnState('name', textState(BigInt(2)))).not.toThrow();
+      plugin.onColumnStateOrderApplied();
+
+      expect(plugin.getFilter('name')?.value).toBe(BigInt(2));
+      expect(emitPluginEvent).toHaveBeenCalledTimes(1);
+      grid._cleanup();
+    });
+
+    it('emits when a restore removes an active filter', () => {
+      const { plugin, grid, emitPluginEvent } = setup();
+      seedInitialFilter(plugin, () => emitPluginEvent.mockClear());
+
+      plugin.applyColumnState('name', nameState());
+      plugin.onColumnStateOrderApplied();
+
+      expect(plugin.getFilter('name')).toBeUndefined();
+      expect(emitPluginEvent).toHaveBeenCalledWith('filter-change', { filters: [], source: 'column-state' });
+      grid._cleanup();
+    });
   });
 
   it('setFilter calls requestStateChange when trackColumnState is true', () => {
@@ -2104,32 +3418,311 @@ describe('FilteringPlugin class', () => {
   // #endregion
 
   // #region Panel close handler cleanup
-
   describe('setupPanelCloseHandler cleanup on detach', () => {
+    it('keeps the filter panel styled and in the same shadow root as its trigger (#857)', async () => {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = host.attachShadow({ mode: 'open' });
+      const button = document.createElement('button');
+      root.appendChild(button);
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = root.querySelector('.tbw-filter-panel') as HTMLElement;
+      expect(panel).not.toBeNull();
+      expect(button.getAttribute('aria-controls')).toBe(panel.id);
+      expect(panel.getRootNode()).toBe(root);
+      expect(root.querySelector('#tbw-filter-panel-styles')).not.toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const input = document.createElement('input');
+      panel.appendChild(input);
+      input.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+      expect(panel.isConnected).toBe(true);
+      input.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, composed: true }));
+      expect(panel.isConnected).toBe(true);
+      plugin.detach();
+      host.remove();
+      grid._cleanup();
+    });
+
+    it('mounts in document.body when the trigger root is nested in a closed shadow root (#857)', async () => {
+      const outer = document.body.appendChild(document.createElement('div'));
+      const closedRoot = outer.attachShadow({ mode: 'closed' });
+      const inner = closedRoot.appendChild(document.createElement('div'));
+      const button = inner.attachShadow({ mode: 'open' }).appendChild(document.createElement('button'));
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      expect(panel).not.toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      panel
+        .querySelector('input[type="checkbox"]')!
+        .dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+      expect(panel.isConnected).toBe(true);
+      plugin.detach();
+      outer.remove();
+      grid._cleanup();
+    });
+
+    it('moves focus into async values in a shadow-root filter panel', async () => {
+      let resolveValues!: (values: unknown[]) => void;
+      const plugin = new FilteringPlugin({
+        valuesHandler: () =>
+          new Promise((resolve) => {
+            resolveValues = resolve;
+          }),
+      });
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = host.attachShadow({ mode: 'open' });
+      const button = root.appendChild(document.createElement('button'));
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      button.focus();
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = root.querySelector('.tbw-filter-panel') as HTMLElement;
+      expect(root.activeElement).toBe(panel);
+
+      resolveValues(['A']);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      const firstControl = panel.querySelector<HTMLElement>('input, select, button');
+      expect(firstControl).not.toBeNull();
+      expect(root.activeElement).toBe(firstControl);
+      plugin.detach();
+      host.remove();
+      grid._cleanup();
+    });
+
+    it('keeps a closed-shadow-root filter panel in the document root', async () => {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const hostRoot = host.attachShadow({ mode: 'closed' });
+      const button = hostRoot.appendChild(document.createElement('button'));
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      expect(panel).not.toBeNull();
+      expect(panel.getRootNode()).toBe(document);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const input = panel.appendChild(document.createElement('input'));
+      input.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+      expect(panel.isConnected).toBe(true);
+      input.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, composed: true }));
+      expect(panel.isConnected).toBe(true);
+      plugin.detach();
+      host.remove();
+      grid._cleanup();
+    });
+
+    it('does not close the filter panel when Escape was handled by a custom control (#857)', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      const button = document.createElement('button');
+      document.body.appendChild(button);
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      const customControl = panel.appendChild(document.createElement('input'));
+      customControl.addEventListener('keydown', (event) => event.preventDefault());
+      customControl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(document.body.querySelector(':scope > .tbw-filter-panel')).not.toBeNull();
+      grid._cleanup();
+    });
+
+    it('does not restore trigger focus when an outside press focuses another control (#857)', () => {
+      vi.useFakeTimers();
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      const button = document.createElement('button');
+      const outside = document.createElement('button');
+      document.body.append(button, outside);
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      vi.advanceTimersByTime(1);
+      outside.focus();
+      document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      expect(document.activeElement).toBe(outside);
+      grid._cleanup();
+      vi.useRealTimers();
+    });
+
+    it('focuses and dismisses an async loading panel without stealing focus after resolution (#857)', async () => {
+      let resolveValues!: (values: unknown[]) => void;
+      const plugin = new FilteringPlugin({
+        valuesHandler: () =>
+          new Promise((resolve) => {
+            resolveValues = resolve;
+          }),
+      });
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      const button = document.createElement('button');
+      document.body.appendChild(button);
+      button.focus();
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      expect(document.activeElement).toBe(panel);
+      const outside = document.createElement('button');
+      document.body.appendChild(outside);
+      outside.focus();
+      resolveValues(['A']);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outside);
+      expect(document.body.querySelector(':scope > .tbw-filter-panel')).not.toBeNull();
+      grid._cleanup();
+    });
+
+    it('moves focus into and out of the header filter panel and exposes its open state (#857)', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+
+      const button = document.createElement('button');
+      document.body.appendChild(button);
+      button.focus();
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      expect(panel).not.toBeNull();
+      expect(button.getAttribute('aria-expanded')).toBe('true');
+      expect(button.getAttribute('aria-controls')).toBe(panel.id);
+
+      const firstControl = panel.querySelector<HTMLElement>('input, select, button');
+      expect(firstControl).not.toBeNull();
+      expect(document.activeElement).toBe(firstControl);
+
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      expect(document.body.querySelector(':scope > .tbw-filter-panel')).toBeNull();
+      expect(document.activeElement).toBe(button);
+      expect(button.getAttribute('aria-expanded')).toBe('false');
+
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const reopened = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      const apply = [...reopened.querySelectorAll('button')].find((item) => item.textContent === 'Apply');
+      expect(apply).toBeDefined();
+      apply!.click();
+      expect(document.activeElement).toBe(button);
+
+      button.remove();
+      grid._cleanup();
+    });
+
+    const openCustomPanel = (renderer: (container: HTMLElement) => void) => {
+      const plugin = new FilteringPlugin({ filterPanelRenderer: renderer });
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      plugin.attach(grid as any);
+      const button = document.body.appendChild(document.createElement('button'));
+      button.focus();
+      (plugin as any).toggleFilterPanel('name', { field: 'name', header: 'Name' }, button);
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      return { plugin, grid, button, panel };
+    };
+
+    it('skips disabled and unfocusable candidates when opening a custom panel (#857)', () => {
+      const { grid, button } = openCustomPanel((container) => {
+        const disabled = container.appendChild(document.createElement('button'));
+        disabled.disabled = true;
+        disabled.tabIndex = 0;
+        const hidden = container.appendChild(document.createElement('input'));
+        hidden.hidden = true;
+        hidden.focus = () => undefined; // a hidden control refuses focus in a real browser
+        container.appendChild(document.createElement('input')).id = 'visible';
+      });
+      expect(document.activeElement?.id).toBe('visible');
+      button.remove();
+      grid._cleanup();
+    });
+
+    it('moves focus to controls an adapter mounts after the panel opens (#857)', async () => {
+      const { grid, button, panel } = openCustomPanel((container) => {
+        const wrapper = container.appendChild(document.createElement('div')); // adapters mount into a wrapper later
+        requestAnimationFrame(() => (wrapper.appendChild(document.createElement('input')).id = 'late'));
+      });
+      expect(document.activeElement).toBe(panel);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      expect(document.activeElement?.id).toBe('late');
+      button.remove();
+      grid._cleanup();
+    });
+
+    it('does not pull focus back into a late-mounted panel after focus moved elsewhere (#857)', async () => {
+      const outside = document.body.appendChild(document.createElement('input'));
+      const { grid, button } = openCustomPanel((container) => {
+        const wrapper = container.appendChild(document.createElement('div'));
+        queueMicrotask(() => wrapper.appendChild(document.createElement('input')));
+      });
+      outside.focus();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      expect(document.activeElement).toBe(outside);
+      button.remove();
+      outside.remove();
+      grid._cleanup();
+    });
+
+    it('anchors the header panel with CSS anchor positioning when supported (#857)', () => {
+      const supports = vi.spyOn(CSS, 'supports').mockReturnValue(true);
+      const { plugin, grid, button, panel } = openCustomPanel(() => undefined);
+      expect((plugin as any).panelAnchorElement).toBe(button);
+      // No fixed JS coordinates: the stylesheet's anchor() rules track scrolling.
+      expect(panel.style.top).toBe('');
+      expect(panel.style.left).toBe('');
+      supports.mockRestore();
+      button.remove();
+      grid._cleanup();
+    });
+
+    it('unmounts an open filter panel through the adapter on detach (#813)', () => {
+      const plugin = new FilteringPlugin();
+      const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
+      const unmount = vi.fn();
+      Object.assign(grid, { __frameworkAdapter: { unmount } });
+      plugin.attach(grid as any);
+      const panel = document.body.appendChild(document.createElement('div'));
+      (plugin as any).panelElement = panel;
+
+      plugin.detach();
+
+      expect(unmount).toHaveBeenCalledWith(panel);
+      expect(panel.isConnected).toBe(false);
+      grid._cleanup();
+    });
     it('should not leak document click listeners when detach is called before setTimeout fires', () => {
       vi.useFakeTimers();
       const plugin = new FilteringPlugin();
       const grid = createGridMock([{ name: 'A' }], [{ field: 'name', header: 'Name' }]);
       plugin.attach(grid as any);
 
-      // Call the private method via bracket notation to simulate opening a filter panel
-      const panel = document.createElement('div');
+      // Open a header filter panel (its outside-press listeners attach on the next tick).
+      // Spy first: the listener binds closeFilterPanel when the panel opens.
+      const closeSpy = vi.spyOn(plugin as any, 'closeFilterPanel');
       const button = document.createElement('button');
-      document.body.appendChild(panel);
-      (plugin as any).setupPanelCloseHandler(panel, button);
+      document.body.appendChild(button);
+      (plugin as any).toggleFilterPanel('name', { field: 'name' }, button);
+      const panel = document.body.querySelector(':scope > .tbw-filter-panel') as HTMLElement;
+      expect(panel).not.toBeNull();
 
       // Detach BEFORE the setTimeout fires — this is the race condition
       plugin.detach();
+      const callsAfterDetach = closeSpy.mock.calls.length;
 
       // Now let the setTimeout fire
       vi.advanceTimersByTime(1);
 
       // Simulate a click on document — should NOT throw or call closeFilterPanel
-      const clickSpy = vi.spyOn(plugin as any, 'closeFilterPanel');
       document.dispatchEvent(new MouseEvent('click', { bubbles: true }));
 
-      expect(clickSpy).not.toHaveBeenCalled();
+      expect(closeSpy).toHaveBeenCalledTimes(callsAfterDetach);
 
+      button.remove();
       panel.remove();
       grid._cleanup();
       vi.useRealTimers();

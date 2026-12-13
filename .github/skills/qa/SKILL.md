@@ -1,7 +1,6 @@
 ---
 name: qa
 description: Local pre-commit code review **and fix**. Reviews the target scope (file, folder, uncommitted changes, or the whole branch vs its base), produces an actionable findings list, then applies the fixes — same loop as opening a PR, getting Copilot review comments, and having an agent address them, but entirely local. Append `report-only` to skip the fix step.
-disable-model-invocation: true
 argument-hint: '[optional file/folder path | "branch [base-ref]"] [optional "report-only"]'
 ---
 
@@ -16,6 +15,14 @@ End-to-end local quality loop:
 
 The user runs this _before_ committing so problems are caught locally instead of waiting for the PR reviewer.
 Once a PR exists and has review comments, use `/qa-pr <PR number>` instead (the remote half of QA).
+
+### Scripts (`.github/skills/qa/scripts/`, Bun, run from repo root)
+
+| Script              | Purpose                                                                                                           |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `spec-typecheck.ts` | `tsc` each touched `*.spec.ts`, report only errors on changed lines (`[--base <ref>]` for branch mode).           |
+| `probe.ts`          | Run a throwaway integration probe (`--from <spec> --body <file> --name <topic>`), print `PROBE` lines, delete it. |
+| `mutation-check.ts` | Prove a test guards a fix: swap one text occurrence back to the broken code, expect red, restore byte-exact.      |
 
 ---
 
@@ -63,9 +70,17 @@ For each file (or each hunk, when reviewing a diff), check:
 - Race conditions, stale closures (especially in React hooks: missing/incorrect `useEffect` deps).
 - Type assertions that hide real type errors (`as any`, `as unknown as T`, non-null `!`).
 - **Spec type errors** — no gate type-checks `*.spec.ts` (lint/test/build all pass over a hard `TS2322`): see
-  `build-and-deploy.md` → `INVARIANT (#470)`. For each touched spec, run that one-file `tsc --ignoreConfig` recipe
-  and report only errors on lines the diff changed (intersect with `git diff -U0` hunk ranges) — specs on `main`
-  already carry dozens of pre-existing errors.
+  `build-and-deploy.md` → `INVARIANT (#470)`. Run `bun .github/skills/qa/scripts/spec-typecheck.ts` (add
+  `--base <ref>` in `branch` mode). It runs the one-file `tsc --ignoreConfig` recipe on each touched spec and reports
+  only errors on changed lines, since specs on `main` already carry dozens of pre-existing errors. It exits 1 when
+  one of those lands on a changed line.
+  It diffs committed history only: with `--base` on a branch whose work is still uncommitted (e.g. `/next` runs QA
+  before its commit) it prints `No touched *.spec.ts files` and checks nothing. Then run
+  `bunx tsc --noEmit --pretty false -p <lib>/tsconfig.spec.json` and keep only `TS2xxx` errors in the touched specs
+  (its `TS6305`/`TS7006` lines are project-reference noise).
+  Its one-file recipe sets no `--jsx`, so an edited import of a `.tsx` module reports `TS6142` — a recipe artifact;
+  confirm with `bunx tsc --noEmit --pretty false -p <lib>/tsconfig.spec.json`. React specs for `.tsx` sources are
+  usually `*.spec.ts`: search both extensions before creating a new spec.
 
 ### Security (OWASP-aware)
 
@@ -198,6 +213,119 @@ For every modified or new prose block:
 
 When prose disagrees with code, treat it as **Should fix** at minimum (**Blocking** if on a public API surface).
 
+### Interaction & adversarial review (beyond the hunk)
+
+Hunk-local checks miss the defect class the Copilot reviewer finds most on this repo: how the change behaves
+**combined with code the diff does not touch**. On PR #604 it found three such bugs in a row, and a hunk-scoped `/qa` missed all three. Two were plugin-order bugs (Pivot/GroupingColumns/PinnedColumns registered after
+ColumnVirtualization). The third was a shrunken pivot misread as scroll feedback. Run this for every changed
+function, class, or field that takes part in a shared mechanism: plugin hooks, queries, events, shared helpers,
+or cached state.
+
+1. **Map the blast radius.** Grep every other implementer and consumer of each touched mechanism, and read their
+   bodies, not just their signatures. Example: `override <hook>\(|hookPriority|query\.type === '<q>'|'<q>'`. Include
+   the core side that feeds it. For plugins that means `grid.ts#processColumns`, `config-manager.ts#merge` and
+   `plugin-manager.ts` dispatch. The knowledge `FLOW:` entries and `data-flow-traces.md` name the path.
+2. **Combination matrix, both registration orders.** For each interacting plugin, ask what the change does when
+   the plugin runs before it and when it runs after. Plugin array order decides hook order unless `hookPriority`
+   overrides it. Check these hazards:
+   - replacement (Pivot swaps the whole column list);
+   - cloning (`{ ...col }` breaks identity);
+   - reordering (pinning), including hidden columns;
+   - utility columns rebuilt on every pass;
+   - feedback loops (core re-seeds `#baseColumns` from processed `_columns`);
+   - `hookPriority` changes: ties run in array order, so a new priority moves the plugin past EVERY
+     equal-priority plugin registered on the other side, not just the one targeted. Probe `[X, changed]` with a
+     utility-column plugin as X (#613 QA: Pivot `processColumns: -15` added empty expander/drag columns, #616).
+3. **Falsify every classifier.** Every condition the diff adds that sorts inputs into kinds is a hypothesis. Typical
+   forms are "fewer columns ⇒ scroll pass", "same fields ⇒ feedback", or a cache keyed on length or identity.
+   Construct a concrete input that satisfies the condition but means the other thing, and the reverse. Read the
+   defaults that shape that input (e.g. `showTotals`, `overscan`, `threshold`).
+   Time windows are classifiers too: "requested during `processRows`" also catches user callbacks fired inside
+   that step (`data-change` is emitted inside `_schedulerProcessRows`, and plugins broadcast events from their hooks,
+   e.g. GroupingRows `group-toggle`), so listener requests were absorbed and lost (#608 QA, PR #623). List every
+   event dispatched inside the window before trusting it, and prefer narrowing by API over narrowing by phase.
+   Exemptions are classifiers too. If disabling one with `mutation-check.ts` SURVIVES every suite, probe whether its
+   intended input can reach it at all before "scoping" it. In PR #639 round 12, a field-keyed pending-pin exemption
+   could only match a newer fresh replacement, which was the bug itself, so it was deleted.
+   A pending-frame dedupe (`if (this.#frame) return`) is a classifier too: it assumes the kept frame runs after every
+   later producer's update. A producer that updates synchronously queues the frame first, and a same-tick async
+   producer then queues its update after it. Cancel and re-request instead (#676 QA: `resetColumn` + `setColumnWidth`).
+4. **Staleness of stored state.** For each new or changed field that caches derived state, list every event that
+   must refresh it and confirm each path does. Events to check: config replaced (larger _and_ smaller), runtime
+   setters, hide/show, row data change, plugin detach, and a re-run in each render phase.
+   - **Flag flips.** When the diff makes a mode flag recompute more often (e.g. `isVirtualized` recounted every
+     pass), anything written under the ON branch (inline styles, cached offsets, skipped input like `scrollLeft`)
+     must be torn down or kept current on the OFF branch. Probe ON → OFF → ON (#603 QA: stale 1700px header
+     padding after hiding columns below the threshold). Value switches count too, not just on/off: a pin moved
+     `left → right` replays the cached OLD side until the next recompute (PR #617 round 2, #619). Make test helpers
+     report every state class, not the first match, or a cell in both states passes as one. When a fix has a
+     cache layer AND a self-correcting layer (e.g. a later re-measure), the end state hides the cache layer: assert
+     the intermediate state in the grid's public `render` event, which fires after `afterRender` hooks but before
+     their queued microtasks (PR #617 round 4).
+   - **Index spaces.** When a list's meaning widens (window → full list), grep every consumer that writes an
+     index into another list's space (`_focusCol = <order index>`, `data-col`, selection ranges). Follow aliases
+     to their call sites (#607: Pivot's `get gridColumns() { return this.grid.columns }` fed `renderRow`).
+   - **Pending state.** When a fix makes a call build on a queued/not-yet-applied value instead of the processed
+     one, the queued value must equal what processing will produce. Probe the same calls in ONE tick vs.
+     SEPARATE ticks: the end states must match (#618 QA: raw pending list → same-side pins lost call order).
+     Also interleave a runtime setter on the same object (`setColumnVisible`), and use an explicit column `order`:
+     a pending COPY drops in-place runtime writes, and a re-ordered source shifts `applyInitialOrder` (PR #628).
+5. **Prove, don't argue.** Any candidate from 2–4 that reading cannot rule out gets a throwaway probe:
+   - Write only the probe body: `it(...)` blocks that `console.log('PROBE …')` the measured values.
+   - Run `bun .github/skills/qa/scripts/probe.ts --from <existing integration spec> --body <file> --name <topic>`.
+     It copies the spec for its helpers, skips its suites, runs yours, prints the `PROBE` lines and deletes the file.
+     `grid.ready()` is the one-shot INITIAL-ready promise: after any later change (scroll, setter, API call) await
+     `waitUpgrade(grid)`, or the probe reads pre-flush state and reports zero work (release QA: 0 passes for 47 window moves).
+     The body shares the spec's module scope: never re-import a symbol the spec already imports (duplicate
+     binding → `Transform failed`, no tests run). happy-dom has no layout (`offsetWidth` = 0), so a probe can
+     prove sticky classes/side but not offset arithmetic (every pin reads `0px`); say so in **Evidence**. To
+     exercise real offsets, stub `offsetWidth` on the measured element
+     (`Object.defineProperty(el, 'offsetWidth', { value: 80, configurable: true })`). When the fix is about WHEN a
+     measure runs, derive the stub from the applied DOM state (e.g. the `--tbw-column-template` track), not the config
+     value the API writes synchronously; otherwise a measure taken too early still passes (#676 QA: SURVIVED). happy-dom also rejects `\"` and
+     `CSS.escape` output inside a quoted attribute selector; use hex escapes (`\22 `) — `dataFieldSelector`.
+   - Only measured defects become findings; put the numbers in **Evidence**.
+   - Always measure a **control** too: the same probe without the changed plugin or flag. A defect that reproduces
+     anyway is pre-existing: file it as a bug issue (delivery-workflow), unless the diff widens its reach, in which
+     case it is a finding. To control against the unchanged source, back up the file, write HEAD with
+     `cmd /c "git show HEAD:<path> > <path-with-backslashes>"` (byte-exact; `Set-Content -NoNewline` joins the
+     lines and breaks the module), run the probe, and restore the backup in a `finally`.
+   - Drive the state through an API that actually carries it before trusting a negative result. `ColumnState` has no
+     `pinned`, so `applyColumnState({ pinned })` is a silent no-op; use `PinnedColumnsPlugin.setPinPosition` (#613).
+   - If an API call seems to do nothing, check that the flush ran at all: spy on each hook separately
+     (`vi.spyOn(plugin, 'processRows')`, then the same for `orderColumns` and `processColumns`) and log the call
+     counts. A hook that throws aborts the flush, and the throw does not reach `window` `error` listeners. It shows
+     up only as an `Error:` line under the `PROBE` output.
+     (#616 QA: 0 calls exposed a `TBW001` throw in `mergeConfig`, filed as #626.)
+   - When a finding is fixed, prove the new test guards it with
+     `bun .github/skills/qa/scripts/mutation-check.ts --file <src> --spec <filter> --find <fixed> --replace <broken>`.
+     It must print `KILLED`. `--spec` takes space-separated patterns; runs bypass the Nx cache (a replayed
+     verdict for an identical mutant reported a false `SURVIVED` in PR #639), and a filter matching no file exits 2.
+     It runs in `--project grid` by default: pass `--project grid-vue` (etc.) for adapter specs, or every filter
+     "matches no test files".
+     A fix with several guards (e.g. "window moved" OR "width changed") needs one mutant
+     per guard, and each test must use an input that ONLY its guard catches. In the #598 release QA, the first
+     resize test survived because its scroll also moved the window.
+   - Hot paths (scroll, resize): count the work, not just the end state. Log `render` event phases per step
+     next to the state change that should cause them (#598 release QA: 100 COLUMNS passes for 17 window moves).
+6. **Re-review review-driven code first.** Code written to answer an earlier review comment is where the next
+   comment lands. Run step 3 on it before anything else.
+
+### Fresh-context pass (author bias)
+
+When `/qa` runs in the session that wrote the code, the reviewer shares the author's assumptions. A gap the author
+knowingly left looks "fine" even though an outside reviewer will probe it. So in `full` AI mode, after your own pass,
+launch **one** `code-review` subagent. Give it a fresh context containing:
+
+- the diff range (or file list);
+- the interaction points from step 1;
+- the classifiers from step 3;
+- an instruction to apply steps 2–4 adversarially and return only high-confidence findings with `path:line` and a
+  concrete triggering input.
+
+Verify each returned finding yourself (step 5) before it enters the report, and dedupe against your own findings.
+In `saving` mode, skip the subagent and list the step-1/step-3 inventory in the report so the user can decide.
+
 ## 4. Report format — must be agent-actionable
 
 Normalize findings so they are directly consumable by
@@ -260,7 +388,7 @@ Output **one finding per actionable defect**, in this exact shape:
 
 After printing the report, delegate execution to `qa-apply-findings`:
 
-1. **Hard precondition — call `manage_todo_list` first.** Per the workspace's delivery checklist, you MUST register a todo list covering: read knowledge → apply fixes → run tests → run lint → docs check → retrospective → commit suggestion. Do not call any edit tool before this list exists.
+1. **Hard precondition — call `manage_todo_list` (or any other `todo` equivalent) first.** Per the workspace's delivery checklist, you MUST register a todo list covering: read knowledge → apply fixes → run tests → run lint → docs check → retrospective → commit suggestion. Do not call any edit tool before this list exists.
 2. Convert findings into the normalized JSON shape expected by
    `.github/skills/qa-apply-findings/findings.schema.json`.
 3. Run `qa-apply-findings` to apply `blocking` first, then `should-fix` findings.

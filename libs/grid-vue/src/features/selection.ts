@@ -31,15 +31,15 @@
  * @packageDocumentation
  */
 
-import type { DataGridElement } from '@toolbox-web/grid';
 import {
   type CellRange,
   type SelectionChangeDetail,
   type SelectionPlugin,
   type SelectionResult,
 } from '@toolbox-web/grid/plugins/selection';
-import { inject, onBeforeUnmount, onMounted, ref, type Ref } from 'vue';
-import { GRID_ELEMENT_KEY } from '../lib/use-grid';
+import { ref, type Ref } from 'vue';
+import { useGridTarget, warnNoGrid, type GridTarget } from '../lib/use-grid';
+import { watchGrid } from '../lib/use-grid-is-ready';
 
 // Delegate to core feature registration
 import '@toolbox-web/grid/features/selection';
@@ -134,8 +134,8 @@ export interface SelectionMethods<TRow = unknown> {
 /**
  * Composable for programmatic selection control.
  *
- * Must be used within a component that contains a TbwGrid with the selection feature enabled.
- * Uses Vue's provide/inject, so it works reliably regardless of when the grid renders.
+ * Call it in the component that renders `<TbwGrid>` (with the selection feature
+ * enabled) or in any descendant of it.
  *
  * @example
  * ```vue
@@ -151,20 +151,25 @@ export interface SelectionMethods<TRow = unknown> {
  * }
  * </script>
  * ```
- * @param selector - Optional CSS selector to target a specific grid element via
- *   DOM query instead of using Vue's provide/inject. Use when the component
- *   contains multiple grids, e.g. `'tbw-grid.primary'` or `'#my-grid'`.
+ * @param target - The grid to act on: a CSS selector, the `<TbwGrid>` template
+ *   ref, the return value of `useGrid()`, or the grid element (or a ref or
+ *   getter of one). When omitted, resolves the grid the calling component
+ *   renders or is nested in.
  */
-export function useGridSelection<TRow = unknown>(selector?: string): SelectionMethods<TRow> {
-  const gridElement = selector ? ref(null) : inject(GRID_ELEMENT_KEY, ref(null));
-
-  const getGrid = (): DataGridElement<TRow> | null => {
-    if (selector) return document.querySelector(selector) as DataGridElement<TRow> | null;
-    return gridElement.value as DataGridElement<TRow> | null;
-  };
+export function useGridSelection<TRow = unknown>(target?: GridTarget): SelectionMethods<TRow> {
+  const getGrid = useGridTarget<TRow>(target);
 
   const getPlugin = (): SelectionPlugin | undefined => {
     return getGrid()?.getPluginByName('selection');
+  };
+
+  const warnMissing = (): void => {
+    if (!getGrid()) return warnNoGrid('selection', 'useGridSelection');
+    console.warn(
+      `[tbw-grid:selection] SelectionPlugin not found.\n\n` +
+        `  → Enable selection on the grid:\n` +
+        `    <TbwGrid selection="range" />`,
+    );
   };
 
   // ── Reactive state (parity with Angular's selection signals) ──────────
@@ -172,13 +177,11 @@ export function useGridSelection<TRow = unknown>(selector?: string): SelectionMe
   const selection = ref<SelectionResult | null>(null) as Ref<SelectionResult | null>;
   const selectedRowIndices = ref<number[]>([]) as Ref<number[]>;
   const selectedRows = ref<TRow[]>([]) as Ref<TRow[]>;
-  let unsubSelectionChange: (() => void) | undefined;
-  let disposed = false;
 
   // `mode` may be a single mode or an array (multi-mode selection).
   const sync = (mode?: SelectionChangeDetail['mode']): void => {
     const plugin = getPlugin();
-    if (!plugin || disposed) return;
+    if (!plugin) return;
     const resolvedMode = mode ?? ((plugin as any).config?.mode as SelectionChangeDetail['mode'] | undefined);
     const isRowMode = Array.isArray(resolvedMode) ? resolvedMode.includes('row') : resolvedMode === 'row';
     selection.value = plugin.getSelection();
@@ -186,27 +189,30 @@ export function useGridSelection<TRow = unknown>(selector?: string): SelectionMe
     selectedRows.value = plugin.getSelectedRows<TRow>();
   };
 
-  onMounted(() => {
-    const grid = getGrid();
+  watchGrid(getGrid, (grid) => {
+    isReady.value = false;
+    selection.value = null;
+    selectedRowIndices.value = [];
+    selectedRows.value = [];
     if (!grid) return;
 
-    unsubSelectionChange = grid.on?.('selection-change', (detail: unknown) => {
-      sync((detail as SelectionChangeDetail).mode);
+    let live = true;
+    const unsubSelectionChange = grid.on?.('selection-change', (detail: unknown) => {
+      if (live) sync((detail as SelectionChangeDetail).mode);
     });
 
     // `ready` is optional on the element type and genuinely absent until the
     // custom element upgrades, so unwrap through `Promise.resolve`.
     Promise.resolve(grid.ready?.()).then(() => {
-      if (disposed) return;
+      if (!live) return;
       isReady.value = true;
       sync();
     });
-  });
 
-  onBeforeUnmount(() => {
-    disposed = true;
-    unsubSelectionChange?.();
-    unsubSelectionChange = undefined;
+    return () => {
+      live = false;
+      unsubSelectionChange?.();
+    };
   });
 
   return {
@@ -216,14 +222,7 @@ export function useGridSelection<TRow = unknown>(selector?: string): SelectionMe
     selectedRows,
     selectAll: () => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:selection] SelectionPlugin not found.\n\n` +
-            `  → Enable selection on the grid:\n` +
-            `    <TbwGrid selection="range" />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.selectAll();
     },
 

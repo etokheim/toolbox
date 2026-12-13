@@ -28,6 +28,7 @@ function createGrid(rows: Row[], plugins: Record<string, unknown> = {}) {
   host.appendChild(viewport);
   const live = document.createElement('div');
   live.className = 'tbw-sr-only';
+  live.setAttribute('aria-live', 'polite');
   host.appendChild(live);
   document.body.appendChild(host);
 

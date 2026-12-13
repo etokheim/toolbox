@@ -24,6 +24,7 @@ import { parkCellLoadingOverlay } from '../../core/internal/loading';
 import { CONFIG_RULE_ERROR, ROW_NOT_FOUND, throwDiagnostic, warnDiagnostic } from '../../core/internal/diagnostics';
 import { captureEditTarget, resolveEditTarget } from '../../core/internal/row-identity';
 import { compileTemplate } from '../../core/internal/sanitize';
+import { indexOfColumn, isHeaderControlEvent } from '../../core/internal/utils';
 import { invalidateAccessorCache, readCellField, writeCellField } from '../../core/internal/value-accessor';
 import type {
   AfterCellRenderContext,
@@ -59,8 +60,8 @@ import {
   getEditorAncestor,
   hasRowChanged,
   isEnterOwnedByEditor,
-  isInsideOpenAriaOverlay,
   isEscapeForOpenOverlay,
+  isInsideOpenAriaOverlay,
   isSafePropertyKey,
   noopUpdateRow,
   shouldPreventEditClose,
@@ -210,6 +211,10 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
         description:
           'Emitted when row values are rolled back in place (revertRow/revertAll, row-edit cancel, grid-mode Escape) — not recorded as history',
       },
+      {
+        type: 'cell-edit-session-start',
+        description: 'Emitted when grid mode snapshots a focused cell for Escape — the start of its rollback boundary',
+      },
     ],
     queries: [
       {
@@ -233,6 +238,10 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
         type: 'getRowSubstitutes',
         description:
           'Returns a Map<rowId, row> of the in-progress row-mode edit row (or undefined when none), so structural plugins (Hierarchy) keep the edited object when rows are replaced with new objects at any nesting level',
+      },
+      {
+        type: 'sortSource',
+        description: 'Returns source rows with the in-progress row-mode edit substituted for sorting.',
       },
     ],
   };
@@ -298,13 +307,13 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
    *  #exitRowEdit when no row ID is available (prevents stale-index access). */
   #activeEditRowRef: T | undefined;
 
-  /** Currently active edit column index, or -1 if not editing */
-  #activeEditCol = -1;
+  /** Field of the single-cell edit (`beginCellEdit`), or null; `activeEditCol` resolves its rendered index. */
+  #activeEditField: string | null = null;
 
   /** Snapshots of row data before editing started */
   #rowEditSnapshots = new Map<number, T>();
 
-  /** Set of cells currently in edit mode: "rowIndex:colIndex" */
+  /** Cells currently in edit mode: "rowIndex:field" (field, not rendered index — #640) */
   #editingCells = new Set<string>();
 
   /**
@@ -351,6 +360,13 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   #gridModeEditLocked = false;
 
   /**
+   * Grid mode: true for the task in which `#onTabKey` left a boundary Tab to the browser (#882).
+   * The host precedes its descendants in tab order, so that Tab can land on one of our editors;
+   * `focusin` must accept it rather than bounce focus back to the host (which looped forever).
+   */
+  #gridModeTabYielded = false;
+
+  /**
    * When true, only a single cell is being edited (triggered by F2 or `beginCellEdit`).
    * Tab and Arrow keys commit and close the editor instead of navigating to adjacent cells.
    */
@@ -360,7 +376,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
    * In grid mode, snapshot of the focused cell's value when the editor first
    * receives focus. Used to revert on Escape (cell-level cancel).
    */
-  #gridModeCellSnapshot: { rowIndex: number; colIndex: number; field: string; value: unknown } | null = null;
+  #gridModeCellSnapshot: { rowIndex: number; field: string; value: unknown } | null = null;
 
   // --- Dirty Tracking State (delegated to DirtyTrackingManager) ---
 
@@ -653,43 +669,69 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
    * Only registered when `editing.mode === 'grid'`.
    */
   #attachGridModeListeners(signal: AbortSignal, internalGrid: GridHost<T>): void {
+    // Every listener below is bound on the host, so a nested <tbw-grid>
+    // (master-detail panel, cell renderer) bubbles its focus/key/mouse events
+    // through here too. Its host has tabindex=0 and so matches
+    // FOCUSABLE_EDITOR_SELECTOR: unguarded, focusing the child in navigation
+    // mode blurs it straight back to us (#585).
+
     // Track focus/blur on inputs to maintain navigation vs edit mode state
     this.gridElement.addEventListener(
       'focusin',
       (e: FocusEvent) => {
+        if (!this.isOwnTarget(e)) return;
         const target = e.target as HTMLElement;
         // Ignore focus on the grid element itself — it has tabindex=0 so it
         // matches FOCUSABLE_EDITOR_SELECTOR, but blurring + re-focusing it
         // would cause infinite recursion.
         if (target === this.gridElement) return;
-        if (target.matches(FOCUSABLE_EDITOR_SELECTOR)) {
-          // If edit is locked (navigation mode), blur the input immediately
+        const cell = this.#gridModeEditorCell(target);
+        if (cell) {
+          // If edit is locked (navigation mode), blur the input immediately — unless the browser
+          // moved focus here for a boundary Tab we yielded: that is the user tabbing on (#882).
           if (this.#gridModeEditLocked) {
-            target.blur();
-            this.gridElement.focus();
-            return;
+            if (!this.#gridModeTabYielded) {
+              target.blur();
+              this.gridElement.focus();
+              return;
+            }
+            this.#gridModeEditLocked = false;
           }
 
           // Snapshot cell value on initial focus or when moving to a different cell.
-          // This allows Escape to revert the cell to its pre-edit value.
-          const focusRow = internalGrid._focusRow;
-          const focusCol = internalGrid._focusCol;
+          // This allows Escape to revert the cell to its pre-edit value. Identity is row + FIELD:
+          // a column window move re-indexes a retained editor (#640), so an index match can name
+          // another column.
+          const focusRow = Number(cell.dataset.row);
+          const focusCol = Number(cell.dataset.col);
+          const column = internalGrid._visibleColumns?.[focusCol];
           const snap = this.#gridModeCellSnapshot;
-          if (!snap || snap.rowIndex !== focusRow || snap.colIndex !== focusCol) {
-            const column = internalGrid._visibleColumns?.[focusCol];
+          if (column?.field && (!snap || snap.rowIndex !== focusRow || snap.field !== column.field)) {
             const rowData = internalGrid._rows?.[focusRow];
-            if (column?.field && rowData) {
+            if (rowData) {
               const field = column.field as string;
               this.#gridModeCellSnapshot = {
                 rowIndex: focusRow,
-                colIndex: focusCol,
                 field,
                 value: readCellField(rowData, field),
               };
+              // Escape reverts to this snapshot: tell history where the rollback boundary starts.
+              this.emitPluginEvent('cell-edit-session-start', {
+                rowId: this.#safeGetRowId(rowData as T),
+                rowIndex: focusRow,
+                row: rowData,
+                field,
+              });
             }
           }
 
           this.#gridModeInputFocused = true;
+        } else {
+          // Focus can reach non-editor chrome (e.g. the Visibility search) via an
+          // external overlay whose focusout never bubbles here, so drop the edit
+          // state now — otherwise Escape there would revert the previous cell.
+          this.#gridModeInputFocused = false;
+          this.#gridModeCellSnapshot = null;
         }
       },
       { signal },
@@ -698,8 +740,10 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     this.gridElement.addEventListener(
       'focusout',
       (e: FocusEvent) => {
-        const target = e.target as HTMLElement | null;
+        if (!this.isOwnTarget(e)) return;
         const related = e.relatedTarget as HTMLElement | null;
+        // Focus moving INTO a nested grid leaves our editor, even though the
+        // child's host/editors match FOCUSABLE_EDITOR_SELECTOR (#585).
         // Intra-editor focus moves MUST NOT flip the flag — the editor
         // is still logically focused. Cases observed in the wild:
         //   - Native <select> opening: SELECT → child OPTION
@@ -713,19 +757,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
         // FOCUSABLE_EDITOR_SELECTOR, but focus moving to the grid host
         // means we ARE leaving the editor — the explicit Escape/Enter
         // paths handle that by setting the flag to false themselves.
-        if (target && related) {
-          if (target.contains(related)) return;
-          const relatedEditor = getEditorAncestor(related);
-          if (relatedEditor && relatedEditor !== this.gridElement && this.gridElement.contains(relatedEditor)) {
-            return;
-          }
-        }
-        // Only clear if focus went outside grid (and external containers) or to a non-input element
-        if (
-          !related ||
-          (!this.gridElement.contains(related) && !this.grid.containsFocus?.(related)) ||
-          !related.matches(FOCUSABLE_EDITOR_SELECTOR)
-        ) {
+        if (!this.#gridModeEditorCell(related)) {
           this.#gridModeInputFocused = false;
           // Clear cell snapshot when leaving edit mode normally (not via Escape)
           this.#gridModeCellSnapshot = null;
@@ -739,7 +771,8 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     this.gridElement.addEventListener(
       'keydown',
       (e: KeyboardEvent) => {
-        if (e.key === 'Escape' && this.#gridModeInputFocused) {
+        if (!this.isOwnTarget(e)) return;
+        if (e.key === 'Escape' && this.#gridModeInputFocused && this.#gridModeEditorCell(e.target)) {
           // Check onBeforeEditClose to let overlays close first.
           if (shouldPreventEditClose(this.config, e)) {
             // Overlay is open — schedule deferred nav-mode transition
@@ -763,13 +796,46 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     this.gridElement.addEventListener(
       'mousedown',
       (e: MouseEvent) => {
+        if (!this.isOwnTarget(e)) return;
         const target = e.target as HTMLElement;
-        if (target.matches(FOCUSABLE_EDITOR_SELECTOR)) {
+        if (this.#gridModeEditorCell(target)) {
           this.#gridModeEditLocked = false; // User clicked input - allow edit
         }
       },
       { signal },
     );
+  }
+
+  /**
+   * The editing cell whose editor owns `target`, or `null` when `target` is not
+   * part of one of OUR editors. Owned: inside the cell's `.tbw-editor-host`
+   * (through shadow roots), inside a popup the cell's editor ARIA-owns
+   * (`aria-expanded` + `aria-controls`, in or outside the grid), or — outside the
+   * grid only — inside a registered external focus container.
+   */
+  #gridModeEditorCell(target: EventTarget | null): HTMLElement | null {
+    // A nested grid (e.g. a read-only grid inside a custom editor) is never our
+    // editor, even though walking up from it reaches our `.tbw-editor-host` (#585).
+    if (!(target instanceof Node) || !this.isOwnTarget(target)) return null;
+    let element = target instanceof Element ? target : null;
+    while (element) {
+      const host = element.closest('.tbw-editor-host');
+      const cell = host?.closest<HTMLElement>('.cell.editing[data-row][data-col]');
+      if (cell && this.isOwnTarget(cell)) return cell;
+      const root = element.getRootNode();
+      element = root instanceof ShadowRoot ? root.host : null;
+    }
+    const snapshot = this.#gridModeCellSnapshot;
+    if (!snapshot) return null;
+    const row = this.#internalGrid.findRenderedRowElement?.(snapshot.rowIndex);
+    const cell = row?.querySelector<HTMLElement>(
+      `:scope > .cell.editing[data-col="${indexOfColumn(this.#internalGrid._visibleColumns, snapshot.field)}"]`,
+    );
+    if (!cell) return null;
+    if (isInsideOpenAriaOverlay(target, cell)) return cell;
+    // `containsFocus` also matches in-grid chrome (e.g. the Visibility search), so it
+    // only vouches for targets outside the grid.
+    return !this.gridElement.contains(target) && this.grid.containsFocus?.(target) ? cell : null;
   }
 
   /** @internal */
@@ -781,13 +847,14 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     this.#activeEditRow = -1;
     this.#activeEditRowId = undefined;
     this.#activeEditRowRef = undefined;
-    this.#activeEditCol = -1;
+    this.#activeEditField = null;
     this.#rowEditSnapshots.clear();
     this.#dirty.clear();
     this.#editingCells.clear();
     this.#editorValueCallbacks.clear();
     this.#gridModeInputFocused = false;
     this.#gridModeEditLocked = false;
+    this.#gridModeTabYielded = false;
     this.#gridModeCellSnapshot = null;
     this.#singleCellEdit = false;
     this.#seededFromAttr = new WeakSet<HTMLElement>();
@@ -830,6 +897,19 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
         return undefined;
       }
       return new Map<string, unknown>([[this.#activeEditRowId, this.#activeEditRowRef]]);
+    }
+    if (query.type === 'sortSource') {
+      if (this.#activeEditRow === -1 || this.#isGridMode || !this.#activeEditRowId || !this.#activeEditRowRef) {
+        return undefined;
+      }
+      const id = this.#activeEditRowId;
+      const edited = this.#activeEditRowRef;
+      const source = this.sourceRows;
+      const index = source.findIndex((row) => this.#safeGetRowId(row) === id);
+      if (index === -1 || source[index] === edited) return undefined;
+      const result = source.slice();
+      result[index] = edited;
+      return result;
     }
     return undefined;
   }
@@ -1075,6 +1155,9 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   /** Tab/Shift+Tab while editing: move to the next/previous editable cell. */
   #onTabKey(event: KeyboardEvent): boolean {
     if (this.#activeEditRow === -1 && !this.#isGridMode) return false;
+    // A header control owns its Tab (native traversal), and while focus is parked outside a column
+    // window (#633) the key cannot come from a cell either — never reveal-and-render under them.
+    if (isHeaderControlEvent(event) || this.#internalGrid._focusCol < 0) return false;
 
     if (this.#singleCellEdit && this.config.tabToEdit) {
       if (
@@ -1093,7 +1176,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
       const next = nextEditCell(
         this.#internalGrid,
         this.#activeEditRow,
-        this.#activeEditCol,
+        this.activeEditCol,
         !event.shiftKey,
         (column, row) => this.#isCellEditable(column, row),
       );
@@ -1107,15 +1190,24 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
       return true;
     }
 
-    event.preventDefault();
-
     // In single-cell edit mode (F2), commit and close instead of navigating
     if (this.#singleCellEdit) {
+      event.preventDefault();
       this.#exitRowEdit(this.#activeEditRow, false);
       return true;
     }
 
-    this.#handleTabNavigation(!event.shiftKey);
+    if (this.#handleTabNavigation(!event.shiftKey)) {
+      event.preventDefault();
+      return true;
+    }
+    // At a boundary, claim the key without cancelling it: core navigation must not step onto a
+    // read-only cell (in row mode, the edit just closed), and the browser moves focus on.
+    if (this.#isGridMode) {
+      // The browser moves focus after this keydown, within the same task.
+      this.#gridModeTabYielded = true;
+      setTimeout(() => (this.#gridModeTabYielded = false));
+    }
     return true;
   }
 
@@ -1560,15 +1652,20 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     }
 
     // In 'grid' mode, editors are injected via afterCellRender hook during render
-    if (this.#isGridMode) return;
+    if (this.#isGridMode) {
+      this.#pruneGridModeEditState();
+      return;
+    }
 
     if (this.#editingCells.size === 0) return;
 
-    // Re-inject editors for any editing cells that are visible
+    // Re-inject editors for any editing cells that are visible ("rowIndex:field" keys)
     for (const cellKey of this.#editingCells) {
-      const [rowStr, colStr] = cellKey.split(':');
-      const rowIndex = parseInt(rowStr, 10);
-      const colIndex = parseInt(colStr, 10);
+      const sep = cellKey.indexOf(':');
+      const rowIndex = parseInt(cellKey.slice(0, sep), 10);
+      const field = cellKey.slice(sep + 1);
+      const colIndex = internalGrid._visibleColumns.findIndex((c) => c.field === field);
+      if (colIndex < 0) continue;
 
       const cellEl = this.#getCell(rowIndex, colIndex);
       if (!cellEl || cellEl.classList.contains('editing')) continue;
@@ -1580,6 +1677,30 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
         this.#injectEditor(rowData, rowIndex, column, colIndex, cellEl, true);
       }
     }
+  }
+
+  /**
+   * Grid mode: drop the `"rowIndex:field"` editing state (value-change callbacks and `#editingCells`
+   * entries) of editors no longer rendered — rows or columns virtualized away — so retention
+   * follows the rendered window instead of every cell ever shown. Row mode keeps its keys: they
+   * drive re-injection of the edit row (#640).
+   */
+  #pruneGridModeEditState(): void {
+    const callbacks = this.#editorValueCallbacks;
+    const cells = this.#editingCells;
+    if (callbacks.size === 0 && cells.size === 0) return;
+    const grid = this.#internalGrid;
+    const virt = grid._virtualization;
+    const start = virt?.enabled ? (virt.start ?? 0) : 0;
+    const end = virt?.enabled ? (virt.end ?? grid._rows.length) : grid._rows.length;
+    const fields = new Set(grid._visibleColumns.map((c) => c.field));
+    const rendered = (key: string): boolean => {
+      const sep = key.indexOf(':');
+      const row = Number(key.slice(0, sep));
+      return row >= start && row < end && fields.has(key.slice(sep + 1));
+    };
+    for (const key of callbacks.keys()) if (!rendered(key)) callbacks.delete(key);
+    for (const key of cells) if (!rendered(key)) cells.delete(key);
   }
 
   /**
@@ -1606,8 +1727,22 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
       cellElement.removeAttribute('aria-readonly');
     }
 
-    // Only inject editors in grid mode
-    if (!this.#isGridMode) return;
+    // Row mode: a bulk-edited row gains cells when a column window moves (#640) — give them editors.
+    // Matched by row identity: `#activeEditRow` lags after an insert/remove above it (#572).
+    if (!this.#isGridMode) {
+      if (editable && row === this.#activeEditRowRef && !this.#singleCellEdit) {
+        this.#injectEditor(
+          row as T,
+          rowIndex,
+          column as ColumnConfig<T>,
+          colIndex,
+          cellElement,
+          true,
+          context.rowElement,
+        );
+      }
+      return;
+    }
 
     // Skip non-editable cells
     if (!editable) return;
@@ -1705,10 +1840,13 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   }
 
   /**
-   * Get the currently active edit column index, or -1 if not editing.
+   * Get the currently active edit column index (into the rendered columns), or -1 if not editing.
+   * Resolved from the edited field on every read: with column virtualization the index moves with
+   * the window, and is -1 while the column is scrolled out of view (#640).
    */
   get activeEditCol(): number {
-    return this.#activeEditCol;
+    const field = this.#activeEditField;
+    return field === null ? -1 : this.#internalGrid._visibleColumns.findIndex((c) => c.field === field);
   }
 
   /**
@@ -1720,9 +1858,11 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
 
   /**
    * Check if a specific cell is currently being edited.
+   * @param colIndex - Index into the rendered columns (`data-col`).
    */
   isCellEditing(rowIndex: number, colIndex: number): boolean {
-    return this.#editingCells.has(`${rowIndex}:${colIndex}`);
+    const field = this.#internalGrid._visibleColumns[colIndex]?.field;
+    return field !== undefined && this.#editingCells.has(`${rowIndex}:${field}`);
   }
 
   /**
@@ -1755,7 +1895,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   isDirty(rowId: string): boolean {
     if (!this.config.dirtyTracking) return false;
     if (this.#dirty.newRowIds.has(rowId)) return true;
-    const row = this.grid.getRow(rowId) as T | undefined;
+    const row = this.#internalGrid._getSourceRowEntry(rowId)?.row as T | undefined;
     if (!row) return false;
     return this.#dirty.isRowDirty(rowId, row);
   }
@@ -1860,11 +2000,13 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
    */
   revertRow(rowId: string): void {
     if (!this.config.dirtyTracking) return;
-    const row = this.grid.getRow(rowId) as T | undefined;
+    const row = this.#internalGrid._getSourceRowEntry(rowId)?.row as T | undefined;
     if (!row) return;
+    this.#internalGrid.__sortEpoch = undefined;
     if (this.#dirty.revertRow(rowId, row)) {
       this.#emitDirtyChange(rowId, row, 'reverted');
-      this.emitPluginEvent('cell-edit-reverted', { rowId });
+      const rowIndex = this.#internalGrid._getRowEntry(rowId)?.index;
+      this.emitPluginEvent('cell-edit-reverted', { rowId, rowIndex, row, scope: 'row' });
       this.requestRender();
     }
   }
@@ -1875,8 +2017,23 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   revertAll(): void {
     if (!this.config.dirtyTracking) return;
     const internalGrid = this.#internalGrid;
-    this.#dirty.revertAll((rowId) => internalGrid._getRowEntry(rowId)?.row as T | undefined);
-    this.emitPluginEvent('cell-edit-reverted', {});
+    internalGrid.__sortEpoch = undefined;
+    // A dirty row the current filter hides must still be reverted. Index the source
+    // rows once (on the first miss) — a per-row `_getSourceRowEntry` scan is O(n²).
+    let sourceById: Map<string, T> | undefined;
+    this.#dirty.revertAll((rowId) => {
+      const visible = internalGrid._getRowEntry(rowId)?.row as T | undefined;
+      if (visible) return visible;
+      if (!sourceById) {
+        sourceById = new Map();
+        for (const row of this.sourceRows as T[]) {
+          const id = this.#safeGetRowId(row);
+          if (id != null) sourceById.set(id, row); // same id rule as captureBaselines ('' is valid)
+        }
+      }
+      return sourceById.get(rowId);
+    });
+    this.emitPluginEvent('cell-edit-reverted', { scope: 'all' });
     this.requestRender();
   }
 
@@ -1981,6 +2138,10 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     const grid = this.#internalGrid;
     let row: T | undefined = grid._rows[rowIndex];
     let colIndex = grid._visibleColumns.findIndex((column) => column.field === field);
+    // Outside a column window (#640): scroll it in (and focus it — its editor takes focus anyway).
+    if (colIndex === -1 && grid._columns?.some((c) => c.field === field && !c.hidden)) {
+      colIndex = this.#focusColumn(field);
+    }
     const canEnter = () => {
       const column = grid._visibleColumns[colIndex];
       return row && column && this.#isCellEditable(column, row) && (!transition || isEntryCell(column, row));
@@ -1988,7 +2149,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     if (!canEnter()) return false;
     if (transition) {
       if (this.#isGridMode || this.config.editOn === false || event?.defaultPrevented) return false;
-      if (this.#activeEditRow === rowIndex && this.#activeEditCol === colIndex && this.#singleCellEdit) return true;
+      if (this.#activeEditRow === rowIndex && this.activeEditCol === colIndex && this.#singleCellEdit) return true;
       if (this.#activeEditRow !== -1 && event && shouldPreventEditClose(this.config, event)) return false;
       const rowId = this.#safeGetRowId(row);
       if (this.#activeEditRow !== -1) this.#exitRowEdit(this.#activeEditRow, false, false);
@@ -2160,8 +2321,9 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
    * bookkeeping. Called both from the explicit-revert path and from the
    * `row-commit` cancellation path in `#exitRowEdit`.
    */
-  #revertRowFromSnapshot(rowId: string | undefined, current: T, snapshot: T | undefined): void {
+  #revertRowFromSnapshot(rowId: string | undefined, current: T, snapshot: T | undefined, rowIndex?: number): void {
     if (!snapshot) return;
+    this.#internalGrid.__sortEpoch = undefined;
     Object.keys(snapshot as object).forEach((k) => {
       (current as Record<string, unknown>)[k] = (snapshot as Record<string, unknown>)[k];
     });
@@ -2170,7 +2332,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
       this.#dirty.committedDirtyRowIds.delete(rowId);
       this.clearRowInvalid(rowId);
     }
-    this.emitPluginEvent('cell-edit-reverted', { rowId });
+    this.emitPluginEvent('cell-edit-reverted', { rowId, rowIndex, row: current, scope: 'session' });
   }
 
   /**
@@ -2229,7 +2391,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   #migrateEditRowIndex(oldIndex: number, newIndex: number): void {
     this.#activeEditRow = newIndex;
 
-    // Migrate #editingCells keys ("rowIndex:colIndex")
+    // Migrate #editingCells keys ("rowIndex:field")
     const migratedCells = new Set<string>();
     const prefix = `${oldIndex}:`;
     for (const cellKey of this.#editingCells) {
@@ -2283,7 +2445,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
       this.#startRowEdit(rowIndex, rowData);
     }
 
-    this.#activeEditCol = colIndex;
+    this.#activeEditField = column.field;
     this.#injectEditor(rowData, rowIndex, column, colIndex, cellEl, false);
   }
 
@@ -2301,8 +2463,15 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     const internalGrid = this.#internalGrid;
     const rowData = internalGrid._rows?.[snapshot.rowIndex];
     if (rowData) {
+      internalGrid.__sortEpoch = undefined;
       writeCellField(rowData, snapshot.field, snapshot.value);
-      this.emitPluginEvent('cell-edit-reverted', { rowId: this.#safeGetRowId(rowData as T) });
+      this.emitPluginEvent('cell-edit-reverted', {
+        rowId: this.#safeGetRowId(rowData as T),
+        rowIndex: snapshot.rowIndex,
+        row: rowData,
+        field: snapshot.field,
+        scope: 'grid-cell',
+      });
     }
 
     // Push the reverted value to the editor's input element so that the
@@ -2314,10 +2483,11 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     const cb = this.#editorValueCallbacks.get(callbackKey);
     if (cb) cb(snapshot.value);
 
-    // Notify framework adapters to revert FormControls
+    // Notify framework adapters to revert FormControls. colIndex is resolved now: a column window
+    // move since the snapshot re-indexes the rendered columns (#640).
     this.emit<CellCancelDetail>('cell-cancel', {
       rowIndex: snapshot.rowIndex,
-      colIndex: snapshot.colIndex,
+      colIndex: internalGrid._visibleColumns.findIndex((c) => c.field === snapshot.field),
       field: snapshot.field,
       previousValue: snapshot.value,
     });
@@ -2382,53 +2552,103 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
   /**
    * Handle Tab/Shift+Tab navigation while editing.
    * Moves to next/previous editable cell, staying in edit mode.
-   * Wraps to next/previous row when reaching row boundaries.
+   * Wraps to the nearest row with an editable cell when reaching row boundaries.
+   * Returns `false` at a boundary (nothing editable left in that direction); row mode then
+   * commits and closes the row edit so the key can move focus on.
    */
-  #handleTabNavigation(forward: boolean): void {
+  #handleTabNavigation(forward: boolean): boolean {
     const internalGrid = this.#internalGrid;
     const rows = internalGrid._rows;
+    // In grid mode, use focusRow since there's no active edit row
     const currentRow = this.#isGridMode ? internalGrid._focusRow : this.#activeEditRow;
-    const editableColumns = (row: number) =>
-      internalGrid._visibleColumns
-        .map((column, i) => (rows[row] && this.#isCellEditable(column, rows[row]) ? i : -1))
-        .filter((i) => i >= 0);
-    const focusEditor = (row: number) => {
-      const cell = this.#getCell(row, internalGrid._focusCol);
-      if (cell?.classList.contains('editing')) {
-        cell.querySelector<HTMLElement>(FOCUSABLE_EDITOR_SELECTOR)?.focus({ preventScroll: true });
-      }
-    };
-    const editableCols = editableColumns(currentRow);
-    if (editableCols.length === 0) return;
+    const currentRowData = rows[currentRow] as T;
 
-    const currentIdx = editableCols.indexOf(internalGrid._focusCol);
+    // Editable columns of the CURRENT row, over every visible column: column virtualization renders
+    // only a window, and Tab must continue past its edge (#640). Columns, not fields: a shared
+    // field must not trap Tab on its first column.
+    const editableCols = this.#editableColumns(currentRowData);
+    if (editableCols.length === 0) {
+      if (!this.#isGridMode && currentRow >= 0) this.#exitRowEdit(currentRow, false);
+      return false;
+    }
+
+    const focused = internalGrid._visibleColumns[internalGrid._focusCol];
+    const currentIdx = focused ? indexOfColumn(editableCols, focused) : -1;
     const nextIdx = currentIdx + (forward ? 1 : -1);
 
     // Can move within same row?
     if (nextIdx >= 0 && nextIdx < editableCols.length) {
-      internalGrid._focusCol = editableCols[nextIdx];
-      focusEditor(currentRow);
-      ensureCellVisible(internalGrid, { forceHorizontalScroll: true });
-      return;
-    }
-
-    // Can move to adjacent row?
-    const nextRow = currentRow + (forward ? 1 : -1);
-    if (nextRow >= 0 && nextRow < rows.length) {
-      const nextEditableCols = editableColumns(nextRow);
-      if (nextEditableCols.length === 0) return; // Next row has no editable cells
-
-      if (!this.#isGridMode) this.#exitRowEdit(currentRow, false);
-      internalGrid._focusRow = nextRow;
-      internalGrid._focusCol = forward ? nextEditableCols[0] : nextEditableCols[nextEditableCols.length - 1];
-      if (!this.#isGridMode) this.beginBulkEdit(nextRow);
-      ensureCellVisible(internalGrid, { forceHorizontalScroll: true });
-      if (this.#isGridMode) {
-        this.requestAfterRender();
-        setTimeout(() => focusEditor(nextRow), 0);
+      const colIndex = this.#focusColumn(editableCols[nextIdx]);
+      const cellEl = colIndex >= 0 ? this.#getCell(currentRow, colIndex) : null;
+      if (cellEl?.classList.contains('editing')) {
+        const editor = cellEl.querySelector(FOCUSABLE_EDITOR_SELECTOR) as HTMLElement | null;
+        editor?.focus({ preventScroll: true });
       }
+      ensureCellVisible(internalGrid, { forceHorizontalScroll: true });
+      return true;
     }
-    // else: at boundary - stay put
+
+    // Nearest row in the Tab direction with an editable cell — rows without one are skipped.
+    const step = forward ? 1 : -1;
+    let nextRow = currentRow + step;
+    let nextEditableCols: ColumnConfig<T>[] = [];
+    for (; nextRow >= 0 && nextRow < rows.length; nextRow += step) {
+      nextEditableCols = this.#editableColumns(rows[nextRow] as T);
+      if (nextEditableCols.length > 0) break;
+    }
+    if (nextEditableCols.length > 0) {
+      const target = forward ? nextEditableCols[0] : nextEditableCols[nextEditableCols.length - 1];
+
+      // In grid mode, just move focus (all rows are always editable)
+      if (this.#isGridMode) {
+        internalGrid._focusRow = nextRow;
+        this.#focusColumn(target);
+        ensureCellVisible(internalGrid, { forceHorizontalScroll: true });
+        // Focus the editor in the new cell after render
+        this.requestAfterRender();
+        setTimeout(() => {
+          const cellEl = this.#getCell(nextRow, internalGrid._focusCol);
+          if (cellEl?.classList.contains('editing')) {
+            const editor = cellEl.querySelector(FOCUSABLE_EDITOR_SELECTOR) as HTMLElement | null;
+            editor?.focus({ preventScroll: true });
+          }
+        }, 0);
+      } else {
+        // In row mode, commit current row and enter next row
+        this.#exitRowEdit(currentRow, false);
+        internalGrid._focusRow = nextRow;
+        this.#focusColumn(target);
+        this.beginBulkEdit(nextRow);
+        ensureCellVisible(internalGrid, { forceHorizontalScroll: true });
+      }
+      return true;
+    }
+    // At a boundary, allow the browser to move focus out of the grid.
+    if (!this.#isGridMode) this.#exitRowEdit(currentRow, false);
+    return false;
+  }
+
+  /** Visible columns (all of them, not just a column window) editable for `rowData`. */
+  #editableColumns(rowData: T | undefined): ColumnConfig<T>[] {
+    if (!rowData) return [];
+    const internalGrid = this.#internalGrid;
+    const columns = (internalGrid._columns ?? internalGrid._visibleColumns) as ColumnConfig<T>[];
+    return columns.filter((c) => !c.hidden && this.#isCellEditable(c, rowData));
+  }
+
+  /**
+   * Focus `column` (object, or field), scrolling it into a column window first (#640). Returns its
+   * rendered index, or -1 when it could not be rendered.
+   */
+  #focusColumn(column: string | ColumnConfig<T>): number {
+    const internalGrid = this.#internalGrid;
+    if (internalGrid._focusColumn) internalGrid._focusColumn(column);
+    else {
+      const index = indexOfColumn(internalGrid._visibleColumns, column);
+      if (index >= 0) internalGrid._focusCol = index;
+    }
+    const focused = internalGrid._visibleColumns[internalGrid._focusCol];
+    return focused && indexOfColumn([focused], column) === 0 ? internalGrid._focusCol : -1;
   }
 
   /**
@@ -2502,7 +2722,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
 
     // Revert if requested
     if (revert && current) {
-      this.#revertRowFromSnapshot(rowId, current, snapshot);
+      this.#revertRowFromSnapshot(rowId, current, snapshot, rowIndex);
     } else if (!revert && current) {
       this.#finalizeRowCommit(rowIndex, rowId, current, snapshot);
     }
@@ -2615,7 +2835,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
 
     // If consumer called preventDefault(), revert the row
     if (cancelled) {
-      if (snapshot) this.#revertRowFromSnapshot(rowId, current, snapshot);
+      if (snapshot) this.#revertRowFromSnapshot(rowId, current, snapshot, rowIndex);
       return;
     }
 
@@ -2647,7 +2867,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     this.#activeEditRow = -1;
     this.#activeEditRowId = undefined;
     this.#activeEditRowRef = undefined;
-    this.#activeEditCol = -1;
+    this.#activeEditField = null;
     this.#singleCellEdit = false;
     this.#syncGridEditState();
 
@@ -2773,7 +2993,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
     const commitKey = `${rowId ?? rowIndex}\u0000${field}`;
     if (this.#committingCells.has(commitKey)) return;
 
-    let cancelled = false;
+    let cancelled: boolean;
     this.#committingCells.add(commitKey);
     try {
       cancelled = this.emitCancelable<CellCommitDetail<T>>('cell-commit', {
@@ -2838,6 +3058,7 @@ export class EditingPlugin<T = unknown> extends BaseGridPlugin<EditingConfig> {
       // own key, but OTHER columns' `valueAccessor`s may derive from it while
       // being cached under their own `column.field`. Per-field invalidation would
       // refresh only this column and leave those dependent columns stale.
+      internalGrid.__sortEpoch = undefined;
       writeCellField(rowData, field, newValue);
       const committedValue = readCellField(rowData, field);
       if (context) context.newValue = committedValue;

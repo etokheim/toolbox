@@ -166,6 +166,60 @@ describe('Loading State', () => {
       expect(loader).toBeTruthy();
       expect(loader?.textContent).toBe('Please wait');
     });
+
+    it('releases adapter content on hide and re-renders the overlay on the next show (#826)', async () => {
+      const renderer = vi.fn(() => document.createElement('div'));
+      grid.gridConfig = { ...grid.gridConfig, loadingRenderer: renderer };
+      await grid.ready();
+      const unmount = vi.fn();
+      grid.__frameworkAdapter = { unmount };
+
+      grid.loading = true;
+      const first = grid.querySelector('.tbw-loading-overlay');
+      grid.loading = false;
+
+      expect(unmount).toHaveBeenCalledWith(first);
+      // Adapters drop the portals of detached containers, so a re-shown cached overlay would be empty.
+      grid.loading = true;
+      expect(grid.querySelector('.tbw-loading-overlay')).not.toBe(first);
+      expect(renderer).toHaveBeenCalledTimes(2);
+    });
+
+    it('uses a loadingRenderer whose gridConfig is set in the same tick as loading (#949)', async () => {
+      const unmount = vi.fn();
+      grid.__frameworkAdapter = { unmount };
+      grid.gridConfig = {
+        ...grid.gridConfig,
+        loadingRenderer: () => {
+          const el = document.createElement('div');
+          el.className = 'custom-loader';
+          return el;
+        },
+      };
+      grid.loading = true;
+      const stale = grid.querySelector('.tbw-loading-overlay');
+      await nextRender(grid);
+      await nextFrame();
+
+      expect(grid.querySelector('.custom-loader')).toBeTruthy();
+      expect(grid.querySelector('.tbw-spinner')).toBeNull();
+      expect(grid.querySelectorAll('.tbw-loading-overlay')).toHaveLength(1);
+      expect(unmount).toHaveBeenCalledWith(stale);
+    });
+
+    it('keeps the overlay across re-renders while the loadingRenderer is unchanged (#949)', async () => {
+      const renderer = vi.fn(() => document.createElement('div'));
+      grid.gridConfig = { ...grid.gridConfig, loadingRenderer: renderer };
+      await grid.ready();
+
+      grid.loading = true;
+      const overlay = grid.querySelector('.tbw-loading-overlay');
+      grid.rows = grid.rows.map((row) => ({ ...row }));
+      await nextRender(grid);
+
+      expect(grid.querySelector('.tbw-loading-overlay')).toBe(overlay);
+      expect(renderer).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('Row-level loading', () => {

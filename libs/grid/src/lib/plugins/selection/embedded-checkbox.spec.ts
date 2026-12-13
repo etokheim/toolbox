@@ -86,10 +86,10 @@ describe('embedded Selection checkbox lifecycle', () => {
     const { plugin, entries } = await setup();
     const entry = entries[0];
     const rejected = vi.fn();
-    expect(() => plugin.bindRowCheckbox(entry.renderContext, entry.host, rejected)).toThrow('TBW065');
+    expect(() => plugin.bindRowCheckbox(entry.renderContext, entry.host, rejected)).toThrow('TBW066');
     const host = document.createElement('span');
     entry.renderContext.cellEl!.append(host);
-    expect(() => Reflect.apply(plugin.bindRowCheckbox, plugin, [entry.renderContext, host, null])).toThrow('TBW065');
+    expect(() => Reflect.apply(plugin.bindRowCheckbox, plugin, [entry.renderContext, host, null])).toThrow('TBW066');
     expect(host.inert).not.toBe(true);
     const successor = vi.fn();
     const binding = plugin.bindRowCheckbox(entry.renderContext, host, successor);
@@ -331,9 +331,9 @@ describe('embedded Selection checkbox lifecycle', () => {
         document.createElement('span'),
         vi.fn(),
       ),
-    ).toThrow('TBW065');
+    ).toThrow('TBW066');
     expect(() => outer.plugin.bindRowCheckbox(outer.entries[0].renderContext, inner.entries[0].host, vi.fn())).toThrow(
-      'TBW065',
+      'TBW066',
     );
     latest(inner.entries[0]).setChecked(true);
     expect(inner.plugin.getSelectedRowIndices()).toEqual([0]);
@@ -519,7 +519,7 @@ describe('embedded Selection checkbox lifecycle', () => {
     });
     await Promise.resolve();
     expect(bad).toHaveBeenCalledTimes(1);
-    expect(warning.mock.calls.some(([message]) => String(message).includes('TBW065'))).toBe(true);
+    expect(warning.mock.calls.some(([message]) => String(message).includes('TBW066'))).toBe(true);
     expect(good.filter((value) => value === null)).toHaveLength(1);
     expect(plugin.getSelectedRowIndices()).toEqual([]);
     expect(good.some((value) => value?.rowId === 'c')).toBe(true);
@@ -548,10 +548,10 @@ describe('embedded Selection checkbox lifecycle', () => {
     const second = await setup();
     expect(() =>
       first.plugin.bindRowCheckbox(second.entries[0].renderContext, document.createElement('span'), vi.fn()),
-    ).toThrow('TBW065');
+    ).toThrow('TBW066');
     expect(() =>
       first.plugin.bindRowCheckbox(first.entries[0].renderContext, first.entries[0].renderContext.cellEl!, vi.fn()),
-    ).toThrow('TBW065');
+    ).toThrow('TBW066');
     const callback = vi.fn();
     expect(() =>
       first.plugin.bindRowCheckbox(first.entries[0].renderContext, document.createElement('span'), callback),
@@ -572,7 +572,7 @@ describe('embedded Selection checkbox lifecycle', () => {
     await Promise.resolve();
     expect(entries.every((entry) => entry.contexts.at(-1) === null)).toBe(true);
     expect(() => plugin.bindRowCheckbox(entries[0].renderContext, document.createElement('span'), vi.fn())).toThrow(
-      'TBW065',
+      'TBW066',
     );
   });
 

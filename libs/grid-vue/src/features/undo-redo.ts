@@ -32,11 +32,10 @@
  * @packageDocumentation
  */
 
-import type { DataGridElement } from '@toolbox-web/grid';
 import { type UndoRedoAction, type UndoRedoPlugin } from '@toolbox-web/grid/plugins/undo-redo';
-import { inject, onBeforeUnmount, onMounted, ref, type Ref } from 'vue';
-import { GRID_ELEMENT_KEY } from '../lib/use-grid';
-import { useGridIsReady } from '../lib/use-grid-is-ready';
+import { ref, type Ref } from 'vue';
+import { useGridTarget, warnNoGrid, type GridTarget } from '../lib/use-grid';
+import { useGridIsReady, watchGrid } from '../lib/use-grid-is-ready';
 
 // Delegate to core feature registration
 import '@toolbox-web/grid/features/undo-redo';
@@ -120,7 +119,8 @@ export interface UndoRedoMethods {
 /**
  * Composable for programmatic undo/redo control.
  *
- * Must be used within a component that contains a TbwGrid with undoRedo and editing enabled.
+ * Call it in the component that renders `<TbwGrid>` (with undoRedo and editing
+ * enabled) or in any descendant of it.
  *
  * @example
  * ```vue
@@ -138,18 +138,25 @@ export interface UndoRedoMethods {
  *   </div>
  * </template>
  * ```
- * @param selector - Optional CSS selector to target a specific grid element via
- *   DOM query instead of using Vue's provide/inject. Use when the component
- *   contains multiple grids, e.g. `'tbw-grid.primary'` or `'#my-grid'`.
+ * @param target - The grid to act on: a CSS selector, the `<TbwGrid>` template
+ *   ref, the return value of `useGrid()`, or the grid element (or a ref or
+ *   getter of one). When omitted, resolves the grid the calling component
+ *   renders or is nested in.
  */
-export function useGridUndoRedo(selector?: string): UndoRedoMethods {
-  const gridElement = selector ? ref(null) : inject(GRID_ELEMENT_KEY, ref(null));
-
-  const getGrid = (): DataGridElement | null =>
-    (selector ? document.querySelector(selector) : gridElement.value) as DataGridElement | null;
+export function useGridUndoRedo(target?: GridTarget): UndoRedoMethods {
+  const getGrid = useGridTarget(target);
 
   const getPlugin = (): UndoRedoPlugin | undefined => {
     return getGrid()?.getPluginByName('undoRedo');
+  };
+
+  const warnMissing = (): void => {
+    if (!getGrid()) return warnNoGrid('undoRedo', 'useGridUndoRedo');
+    console.warn(
+      `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
+        `  → Enable undo/redo on the grid:\n` +
+        `    <TbwGrid editing="dblclick" undoRedo />`,
+    );
   };
 
   const isReady = useGridIsReady(getGrid);
@@ -157,20 +164,11 @@ export function useGridUndoRedo(selector?: string): UndoRedoMethods {
   // Re-evaluate `canUndo()` / `canRedo()` in templates whenever the undo/redo
   // history changes, so they behave like the Angular adapter's signals.
   const historyVersion = ref(0);
-  let unsubHistory: (() => void) | undefined;
 
-  onMounted(() => {
-    const grid = getGrid();
+  watchGrid(getGrid, (grid) => {
+    historyVersion.value++;
     if (!grid?.on) return;
-
-    const bump = () => historyVersion.value++;
-    const unsubs = [grid.on('history-change', bump)];
-    unsubHistory = () => unsubs.forEach((fn) => fn());
-  });
-
-  onBeforeUnmount(() => {
-    unsubHistory?.();
-    unsubHistory = undefined;
+    return grid.on('history-change', () => historyVersion.value++);
   });
 
   return {
@@ -178,11 +176,7 @@ export function useGridUndoRedo(selector?: string): UndoRedoMethods {
     undo: () => {
       const plugin = getPlugin();
       if (!plugin) {
-        console.warn(
-          `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
-            `  → Enable undo/redo on the grid:\n` +
-            `    <TbwGrid editing="dblclick" undoRedo />`,
-        );
+        warnMissing();
         return null;
       }
       return plugin.undo();
@@ -191,11 +185,7 @@ export function useGridUndoRedo(selector?: string): UndoRedoMethods {
     redo: () => {
       const plugin = getPlugin();
       if (!plugin) {
-        console.warn(
-          `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
-            `  → Enable undo/redo on the grid:\n` +
-            `    <TbwGrid editing="dblclick" undoRedo />`,
-        );
+        warnMissing();
         return null;
       }
       return plugin.redo();
@@ -214,14 +204,7 @@ export function useGridUndoRedo(selector?: string): UndoRedoMethods {
 
     clearHistory: () => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
-            `  → Enable undo/redo on the grid:\n` +
-            `    <TbwGrid editing="dblclick" undoRedo />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.clearHistory();
     },
 
@@ -231,40 +214,19 @@ export function useGridUndoRedo(selector?: string): UndoRedoMethods {
 
     recordEdit: (rowIndex: number, field: string, oldValue: unknown, newValue: unknown, rowId?: string) => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
-            `  → Enable undo/redo on the grid:\n` +
-            `    <TbwGrid editing="dblclick" undoRedo />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.recordEdit(rowIndex, field, oldValue, newValue, rowId);
     },
 
     beginTransaction: () => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
-            `  → Enable undo/redo on the grid:\n` +
-            `    <TbwGrid editing="dblclick" undoRedo />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.beginTransaction();
     },
 
     endTransaction: () => {
       const plugin = getPlugin();
-      if (!plugin) {
-        console.warn(
-          `[tbw-grid:undoRedo] UndoRedoPlugin not found.\n\n` +
-            `  → Enable undo/redo on the grid:\n` +
-            `    <TbwGrid editing="dblclick" undoRedo />`,
-        );
-        return;
-      }
+      if (!plugin) return warnMissing();
       plugin.endTransaction();
     },
   };

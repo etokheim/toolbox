@@ -1,7 +1,7 @@
 // Centralized template expression evaluation & sanitization utilities.
 // Responsible for safely interpolating {{ }} expressions while blocking
 // access to dangerous globals / reflective capabilities.
-import type { CompiledViewFunction, EvalContext } from '../types';
+import type { CompiledViewFunction, EvalContext, IconValue } from '../types';
 
 // #region Constants
 const EXPR_RE = /{{\s*([^}]+)\s*}}/g;
@@ -56,6 +56,12 @@ const DANGEROUS_ATTR_PATTERN = /^on\w+$/i;
  * Attributes that can contain URLs which might be javascript: or data: URIs.
  */
 const URL_ATTRS = new Set('href|src|action|formaction|data|srcdoc|xlink:href|poster|srcset'.split('|'));
+
+/** SVG SMIL elements can mutate URL and event attributes on another element. */
+const SMIL_TAGS = new Set(['animate', 'set', 'animatetransform', 'animatemotion']);
+
+/** Attributes on SMIL elements that can carry URL values. */
+const SMIL_URL_ATTRS = new Set(['values', 'to', 'from', 'by']);
 
 /**
  * Protocol patterns that are dangerous in URLs. Tested against the value AFTER
@@ -156,6 +162,16 @@ export function setSanitizedHTML(el: Element, html: string): void {
   el.replaceChildren(sanitizeToFragment(html));
 }
 
+/**
+ * Render a JS icon override into `el`: strings are sanitized markup, elements are
+ * cloned (an icon element is shared config, so it is never moved). Other values
+ * leave `el` untouched.
+ */
+export function setIconContent(el: Element, icon: IconValue): void {
+  if (typeof icon === 'string') setSanitizedHTML(el, icon);
+  else if (icon instanceof HTMLElement) el.replaceChildren(icon.cloneNode(true));
+}
+
 /** Form controls an editor is made of; {@link scrubEditorMarkup} keeps these. */
 const EDITOR_CONTROL_TAGS = new Set(['input', 'button', 'textarea', 'select']);
 
@@ -194,6 +210,25 @@ function sanitizeNode(root: DocumentFragment | Element, keepTags?: ReadonlySet<s
     if (DANGEROUS_TAGS.has(tagName) && !keepTags?.has(tagName)) {
       toRemove.push(el);
       continue;
+    }
+
+    // SVG SMIL elements can set href or event attributes on a parent/child
+    // link at runtime, even when the original SVG markup contains no URL.
+    if (SMIL_TAGS.has(tagName)) {
+      const attributeName = el.getAttribute('attributeName')?.trim().toLowerCase();
+      if (attributeName === 'href' || attributeName === 'xlink:href' || attributeName?.startsWith('on')) {
+        toRemove.push(el);
+        continue;
+      }
+
+      const hasDangerousUrlValue = Array.from(el.attributes).some((attr) => {
+        if (!SMIL_URL_ATTRS.has(attr.name.toLowerCase())) return false;
+        return attr.value.split(';').some((value) => DANGEROUS_URL_PROTOCOL.test(normalizeUrlForSchemeCheck(value)));
+      });
+      if (hasDangerousUrlValue) {
+        toRemove.push(el);
+        continue;
+      }
     }
 
     // SVG elements need special handling - they can contain script-like behavior

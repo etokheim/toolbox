@@ -34,8 +34,7 @@ function createGridMock(rows: any[] = [], columns: any[] = []) {
     gridConfig: {},
     effectiveConfig: {},
     getPlugin: () => undefined,
-    getPluginState: vi.fn(() => null),
-    query: () => [],
+    query: vi.fn((_type: string, _context?: unknown): unknown[] => []),
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
     dispatchEvent: vi.fn(() => true),
@@ -368,7 +367,7 @@ describe('ExportPlugin', () => {
     it('should export only selected rows when onlySelected is true and rows are selected', () => {
       const plugin = new ExportPlugin({ onlySelected: true });
       const grid = createGridMock(sampleRows, sampleColumns);
-      grid.getPluginState = vi.fn(() => ({ selected: new Set([0, 2]) }));
+      grid.query.mockImplementation((type) => (type === 'getSelectedRowIndices' ? [[0, 2]] : []));
       plugin.attach(grid as any);
 
       plugin.exportCsv();
@@ -380,7 +379,7 @@ describe('ExportPlugin', () => {
     it('should export all rows when onlySelected is true but no rows are selected', () => {
       const plugin = new ExportPlugin({ onlySelected: true });
       const grid = createGridMock(sampleRows, sampleColumns);
-      grid.getPluginState = vi.fn(() => ({ selected: new Set() }));
+      grid.query.mockImplementation((type) => (type === 'getSelectedRowIndices' ? [[]] : []));
       plugin.attach(grid as any);
 
       plugin.exportCsv();
@@ -392,7 +391,6 @@ describe('ExportPlugin', () => {
     it('should export all rows when onlySelected is true but selection plugin is not loaded', () => {
       const plugin = new ExportPlugin({ onlySelected: true });
       const grid = createGridMock(sampleRows, sampleColumns);
-      grid.getPluginState = vi.fn(() => null);
       plugin.attach(grid as any);
 
       plugin.exportCsv();
@@ -485,6 +483,65 @@ describe('ExportPlugin', () => {
   });
 
   describe('data accessors (export, formatCsv, formatExcel, getResolvedColumns)', () => {
+    it('export() excludes synthetic grouping and loading rows', () => {
+      const columns = [
+        { field: 'id', header: 'Id' },
+        { field: 'dept', header: 'Dept' },
+      ];
+      const rows = [
+        { id: 1, dept: 'A' },
+        {
+          __isGroupRow: true,
+          __groupKey: 'A',
+          __groupExpanded: false,
+          __groupRows: [{ id: 2, dept: 'A' }],
+        },
+        { __loading: true, __groupKey: 'B' },
+      ];
+      const plugin = new ExportPlugin();
+      const grid = createGridMock(rows, columns);
+      plugin.attach(grid as any);
+
+      expect(plugin.export()).toEqual([
+        { id: 1, dept: 'A' },
+        { id: 2, dept: 'A' },
+      ]);
+    });
+
+    it('export() preserves repeated row references', () => {
+      const row = { id: 1, dept: 'A' };
+      const plugin = new ExportPlugin();
+      const grid = createGridMock([row, row], [
+        { field: 'id', header: 'Id' },
+        { field: 'dept', header: 'Dept' },
+      ]);
+      plugin.attach(grid as any);
+
+      expect(plugin.export()).toEqual([
+        { id: 1, dept: 'A' },
+        { id: 1, dept: 'A' },
+      ]);
+    });
+
+    it('rowIndices excludes synthetic group headers instead of expanding their members', () => {
+      const rows = [
+        { id: 1, dept: 'A' },
+        { __isGroupRow: true, __groupKey: 'B', __groupExpanded: false, __groupRows: [{ id: 2, dept: 'B' }] },
+        { id: 3, dept: 'C' },
+      ];
+      const plugin = new ExportPlugin();
+      const grid = createGridMock(rows, [
+        { field: 'id', header: 'Id' },
+        { field: 'dept', header: 'Dept' },
+      ]);
+      plugin.attach(grid as any);
+
+      expect(plugin.export({ rowIndices: [0, 1, 2] })).toEqual([
+        { id: 1, dept: 'A' },
+        { id: 3, dept: 'C' },
+      ]);
+    });
+
     const formattedColumns = [
       { field: 'name', header: 'Name' },
       {
@@ -594,6 +651,57 @@ describe('ExportPlugin', () => {
       // $95000.00 contains no special chars → unquoted
       expect(body).toContain('Alice,$95000.00,');
       expect(body).toContain('Bob,$75000.00,');
+    });
+
+    it('exportCsv({ mode: "formatted" }) does not formula-escape formatted numbers, but escapes everything else (#866)', async () => {
+      const { downloadCsv } = await import('./csv');
+      const plugin = new ExportPlugin({ fileName: 'snap' });
+      const longRejectedLabel = '-1' + ' '.repeat(32000) + '!';
+      const columns = [
+        { field: 'name', header: '=Name' },
+        { field: 'n', header: 'N', type: 'number' as const, format: (v: unknown) => (v as number).toFixed(2) },
+        { field: 'tags', header: 'Tags', format: (v: unknown) => (v as string[]).join(' ') },
+        { field: 'm', header: 'M', type: 'number' as const },
+        { field: 'id', header: 'Id', type: 'number' as const, format: (_v: unknown, row: any) => row.label },
+      ];
+      const grid = createGridMock(
+        [
+          { name: 'ann', n: -5, tags: ['a'], m: 1, id: 1, label: '-$1,234.50' },
+          { name: '=1+1', n: 3, tags: ['=cmd'], m: 2, id: 2, label: '-cmd|calc' },
+          { name: 'x', n: 0, tags: [], m: 3, id: 3, label: '=1+1' },
+          { name: 'y', n: 0, tags: [], m: 4, id: 4, label: '-SUM(1)' },
+          { name: 'z', n: 0, tags: [], m: 5, id: 5, label: '-A1' },
+          { name: 'w', n: 0, tags: [], m: 6, id: 6, label: '-$A$1' },
+          { name: 'v', n: 0, tags: [], m: 7, id: 7, label: '- A1' },
+          { name: 'u', n: 0, tags: [], m: 8, id: 8, label: '-5 kr' },
+          { name: 't', n: 0, tags: [], m: 9, id: 9, label: '-1.5e-7' },
+          { name: 's', n: -1e21, tags: [], m: 10, id: 10, label: '-1e+21' },
+          { name: 'r', n: 0, tags: [], m: 11, id: 11, label: longRejectedLabel },
+        ],
+        columns,
+      );
+      plugin.attach(grid as any);
+
+      plugin.exportCsv({
+        mode: 'formatted',
+        processCell: (v, field, row) => (field === 'm' && (row as { m: number }).m === 2 ? '@evil' : v),
+      });
+
+      const csv = (downloadCsv as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as string;
+      const lines = csv.replace(/^\uFEFF/, '').split('\n');
+      expect(lines[0]).toBe("'=Name,N,Tags,M,Id");
+      expect(lines[1]).toBe('ann,-5.00,a,1,"-$1,234.50"');
+      // A number column's formatter can return arbitrary row data — only number-looking text is exempt.
+      expect(lines[2]).toBe("'=1+1,3.00,'=cmd,'@evil,'-cmd|calc");
+      expect(lines[3]).toBe("x,0.00,,3,'=1+1");
+      expect(lines[4]).toBe("y,0.00,,4,'-SUM(1)");
+      expect(lines[5]).toBe("z,0.00,,5,'-A1");
+      expect(lines[6]).toBe("w,0.00,,6,'-$A$1");
+      expect(lines[7]).toBe("v,0.00,,7,'- A1");
+      expect(lines[8]).toBe('u,0.00,,8,-5 kr');
+      expect(lines[9]).toBe('t,0.00,,9,-1.5e-7');
+      expect(lines[10]).toBe('s,-1e+21,,10,-1e+21');
+      expect(lines[11]).toContain("'" + longRejectedLabel);
     });
 
     it('formatCsv() and exportCsv() produce the same output for the same data + params', async () => {

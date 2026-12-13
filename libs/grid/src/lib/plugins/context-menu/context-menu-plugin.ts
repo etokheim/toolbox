@@ -5,13 +5,17 @@
  * Supports custom menu items, submenus, icons, shortcuts, and dynamic item generation.
  */
 
+import { CONTEXT_MENU_SLOT_OVERFLOW } from '../../core/internal/diagnostics';
+import { isDevelopment } from '../../core/internal/utils';
 import type { PluginManifest } from '../../core/plugin/base-plugin';
 import { BaseGridPlugin } from '../../core/plugin/base-plugin';
 import contextMenuStyles from './context-menu.css?inline';
 import {
   buildMenuItems,
+  closeInnermostFlyout,
   collapseSeparators,
   createMenuElement,
+  disposeMenu,
   focusFirstMenuItem,
   positionMenu,
   setupMenuKeyboard,
@@ -35,29 +39,20 @@ let globalHandlerRefCount = 0;
  */
 const activeInstances = new Set<ContextMenuPlugin>();
 
-/** Default menu items when none are configured */
-const defaultItems: ContextMenuItem[] = [
-  {
-    id: 'copy',
-    name: 'Copy',
-    shortcut: 'Ctrl+C',
-    action: (params) => {
-      // Use the query system instead of direct plugin access for proper decoupling
-      const grid = (params as ContextMenuParams & { grid?: { query?: (type: string) => unknown[] } }).grid;
-      grid?.query?.('clipboard:copy');
-    },
-  },
-  { separator: true, id: 'sep1', name: '' },
-  {
-    id: 'export-csv',
-    name: 'Export CSV',
-    action: (params) => {
-      // Use the query system instead of direct plugin access for proper decoupling
-      const grid = (params as ContextMenuParams & { grid?: { query?: (type: string) => unknown[] } }).grid;
-      grid?.query?.('export:csv');
-    },
-  },
-];
+/** Remove every context menu in the document, running open flyouts' cleanups first. */
+function disposeAllMenuElements(): void {
+  document.querySelectorAll<HTMLElement>('.tbw-context-menu').forEach(disposeMenu);
+}
+
+/**
+ * Whether an event originated inside an open context menu (or one of its flyouts).
+ * For clicks this MUST be evaluated in the capture phase: a `subPanel` control that
+ * calls `ctx.back()` removes its target before the click bubbles to the document.
+ */
+function isInsideMenu(e: Event): boolean {
+  const target = e.target;
+  return target instanceof Element && target.closest('.tbw-context-menu') !== null;
+}
 
 /**
  * Context Menu Plugin for tbw-grid
@@ -84,7 +79,9 @@ const defaultItems: ContextMenuItem[] = [
  * | `disabled` | `boolean \| (params) => boolean` | Disable condition |
  * | `visible` | `boolean \| (params) => boolean` | Visibility condition |
  * | `items` | `MenuItem[]` | Submenu items |
+ * | `subPanel` | `(container, ctx) => cleanup?` | Rich flyout content instead of a submenu list |
  * | `separator` | `boolean` | Create a divider line |
+ * | `label` | `string` | With `separator: true`, renders a group header (divider with inline label) |
  *
  * ## Menu Context (params)
  *
@@ -104,6 +101,8 @@ const defaultItems: ContextMenuItem[] = [
  * | `--tbw-context-menu-bg` | `var(--tbw-color-panel-bg)` | Menu background |
  * | `--tbw-context-menu-fg` | `var(--tbw-color-fg)` | Menu text color |
  * | `--tbw-context-menu-hover` | `var(--tbw-color-row-hover)` | Item hover background |
+ * | `--tbw-context-menu-group-header-fg` | `var(--tbw-context-menu-muted)` | Group header label color |
+ * | `--tbw-context-menu-group-header-size` | `var(--tbw-font-size-xs)` | Group header label size |
  *
  * @example Basic Context Menu
  * ```ts
@@ -132,6 +131,13 @@ const defaultItems: ContextMenuItem[] = [
  *   ],
  * })
  * ```
+ *
+ * ## Plugin contributions
+ *
+ * Other plugins add items through the `getContextMenuItems` query. Each plugin gets
+ * **one** top-level slot per menu and nests further actions in that item's
+ * `subMenu`/`subPanel`; a plugin returning more logs a development warning (`TBW026`).
+ * Set `pluginItemLayout: 'flat'` to list every plugin action inline instead.
  *
  * ## Touch input and the long-press priority order
  *
@@ -185,8 +191,31 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
   /** @internal */
   protected override get defaultConfig(): Partial<ContextMenuConfig> {
     return {
-      items: defaultItems,
+      items: this.createDefaultItems(),
     };
+  }
+
+  private createDefaultItems(): ContextMenuItem[] {
+    return [
+      {
+        id: 'copy',
+        name: 'Copy',
+        shortcut: 'Ctrl+C',
+        hidden: () => !this.grid?.getPluginByName('clipboard'),
+        action: () => {
+          this.grid?.query('clipboard:copy', undefined);
+        },
+      },
+      { separator: true, id: 'sep1', name: '' },
+      {
+        id: 'export-csv',
+        name: 'Export CSV',
+        hidden: () => !this.grid?.getPluginByName('export'),
+        action: () => {
+          this.grid?.query('export:csv', undefined);
+        },
+      },
+    ];
   }
 
   // #region Internal State
@@ -196,6 +225,8 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
   private menuElement: HTMLElement | null = null;
   /** Host element the `contextmenu` listener is currently bound to (guards against double-binding). */
   private boundHost: HTMLElement | null = null;
+  /** Item-id sets already reported by {@link reportSlotOverflow} (one warning per offender). */
+  private reportedOverflows = new Set<string>();
   // #endregion
 
   // #region Lifecycle
@@ -210,11 +241,7 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
 
   /** @internal */
   override detach(): void {
-    if (this.menuElement) {
-      this.menuElement.remove();
-      this.menuElement = null;
-    }
-    this.isOpen = false;
+    this.hideMenu();
     this.params = null;
     this.boundHost = null;
     activeInstances.delete(this);
@@ -261,6 +288,7 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
     '--tbw-font-size-xs',
     '--tbw-font-size-2xs',
     '--tbw-spacing-xs',
+    '--tbw-spacing-sm',
     '--tbw-icon-size',
     '--tbw-menu-min-width',
     '--tbw-menu-item-padding',
@@ -282,8 +310,29 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
     '--tbw-context-menu-icon-size',
     '--tbw-context-menu-shortcut-size',
     '--tbw-context-menu-arrow-size',
-    // Icon variables for context menu icons rendered outside tbw-grid
+    '--tbw-context-menu-group-header-fg',
+    '--tbw-context-menu-group-header-size',
+    // Icon variables for context menu icons rendered outside tbw-grid. The submenu
+    // arrow falls back to the expand icon (#938).
     '--tbw-icon-submenu-arrow',
+    '--tbw-icon-submenu-arrow-mask',
+    '--tbw-icon-expand',
+    '--tbw-icon-expand-mask',
+    // Filtering's menu slots render its `filter` icon (#934)
+    '--tbw-icon-filter',
+    '--tbw-icon-filter-mask',
+    // Plugin icons in contributed menu items (#938): Filtering's clear items,
+    // PinnedColumns' pin items, Visibility's hide item
+    '--tbw-icon-close',
+    '--tbw-icon-close-mask',
+    '--tbw-icon-pin',
+    '--tbw-icon-pin-mask',
+    '--tbw-icon-pin-left',
+    '--tbw-icon-pin-left-mask',
+    '--tbw-icon-pin-right',
+    '--tbw-icon-pin-right-mask',
+    '--tbw-icon-hide-column',
+    '--tbw-icon-hide-column-mask',
   ];
 
   /**
@@ -345,23 +394,42 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
         for (const instance of activeInstances) {
           if (instance.isMenuOpen()) instance.hideMenu();
         }
-        document.querySelectorAll('.tbw-context-menu').forEach((menu) => menu.remove());
+        disposeAllMenuElements();
       };
 
-      // Close menu on click outside
-      document.addEventListener('click', closeAllMenus, { signal });
+      // Close menu on click outside. Clicks inside the menu belong to it — a disabled
+      // item, a flyout parent, or interactive `subPanel` content must not close it.
+      // Decided while capturing: before any handler can detach the target, and before
+      // a handler that calls `stopPropagation()` (e.g. a header filter button) can
+      // hide the click from the document (#972).
+      document.addEventListener(
+        'click',
+        (e: MouseEvent) => {
+          if (!isInsideMenu(e)) closeAllMenus();
+        },
+        { capture: true, signal },
+      );
 
-      // Close on escape
+      // Close on escape — the innermost open flyout first (e.g. one opened by hover
+      // while focus stayed outside the menu), then every menu. Skipped when a handler
+      // already consumed the key.
       document.addEventListener(
         'keydown',
         (e: KeyboardEvent) => {
-          if (e.key === 'Escape') closeAllMenus();
+          if (e.key !== 'Escape' || e.defaultPrevented) return;
+          if (!closeInnermostFlyout(document)) closeAllMenus();
         },
         { signal },
       );
 
-      // Close on scroll (any scrollable ancestor)
-      document.addEventListener('scroll', closeAllMenus, { capture: true, signal });
+      // Close on scroll (any scrollable ancestor) — but not when scrolling a list inside the menu.
+      document.addEventListener(
+        'scroll',
+        (e: Event) => {
+          if (!isInsideMenu(e)) closeAllMenus();
+        },
+        { capture: true, signal },
+      );
     }
   }
 
@@ -387,6 +455,14 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
   /**
    * Query all plugins for context menu items via the query system.
    * Each plugin that handles `getContextMenuItems` can return an array of HeaderContextMenuItem.
+   *
+   * Each plugin owns ONE top-level slot: further actions belong in the item's
+   * `subMenu`/`subPanel`. A response with more is still rendered (dropping
+   * actions would be worse than clutter) but reported once in development.
+   * Plugin items render as one block ordered by `order` — no per-band separators,
+   * which would put a divider between almost every single-slot item. With
+   * `pluginItemLayout: 'flat'` the `subMenu`s are expanded inline instead and the
+   * tens-band dividers return.
    */
   private collectPluginItems(params: ContextMenuParams): HeaderContextMenuItem[] {
     if (!this.grid) return [];
@@ -396,48 +472,66 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
 
     for (const response of responses) {
       if (Array.isArray(response)) {
+        if (isDevelopment()) this.reportSlotOverflow(response);
         items.push(...response);
       }
     }
 
     // Sort by order (default 100), then stable by insertion order
     items.sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+    if (this.config.pluginItemLayout !== 'flat') return items;
+    return this.insertGroupSeparators(this.flattenPluginItems(items));
+  }
 
-    // Insert separators between different order groups
-    return this.insertGroupSeparators(items);
+  /**
+   * Expand every list flyout in place: a `subMenu` item is replaced by its children,
+   * which take over its `order` (and so its band) and inherit its `disabled` state —
+   * switching layout must never enable an action. `subPanel` items stay as flyouts.
+   */
+  private flattenPluginItems(items: HeaderContextMenuItem[]): HeaderContextMenuItem[] {
+    return items.flatMap((item) =>
+      item.subMenu?.length && !item.subPanel
+        ? this.flattenPluginItems(
+            item.subMenu.map((child) => ({
+              ...child,
+              order: item.order,
+              disabled: !!(child.disabled || item.disabled),
+            })),
+          )
+        : [item],
+    );
   }
 
   /**
    * Insert separators between groups of items with different order ranges.
-   * Groups are defined by the tens digit (10-19, 20-29, etc.).
+   * Groups are defined by the tens digit (10-19, 20-29, etc.). Flat layout only.
    */
   private insertGroupSeparators(items: HeaderContextMenuItem[]): HeaderContextMenuItem[] {
-    if (items.length <= 1) return items;
-
     const result: HeaderContextMenuItem[] = [];
     let lastGroup = -1;
-
     for (const item of items) {
-      if (item.separator) {
-        result.push(item);
-        continue;
-      }
       const group = Math.floor((item.order ?? 100) / 10);
-      if (lastGroup >= 0 && group !== lastGroup) {
-        result.push({
-          id: `__sep-${lastGroup}-${group}`,
-          label: '',
-          separator: true,
-          action: () => {
-            /* noop */
-          },
-        });
+      if (!item.separator && lastGroup >= 0 && group !== lastGroup) {
+        result.push({ id: `__sep-${lastGroup}-${group}`, label: '', separator: true, action: () => undefined });
       }
-      lastGroup = group;
+      if (!item.separator) lastGroup = group;
       result.push(item);
     }
-
     return result;
+  }
+
+  /** Warn (once per distinct item set) when one plugin's response holds more than one top-level item. */
+  private reportSlotOverflow(response: HeaderContextMenuItem[]): void {
+    const ids = response.filter((item) => item && !item.separator).map((item) => item.id);
+    if (ids.length < 2) return;
+    const key = ids.join('|');
+    if (this.reportedOverflows.has(key)) return;
+    this.reportedOverflows.add(key);
+    this.warn(
+      CONTEXT_MENU_SLOT_OVERFLOW,
+      `A plugin contributed ${ids.length} top-level context-menu items (${ids.join(', ')}). ` +
+        `Each plugin gets one slot per menu — nest the extra actions in that item's \`subMenu\` (or \`subPanel\`).`,
+    );
   }
 
   /**
@@ -453,6 +547,9 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
       action: () => item.action(),
       separator: item.separator,
       cssClass: item.cssClass,
+      title: item.title,
+      subMenu: item.subMenu?.length ? this.convertPluginItems(item.subMenu) : undefined,
+      subPanel: item.subPanel,
     }));
   }
   // #endregion
@@ -476,7 +573,7 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
     const pluginItems = this.collectPluginItems(params);
 
     // Build configured items
-    let items = buildMenuItems(this.config.items ?? defaultItems, params);
+    let items = buildMenuItems(this.config.items ?? this.createDefaultItems(), params);
 
     // Merge plugin items with configured items
     if (pluginItems.length > 0) {
@@ -494,8 +591,11 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
     if (!items.length) return;
 
     // Close any open context menu (including from other grids)
-    document.querySelectorAll('.tbw-context-menu').forEach((m) => m.remove());
-    this.menuElement = null;
+    for (const instance of activeInstances) {
+      if (instance !== this && instance.isMenuOpen()) instance.hideMenu();
+    }
+    this.hideMenu();
+    disposeAllMenuElements();
 
     this.menuElement = createMenuElement(
       items,
@@ -506,7 +606,9 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
         }
         this.hideMenu();
       },
-      this.grid?.gridConfig?.icons?.submenuArrow,
+      // The submenu arrow defaults to the expand icon (#938), mirroring the CSS fallback.
+      this.grid?.gridConfig?.icons?.submenuArrow ?? this.grid?.gridConfig?.icons?.expand,
+      () => this.hideMenu(),
     );
 
     // Attach keyboard navigation (arrow keys, Enter, Escape)
@@ -589,6 +691,8 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
    */
   private handleContextMenu = (e: Event): void => {
     const event = e as MouseEvent;
+    // A right-click inside a nested grid is that grid's menu to open (#585).
+    if (!this.isOwnTarget(event)) return;
     event.preventDefault();
 
     const target = event.target as HTMLElement | null;
@@ -721,13 +825,11 @@ export class ContextMenuPlugin extends BaseGridPlugin<ContextMenuConfig> {
    * Safe to call even when the menu is already closed.
    */
   hideMenu(): void {
-    if (this.menuElement) {
-      this.menuElement.remove();
-      this.menuElement = null;
-    }
-    if (this.isOpen) {
-      this.isOpen = false;
-    }
+    const menu = this.menuElement;
+    // Cleared before disposal so a `subPanel` cleanup that calls back in is a no-op.
+    this.menuElement = null;
+    this.isOpen = false;
+    if (menu) disposeMenu(menu);
   }
 
   /**

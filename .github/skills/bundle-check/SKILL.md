@@ -80,11 +80,62 @@ The build/report must fail. Evaluate the checklist, then either reduce size with
 
 ### 5. Size Reduction Strategies
 
+Measure first — `attribute-bundle.mjs` (below) tells you which source files own the bytes; the
+minified-output scans in the knowledge file (`build-and-deploy.md` → "bundle budget") tell you
+what has already been ruled out. Then, in order of yield observed on this codebase:
+
+- **CSS pipeline** — the inlined CSS is the single largest core "file" (~22 kB raw, but only
+  ~5 kB gz). Vite runs lightningcss twice (transform + `cssMinify`), so a hand-written vendor
+  prefix is emitted **three** times. Never hand-prefix; keep `cssBrowserTargets` in
+  `libs/grid/vite.config.ts` equal to the documented browser floor so only needed prefixes ship.
 - Move feature code to a plugin (separate entry point)
 - Extract pure functions and ensure tree-shaking works
 - Remove unused exports and dead code
 - Minimize CSS by combining selectors
 - Audit `import` statements for unnecessary pulls
+
+### Measuring tools (in this skill folder)
+
+```bash
+# Where do the bytes go? Per-source raw bytes from the sourcemap (top 45 by default).
+bun nx build grid
+node .github/skills/bundle-check/attribute-bundle.mjs dist/libs/grid/index.js [rows]
+
+# What does terser actually emit for one source? Prints its minified output (gaps as `…`).
+# Read it to spot near-identical blocks worth deduping — the reliable lever once tuning is exhausted.
+node .github/skills/bundle-check/dump-source.mjs internal/rows.ts [dist/libs/grid/index.js]
+```
+
+Measure gzip the way the budget gate does (`zlib.gzipSync`, default level) — PowerShell's
+`GZipStream` gives a different number, and so does **`bun -e`** (Bun's `gzipSync` read ~390 B
+higher on `index.js`). Always use `node`:
+
+```bash
+node -e "const z=require('zlib'),b=require('fs').readFileSync('dist/libs/grid/index.js');console.log(b.length,z.gzipSync(b).length)"
+```
+
+```bash
+# Does a CSS pipeline change render identically? Real grid from dist/ in Chromium; every
+# computed property of every element + ::before/::after, stylesheet A vs stylesheet B.
+# Build the baseline in a detached worktree — `git stash` silently stashes nothing once
+# the change is committed, and the compare degrades to A-vs-A.
+bun nx build grid
+node .github/skills/bundle-check/css-parity.mjs --dump=tmp/styles-a.css        # current dist
+$wt = "$env:TEMP\parity-base"; git worktree add --detach $wt <baseline-rev>
+New-Item -ItemType Junction -Path "$wt\node_modules" -Target "$PWD\node_modules" | Out-Null
+Push-Location $wt; bun nx build grid; Pop-Location
+Remove-Item -Recurse -Force dist\libs\grid; Copy-Item -Recurse "$wt\dist\libs\grid" dist\libs\grid
+node .github/skills/bundle-check/css-parity.mjs --compare=tmp/styles-a.css     # exit 1 on any diff
+(Get-Item "$wt\node_modules").Delete(); git worktree remove --force $wt
+bun nx build grid                                                               # restore dist
+```
+
+`css-parity.mjs` exits 2 when the fixture itself is incomplete (no `aria-sort="ascending"`
+header, no `.header-group-row`, no `.cell.selected`, or no rows) or when two snapshots of the
+_same_ stylesheet differ — either would otherwise masquerade as a CSS pass/regression. Check
+the baseline `index.js` size against the known number before trusting a 0-diff result. If
+Playwright's bundled Chromium build is missing, point `CHROME_EXE` at any
+`%LOCALAPPDATA%\ms-playwright\chromium-*\chrome-win64\chrome.exe`.
 
 ## Plugin Bundle Sizes
 
@@ -102,7 +153,7 @@ Tests are Node-environment tooling tests (no DOM). They exercise the inherited N
 
 ## Bundle Composition (build-enforced + runtime smoke)
 
-Where code lives is a global rule (`development-principles.instructions.md` → "Bundle Composition"). The build enforces the structural half via `tools/vite-core-imports.ts`, which runs in the per-plugin ESM and UMD builds:
+Where code lives is a global rule (`development-principles.instructions.md` → "Bundle Composition"). The build enforces the structural half via `tools/vite-core-imports.mts`, which runs in the per-plugin ESM and UMD builds:
 
 | Build failure                                           | Meaning                                                                           | Fix                                                                                       |
 | ------------------------------------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
@@ -111,14 +162,16 @@ Where code lives is a global rule (`development-principles.instructions.md` → 
 | `[core-imports] … which the built core does not export` | A plugin imports a public name that `index.js` doesn't export                     | Check `src/index.ts` re-exports                                                           |
 | `[core-imports] … unexpected external import`           | Something other than `@toolbox-web/grid` (or a plugin dep, ESM) went external     | Find the import; plugin-shared code belongs in `plugins/shared/`                          |
 
-A green build does not prove the bundles **run**. After touching `vite.config.ts`, `tools/vite-core-imports.ts`, `public.ts`, or a plugin's core imports, run the dist smoke test. It loads core and every plugin bundle (ESM and UMD) in happy-dom and drives a real grid:
+A green build does not prove the bundles **run**. After touching `vite.config.ts`, `tools/vite-core-imports.mts`, `public.ts`, or a plugin's core imports, run the dist smoke test. It loads core and every plugin bundle (ESM and UMD) in happy-dom and drives a real grid:
 
 ```bash
 bun nx build grid
-bun .github/skills/bundle-check/smoke-dist.mjs   # exit 1 + ✗ lines on failure
+node .github/skills/bundle-check/smoke-dist.mjs  # exit 1 + ✗ lines on failure
 ```
 
 It catches what the build cannot: a UMD plugin reading an undefined `TbwGrid.<name>`, a plugin carrying its own `BaseGridPlugin` copy, and module state that is not shared with core (`aggregatorRegistry`). To prove a fix, build once with the old config (`git show HEAD:libs/grid/vite.config.ts`) and confirm the script fails there.
+
+Use Node for this script: Bun's happy-dom `window.eval` can leave the UMD globals unregistered.
 
 ## Dead Code Removal
 

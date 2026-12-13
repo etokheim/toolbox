@@ -10,6 +10,7 @@ import type { GridConfig, InternalGrid, VirtualState } from '../types';
 import { RenderPhase } from './render-scheduler';
 import { getRowWindow } from './row-window';
 import { applyRowFlow, getRowFlow } from './row-flow';
+import { isSyntheticRow } from './row-utils';
 import {
   computeAverageExcludingPluginRows,
   computeScrollMapping,
@@ -20,13 +21,20 @@ import {
   getTotalHeight,
   measureRenderedRowHeights,
   rebuildPositionCache,
-  resolveConfiguredRowHeight,
   toVirtualScrollTop,
   updateRowHeight,
 } from './virtualization';
 
 /** Safety valve for `#scheduleGeometryVerification` against a layout that never settles. */
 const MAX_GEOMETRY_VERIFY_PASSES = 3;
+
+/** A rendered row's height: its box, or its tallest cell when a custom renderer overflows it. */
+function measureRenderedRow(row: HTMLElement): number {
+  let maxCellHeight = 0;
+  for (const cell of row.querySelectorAll<HTMLElement>('.cell'))
+    maxCellHeight = Math.max(maxCellHeight, cell.offsetHeight);
+  return Math.max(row.getBoundingClientRect().height, maxCellHeight);
+}
 
 // #region VirtualizationManager
 
@@ -196,14 +204,18 @@ export class VirtualizationManager<T = any> {
     const getRowId = grid.effectiveConfig?.getRowId;
     const rowIdFn = getRowId ? (row: T) => getRowId(row) : undefined;
 
-    s.positionCache = rebuildPositionCache(rows, s.heightCache, estimatedHeight, { rowId: rowIdFn }, (row, index) =>
-      this.#resolveRowHeight(row, index),
+    s.positionCache = rebuildPositionCache(
+      rows,
+      s.heightCache,
+      estimatedHeight,
+      { rowId: rowIdFn },
+      this.#assignedRowHeightResolver(),
     );
     if (flow) applyRowFlow(s.positionCache, flow);
     this.#positionRows = rows;
 
     const stats = computeAverageExcludingPluginRows(s.positionCache, rows, estimatedHeight, (row, index) =>
-      grid._getPluginRowHeight(row, index),
+      grid._pluginManager?.getRowHeight(row, index),
     );
     s.measuredCount = stats.measuredCount;
     if (stats.measuredCount > 0) {
@@ -211,13 +223,32 @@ export class VirtualizationManager<T = any> {
     }
   }
 
-  #resolveRowHeight(row: T, index: number): number | undefined {
-    const pluginHeight = this.#grid._getPluginRowHeight(row, index);
-    if (pluginHeight !== undefined) return pluginHeight;
-    const configured = this.#grid.effectiveConfig?.rowHeight;
-    if (typeof configured === 'function' && (row as { __loading?: unknown } | null)?.__loading === true)
-      return undefined;
-    return resolveConfiguredRowHeight(configured, row, index);
+  /**
+   * Height a plugin or a consumer `rowHeight(row, index)` assigns to a row; `undefined`
+   * leaves the row to DOM auto-measurement. Shared by the position-cache rebuild and
+   * `measureRenderedRowHeights` so a DOM read never overrides an assigned height.
+   */
+  #assignedRowHeightResolver(): (row: T, index: number) => number | undefined {
+    const grid = this.#grid;
+    // `rowHeight` may be a number — a plugin with `getRowHeight()` enables variable heights
+    // regardless of its form, so the callable form must be checked, not assumed.
+    const userRowHeight = grid.effectiveConfig?.rowHeight;
+    const rowHeightFn =
+      typeof userRowHeight === 'function'
+        ? (userRowHeight as (row: T, index: number) => number | undefined)
+        : undefined;
+    // A numeric `rowHeight` is a contract: never replaced by a measured height.
+    const fixedHeight = typeof userRowHeight === 'number' && userRowHeight > 0 ? userRowHeight : undefined;
+    return (row, index) => {
+      const pluginHeight = grid._pluginManager?.getRowHeight(row, index);
+      if (pluginHeight !== undefined) return pluginHeight;
+      // A consumer `rowHeight(row, index)` never sees plugin-synthesized rows (#508, #729).
+      if (rowHeightFn && !isSyntheticRow(row)) {
+        const height = rowHeightFn(row, index);
+        if (height !== undefined && height > 0) return height;
+      }
+      return fixedHeight;
+    };
   }
 
   /**
@@ -240,7 +271,7 @@ export class VirtualizationManager<T = any> {
 
     let height = newHeight;
     if (height === undefined) {
-      height = this.#resolveRowHeight(row, rowIndex);
+      height = this.#assignedRowHeightResolver()(row, rowIndex);
     }
     if (height === undefined) {
       height = s.rowHeight;
@@ -252,11 +283,13 @@ export class VirtualizationManager<T = any> {
     }
 
     updateRowHeight(s.positionCache, rowIndex, height);
+    this.writeSpacerHeight(rows.length);
+  }
 
-    if (s.totalHeightEl) {
-      const newTotalHeight = this.calculateTotalSpacerHeight(rows.length);
-      s.totalHeightEl.style.height = `${newTotalHeight}px`;
-    }
+  /** Size the faux-scrollbar spacer for `totalRows` (no-op before the DOM exists). */
+  writeSpacerHeight(totalRows: number): void {
+    const spacer = this.state.totalHeightEl;
+    if (spacer) spacer.style.height = `${this.calculateTotalSpacerHeight(totalRows)}px`;
   }
 
   // #endregion
@@ -301,7 +334,7 @@ export class VirtualizationManager<T = any> {
         start,
         end,
         rowIndices: getRowWindow(grid)?.indices,
-        getPluginHeight: (row, index) => this.#resolveRowHeight(row, index),
+        getPluginHeight: this.#assignedRowHeightResolver(),
         getRowId: getRowId ? (row: T) => getRowId(row) : undefined,
       },
       rowElements,
@@ -310,6 +343,7 @@ export class VirtualizationManager<T = any> {
     if (result.hasChanges) {
       s.measuredCount = result.measuredCount;
       s.averageHeight = result.averageHeight;
+      this.writeSpacerHeight(rows.length);
     }
     return result.hasChanges;
   }
@@ -434,7 +468,7 @@ export class VirtualizationManager<T = any> {
       // mapping is identity.
       bodyEl.style.transform = `translateY(${-offset}px)`;
     }
-    grid._updateAriaCounts(totalRows, grid._visibleColumns.length);
+    grid._updateAriaCounts(totalRows);
     if (!skipAfterRender) grid._afterPluginRender();
     return windowChanged;
   }
@@ -468,7 +502,7 @@ export class VirtualizationManager<T = any> {
     if (totalRows > 0 && start > totalRows - 1) start = totalRows - 1;
 
     // Allow plugins to extend the start index backwards
-    const pluginAdjustedStart = this.#grid._adjustPluginVirtualStart(start, scrollTop, s.rowHeight);
+    const pluginAdjustedStart = this.#grid._pluginManager?.adjustVirtualStart(start, scrollTop, s.rowHeight);
     if (pluginAdjustedStart !== undefined && pluginAdjustedStart < start) {
       start = pluginAdjustedStart - (pluginAdjustedStart % 2);
       if (start < 0) start = 0;
@@ -563,8 +597,16 @@ export class VirtualizationManager<T = any> {
         return;
       }
       this.#geometryVerifyPasses++;
-      grid._requestSchedulerPhase(RenderPhase.VIRTUALIZATION, 'geometry-drift');
+      grid._requestSchedulerPhase(RenderPhase.VIRTUALIZATION);
     });
+  }
+
+  /** Sub-pixel `.rows` transform that puts row `start` where virtual `scrollTop` expects it. */
+  #translateRows(bodyEl: HTMLElement, scrollTop: number, start: number, external = false): void {
+    const s = this.state;
+    const entry = s.variableHeights ? s.positionCache?.[start] : undefined;
+    const offset = entry ? entry.offset : start * s.rowHeight;
+    bodyEl.style.transform = `translateY(${external ? offset : offset - scrollTop}px)`;
   }
 
   /**
@@ -604,10 +646,7 @@ export class VirtualizationManager<T = any> {
       (force
         ? (s.cachedViewportHeight = viewportEl.clientHeight)
         : s.cachedViewportHeight || (s.cachedViewportHeight = viewportEl.clientHeight));
-    const rawScrollTop = external?.container.scrollTop ?? fauxScrollbar.scrollTop;
-    // Translate native scrollTop (clamped spacer space) into virtual row-content
-    // space. Identity for datasets within MAX_ELEMENT_HEIGHT_PX. See computeScrollMapping.
-    let scrollTop = external?.scrollTop ?? toVirtualScrollTop(rawScrollTop, s.scrollMapping);
+    let rawScrollTop = external?.container.scrollTop ?? fauxScrollbar.scrollTop;
 
     // On force refresh with variable heights, rebuild the position cache
     // to pick up any height changes from plugins (e.g., ResponsivePlugin
@@ -617,6 +656,23 @@ export class VirtualizationManager<T = any> {
     }
 
     const restoreAnchor = force ? this.#restoreHeightAnchor : undefined;
+    let spacerHeight: number | undefined;
+    if (force) {
+      s.cachedFauxHeight = fauxScrollbar.clientHeight;
+      if (s.scrollAreaEl) s.cachedScrollAreaHeight = s.scrollAreaEl.clientHeight;
+      if (!external && s.cachedFauxHeight === 0 && viewportHeight > 0) {
+        grid._requestSchedulerPhase(RenderPhase.VIRTUALIZATION, 'stale-refs-retry');
+        return false;
+      }
+      if (s.totalHeightEl) {
+        spacerHeight = this.calculateTotalSpacerHeight(totalRows);
+        // The browser clamps scrollTop after the spacer write; mirror it without a layout read.
+        if (!external) rawScrollTop = Math.min(rawScrollTop, Math.max(0, spacerHeight - s.cachedFauxHeight));
+      }
+    }
+
+    // Use the mapping for the rebuilt position cache before choosing the window.
+    let scrollTop = external?.scrollTop ?? toVirtualScrollTop(rawScrollTop, s.scrollMapping);
     // Defer plugin window adjustment until the pending anchor has its final geometry.
     let start = restoreAnchor ? 0 : this.#computeWindowStart(scrollTop, totalRows);
     let end = restoreAnchor ? 0 : this.#computeWindowEnd(start, viewportHeight, totalRows);
@@ -626,13 +682,7 @@ export class VirtualizationManager<T = any> {
     if (!force && start === s.start && end === s.end && !retainedChanged) return false;
 
     // Read faux scrollbar height (cached on scroll path, fresh on force)
-    const fauxScrollHeight = force
-      ? (s.cachedFauxHeight = fauxScrollbar.clientHeight)
-      : s.cachedFauxHeight || (s.cachedFauxHeight = fauxScrollbar.clientHeight);
-
-    if (force && s.scrollAreaEl) {
-      s.cachedScrollAreaHeight = s.scrollAreaEl.clientHeight;
-    }
+    const fauxScrollHeight = s.cachedFauxHeight || (s.cachedFauxHeight = fauxScrollbar.clientHeight);
 
     // Guard: stale DOM references
     if (!external && fauxScrollHeight === 0 && viewportHeight > 0) {
@@ -641,9 +691,7 @@ export class VirtualizationManager<T = any> {
     }
 
     // Recalculate spacer height on force refresh
-    if (force && s.totalHeightEl) {
-      s.totalHeightEl.style.height = `${this.calculateTotalSpacerHeight(totalRows)}px`;
-    }
+    if (spacerHeight !== undefined && s.totalHeightEl) s.totalHeightEl.style.height = `${spacerHeight}px`;
     if (restoreAnchor) {
       this.#restoreHeightAnchor = undefined;
       const restored = restoreAnchor(rawScrollTop) ?? rawScrollTop;
@@ -655,20 +703,30 @@ export class VirtualizationManager<T = any> {
     s.start = start;
     s.end = end;
 
-    // Calculate sub-pixel transform offset
-    const positionCache = s.positionCache;
-    const startRowOffset =
-      s.variableHeights && positionCache && positionCache[start] ? positionCache[start].offset : start * s.rowHeight;
-    bodyEl.style.transform = `translateY(${external ? startRowOffset : startRowOffset - scrollTop}px)`;
+    this.#translateRows(bodyEl, scrollTop, start, !!external);
 
     grid._renderVisibleRows(start, end, grid.__rowRenderEpoch);
 
     // Measure rendered row heights on force refresh
     if (force && s.variableHeights) {
+      const previousMapping = s.scrollMapping;
       this.measureRenderedRowHeights(start, end);
+      if (s.scrollMapping !== previousMapping) {
+        const measuredSpacerHeight = this.calculateTotalSpacerHeight(totalRows);
+        const measuredRawScrollTop = Math.min(rawScrollTop, Math.max(0, measuredSpacerHeight - s.cachedFauxHeight));
+        const measuredScrollTop = toVirtualScrollTop(measuredRawScrollTop, s.scrollMapping);
+        const measuredStart = this.#computeWindowStart(measuredScrollTop, totalRows);
+        const measuredEnd = this.#computeWindowEnd(measuredStart, viewportHeight, totalRows);
+        this.#translateRows(bodyEl, measuredScrollTop, measuredStart);
+        if (measuredStart !== start || measuredEnd !== end) {
+          s.start = measuredStart;
+          s.end = measuredEnd;
+          grid._renderVisibleRows(measuredStart, measuredEnd, grid.__rowRenderEpoch);
+        }
+      }
     }
 
-    grid._updateAriaCounts(totalRows, grid._visibleColumns.length);
+    grid._updateAriaCounts(totalRows);
 
     // Run plugin afterRender hooks on force refresh
     if (force && !skipAfterRender) {
@@ -699,6 +757,7 @@ export class VirtualizationManager<T = any> {
 
   #rowHeightObserver?: ResizeObserver;
   #rowHeightObserverSetup = false;
+  #rowHeightObservedElement?: HTMLElement;
 
   #hasRowHeightPlugin(): boolean {
     return this.#grid._pluginManager?.hasRowHeightPlugin?.() ?? false;
@@ -812,12 +871,7 @@ export class VirtualizationManager<T = any> {
     const sampledHeights: number[] = [];
     for (const row of bodyEl.querySelectorAll<HTMLElement>('.data-grid-row')) {
       if (row.style.getPropertyValue('--tbw-row-height')) continue;
-      let maxCellHeight = 0;
-      row.querySelectorAll('.cell').forEach((cell) => {
-        const h = (cell as HTMLElement).offsetHeight;
-        if (h > maxCellHeight) maxCellHeight = h;
-      });
-      const h = Math.max(row.getBoundingClientRect().height, maxCellHeight);
+      const h = measureRenderedRow(row);
       if (h > 0) sampledHeights.push(h);
     }
     if (sampledHeights.length === 0) return;
@@ -843,7 +897,7 @@ export class VirtualizationManager<T = any> {
       const next = cssChanged || cssFirstResolved ? Math.max(cssRowHeight, measuredHeight) : measuredHeight;
       if (Math.abs(next - currentHeight) > 1) {
         s.rowHeight = next;
-        grid._requestSchedulerPhase(RenderPhase.VIRTUALIZATION, 'measureRowHeight');
+        grid._requestSchedulerPhase(RenderPhase.VIRTUALIZATION);
       }
     }
   }
@@ -907,17 +961,10 @@ export class VirtualizationManager<T = any> {
     // Same contract as `#measureRowHeight`: a numeric `rowHeight` is never measured over.
     if (this.#configuredRowHeight !== null) return true;
 
-    const firstRow = this.#grid._bodyEl?.querySelector('.data-grid-row');
+    const firstRow = this.#grid._bodyEl?.querySelector<HTMLElement>('.data-grid-row');
     if (!firstRow) return false;
 
-    // Find the tallest cell in the row (custom renderers may push some cells taller)
-    let maxCellHeight = 0;
-    firstRow.querySelectorAll('.cell').forEach((cell) => {
-      const h = (cell as HTMLElement).offsetHeight;
-      if (h > maxCellHeight) maxCellHeight = h;
-    });
-
-    const measuredHeight = Math.max((firstRow as HTMLElement).getBoundingClientRect().height, maxCellHeight);
+    const measuredHeight = measureRenderedRow(firstRow);
     if (measuredHeight <= 0) return false;
 
     const s = this.state;
@@ -926,9 +973,7 @@ export class VirtualizationManager<T = any> {
       this.#grid._requestSchedulerPhase(RenderPhase.VIRTUALIZATION, 'measurePluginRowHeight');
     }
     this.initializePositionCache();
-    if (s.totalHeightEl) {
-      s.totalHeightEl.style.height = `${this.calculateTotalSpacerHeight(this.#grid._rows.length)}px`;
-    }
+    this.writeSpacerHeight(this.#grid._rows.length);
     return true;
   }
 
@@ -937,16 +982,26 @@ export class VirtualizationManager<T = any> {
    * column virtualization). Self-guarding: only installs once per connected lifecycle.
    */
   #setupRowHeightObserver(): void {
-    if (this.#rowHeightObserverSetup) return;
-
     const firstRow = this.#grid._bodyEl?.querySelector('.data-grid-row') as HTMLElement | null;
-    if (!firstRow) return;
+    if (!firstRow) {
+      this.disposeRowHeightObserver();
+      return;
+    }
 
-    this.#rowHeightObserverSetup = true;
+    if (
+      this.#rowHeightObserverSetup &&
+      this.#rowHeightObservedElement === firstRow &&
+      firstRow.isConnected
+    ) {
+      return;
+    }
+
     this.#rowHeightObserver?.disconnect();
 
     // Observe the row element itself, not individual cells — that catches every height change
     // at once. ResizeObserver fires on initial observation, so no separate measure call.
+    this.#rowHeightObservedElement = firstRow;
+    this.#rowHeightObserverSetup = true;
     this.#rowHeightObserver = new ResizeObserver(() => this.#measureRowHeight());
     this.#rowHeightObserver.observe(firstRow);
   }
@@ -954,10 +1009,10 @@ export class VirtualizationManager<T = any> {
   /** Tear down row-height observation and measurement state on disconnect. */
   disposeRowHeightObserver(): void {
     this.cancelHeightAnchor();
-    if (!this.#rowHeightObserver) return;
-    this.#rowHeightObserver.disconnect();
+    this.#rowHeightObserver?.disconnect();
     this.#rowHeightObserver = undefined;
     this.#rowHeightObserverSetup = false;
+    this.#rowHeightObservedElement = undefined;
     this.#lastResolvedCssRowHeight = 0;
   }
 

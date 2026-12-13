@@ -28,8 +28,7 @@
     /* Force light mode for printing */
     color-scheme: light only;
 
-    /* Ensure colors print */
-    -webkit-print-color-adjust: exact;
+    /* Ensure colors print (lightningcss adds the -webkit- prefix for the browser floor) */
     print-color-adjust: exact;
   }
 
@@ -140,5 +139,18 @@
   /* Page setup */
   @page {
     margin: 1cm;
+  }
+}
+
+/* Print icon (moved from core — only rendered by this plugin's toolbar button). */
+@layer tbw-plugins {
+  tbw-grid {
+    --tbw-icon-print: '🖨️';
+    --tbw-icon-print-mask: none;
+
+    [data-icon='print']:empty::before {
+      content: var(--tbw-icon-print);
+      mask-image: var(--tbw-icon-print-mask);
+    }
   }
 }

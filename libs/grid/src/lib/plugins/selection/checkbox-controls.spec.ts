@@ -151,7 +151,7 @@ describe('selection checkbox controls', () => {
     // @ts-expect-error JavaScript callers can return an invalid value.
     const invalid: NonNullable<SelectionConfig<Row>['rowCheckboxRenderer']> = () => undefined;
     const { grid } = await setup({ rowCheckboxRenderer: invalid });
-    expect(warning.mock.calls.some((args) => String(args[0]).includes('TBW065'))).toBe(true);
+    expect(warning.mock.calls.some((args) => String(args[0]).includes('TBW066'))).toBe(true);
     expect(grid.querySelector('.tbw-select-row-checkbox')).toBeNull();
     const cell = grid.querySelector<HTMLElement>(cells)!;
     releaseControl(cell);

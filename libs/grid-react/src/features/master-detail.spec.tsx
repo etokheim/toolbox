@@ -22,8 +22,8 @@ const detach = (plugin: unknown): void => {
 };
 
 const owner = document.createElement('div');
-function createPluginFromFeature(name: string, config: unknown) {
-  return createCorePlugin(name, normalizeFeatureRenderers({ [name]: config }, () => owner)[name]);
+function createPluginFromFeature(name: string, config: unknown, gridOwner: HTMLElement = owner) {
+  return createCorePlugin(name, normalizeFeatureRenderers({ [name]: config }, () => gridOwner)[name]);
 }
 beforeEach(() => {
   resetBridge();
@@ -86,4 +86,25 @@ describe('@toolbox-web/grid-react/features/master-detail (config bridge)', () =>
     bridged!({}, 0);
     expect(() => detach(plugin)).not.toThrow();
   });
+
+  it('portals into the owning grid while several grids are mounted (#826)', () => {
+    const [gridA, gridB] = [document.createElement('tbw-grid'), document.createElement('tbw-grid')];
+    const [pmA, pmB] = [mockManager(), mockManager()];
+    setPortalManager(gridA, pmA);
+    setPortalManager(gridB, pmB);
+    const plugin = createPluginFromFeature(
+      'masterDetail',
+      { detailRenderer: () => <em>x</em> } as MasterDetailConfig,
+      gridB,
+    );
+
+    userConfigOf<CoreMasterDetailConfig>(plugin)!.detailRenderer!({}, 0);
+
+    expect(pmB.renderPortal).toHaveBeenCalledTimes(1);
+    expect(pmA.renderPortal).not.toHaveBeenCalled();
+  });
 });
+
+function mockManager() {
+  return { renderPortal: vi.fn(), removePortal: vi.fn(), beginBatch: vi.fn(), endBatch: vi.fn(), clear: vi.fn() };
+}

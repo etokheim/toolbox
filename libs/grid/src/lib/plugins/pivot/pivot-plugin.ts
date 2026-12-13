@@ -8,35 +8,39 @@
 
 import { announce, getA11yMessage } from '../../core/internal/aria';
 import { FORMAT_ERROR } from '../../core/internal/diagnostics';
+import { getDirection, resolveInlinePosition, type TextDirection } from '../../core/internal/utils';
 import {
   BaseGridPlugin,
   HeaderClickEvent,
+  type GridElement,
   type PluginDependency,
   type PluginManifest,
   type PluginQuery,
 } from '../../core/plugin/base-plugin';
-import type { ColumnConfig } from '../../core/types';
+import type { ColumnConfig, ColumnInternal, GridConfig } from '../../core/types';
 import { isFormFieldKeyTarget } from '../shared/form-field-target';
 import { tryFormat } from '../shared/format-value';
-import type { ToolPanelDefinition } from '../shell/types';
+import { gridIconHTML } from '../shared/grid-icon';
 import {
-  buildPivot,
-  flattenPivotRows,
-  getAllGroupKeys,
-  getColumnTotals,
-  resolveDefaultExpanded,
-  sortPivotMulti,
-  type PivotDataRow,
-} from './pivot-engine';
+  applyCellStickyOffset,
+  getColumnPinned,
+  PINNED_OFFSETS_CHANGE,
+  reorderColumnsForPinning,
+  type PinnedCellOffset,
+  type StickyOffsets,
+} from '../shared/pin-order';
+import type { ToolPanelDefinition } from '../shell/types';
+import * as pivotEngine from './pivot-engine';
 import { createValueKeys, validatePivotConfig } from './pivot-model';
 import { renderPivotPanel, type FieldInfo, type PanelCallbacks } from './pivot-panel';
-import { renderPivotGrandTotalRow, renderPivotGroupRow, renderPivotLeafRow, type PivotRowData } from './pivot-rows';
+import * as pivotRows from './pivot-rows';
 import type {
   AggFunc,
   ExpandCollapseAnimation,
   PivotConfig,
   PivotConfigChangeDetail,
   PivotResult,
+  PivotRow,
   PivotSortConfig,
   PivotSortDir,
   PivotStateChangeDetail,
@@ -46,6 +50,29 @@ import type {
 
 // Import CSS as inline string (Vite handles this)
 import styles from './pivot.css?inline';
+
+function sameKeys(a: readonly string[] | null, b: readonly string[]): boolean {
+  return a !== null && a.length === b.length && a.every((key, i) => key === b[i]);
+}
+
+/**
+ * Whether any row exposes `field`, as a literal key or a dotted path (`readCellField` semantics).
+ * Uses `in`, so inherited getters and non-enumerable properties count.
+ */
+function readsSourceField(rows: readonly unknown[], field: string): boolean {
+  if (rows.some((row) => row != null && typeof row === 'object' && field in row)) return true;
+  if (!field.includes('.')) return false;
+  const path = field.split('.');
+  return rows.some((row) => {
+    let value: unknown = row;
+    for (const segment of path) {
+      if (segment === '__proto__' || segment === 'constructor' || segment === 'prototype') return false;
+      if (value == null || typeof value !== 'object' || !(segment in value)) return false;
+      value = (value as Record<string, unknown>)[segment];
+    }
+    return true;
+  });
+}
 
 /**
  * Pivot Table Plugin for tbw-grid
@@ -117,6 +144,8 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
       // Run AFTER MultiSortPlugin's processRows so MultiSort sorts raw rows
       // (a no-op for pivot fields) before Pivot builds and sorts its own rows.
       processRows: 100,
+      // Run after the utility-column plugins so the regenerated column set drops them (#616)
+      processColumns: 50,
     },
     incompatibleWith: [
       {
@@ -138,7 +167,21 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
           'ServerSidePlugin lazy-loads rows in blocks, so pivot aggregation cannot be performed client-side.',
       },
     ],
-    queries: [{ type: 'sort:get-sort-config', description: 'Returns the current pivot sort configuration' }],
+    queries: [
+      { type: 'sort:get-sort-config', description: 'Returns the current pivot sort configuration' },
+      {
+        type: 'columns:is-replaced',
+        description: 'True while pivot replaces the whole column layout, so per-row utility columns are omitted',
+      },
+      {
+        type: 'rows:is-generated-field',
+        description: 'True for a pivot output field (label, value, total), which only exists on pivot rows',
+      },
+      {
+        type: 'rows:generated-rows',
+        description: 'Every built pivot row as a field map, unfiltered and ignoring expansion (filter panel values)',
+      },
+    ],
   };
 
   /**
@@ -146,6 +189,8 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
    *
    * - `multiSort` (optional): when present, Pivot queries its sort model to
    *   apply sorting to pivot columns.
+   * - `filtering` (optional): Pivot queries `filter:get-predicate` to filter its
+   *   rows by filters on pivot columns, which source rows cannot match (#622).
    * - `shell` (optional, warn): only when the pivot tool panel is enabled
    *   (`showToolPanel: true`, the default) does Pivot need a shell host for
    *   its panel. Soft dependency — recommends but does not require. The shell
@@ -154,6 +199,7 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
    */
   static override readonly dependencies: PluginDependency[] = [
     { name: 'multiSort', required: false, reason: 'Queries sort model for pivot column sorting' },
+    { name: 'filtering', required: false, reason: 'Queries filter:get-predicate to filter pivot rows' },
     {
       name: 'shell',
       required: false,
@@ -186,12 +232,25 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
   private isActive = false;
   private hasInitialized = false;
   private pivotResult: PivotResult | null = null;
+  /** Column keys the last `processColumns` built columns for; a row update that changes them needs a COLUMNS pass (#608). */
+  private renderedColumnKeys: readonly string[] | null = null;
   private fieldHeaderMap: Map<string, string> = new Map();
   private expandedKeys: Set<string> = new Set();
   private defaultExpanded: boolean | number | string | string[] = true;
   /** Tracks whether user has manually interacted with expand/collapse */
   private userHasToggledExpand = false;
   private originalColumns: Array<{ field: string; header: string }> = [];
+  /** Pre-pivot column configs, restored on disable (COLUMNS passes re-seed from pivot output). */
+  private sourceColumns: ColumnConfig[] = [];
+  /** Source fields are snapshotted before the first row pass, then refreshed by orderColumns. */
+  private sourceColumnFields = new Set<string>();
+  private sourceFieldRows: readonly unknown[] | null = null;
+  /** Per-field "readable on a source row" result (hits AND misses) for `sourceFieldRows` (#622). */
+  private sourceFieldOwnership = new Map<string, boolean>();
+  /** Hidden pivot-generated columns by field, captured in `orderColumns` for `processColumns` to re-hide (#609). */
+  private hiddenPivotColumns = new Map<string, ColumnInternal>();
+  /** Sticky offsets per pinned rendered field, shared by every pivot row; see `resolvePinPlan` (#613). */
+  private pinPlan: { columns: readonly ColumnConfig[]; cells: Map<string, PinnedCellOffset> } | null = null;
   private panelContainer: HTMLElement | null = null;
   private grandTotalFooter: HTMLElement | null = null;
   private previousVisibleKeys = new Set<string>();
@@ -227,12 +286,40 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
   // #region Lifecycle
 
   /** @internal */
+  override attach(grid: GridElement): void {
+    super.attach(grid);
+    this.sourceColumnFields = new Set(grid.effectiveConfig.columns?.map((column) => column.field) ?? []);
+    this.on(PINNED_OFFSETS_CHANGE, () => {
+      this.pinPlan = null;
+    });
+    // Rows mutated in place keep the array identity: drop the ownership cache on editor commits and
+    // rollbacks (plugin bus only, no DOM `cell-change`) and on every `updateRow`/`updateRows`.
+    const forgetSourceFields = () => {
+      this.sourceFieldRows = null;
+    };
+    this.on('cell-edit-committed', forgetSourceFields);
+    this.on('cell-edit-reverted', forgetSourceFields);
+    this.gridElement?.addEventListener('cell-change', forgetSourceFields, { signal: this.disconnectSignal });
+  }
+
+  override processConfig(config: GridConfig): void {
+    this.sourceColumnFields = new Set(config.columns?.map((column) => column.field) ?? []);
+  }
+
+  /** @internal */
   override detach(): void {
     this.isActive = false;
     this.hasInitialized = false;
     this.pivotResult = null;
+    this.renderedColumnKeys = null;
     this.fieldHeaderMap.clear();
     this.originalColumns = [];
+    this.sourceColumns = [];
+    this.sourceColumnFields.clear();
+    this.sourceFieldRows = null;
+    this.sourceFieldOwnership.clear();
+    this.hiddenPivotColumns.clear();
+    this.pinPlan = null;
     this.panelContainer = null;
     this.cleanupGrandTotalFooter();
     this.previousVisibleKeys.clear();
@@ -262,7 +349,7 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     return {
       id: PivotPlugin.PANEL_ID,
       title: this.t('pivot.panelTitle', 'Pivot'),
-      icon: '⊞',
+      icon: gridIconHTML(this.grid?.gridConfig?.icons, 'pivot'),
       tooltip: 'Configure pivot table',
       order: 90,
       render: (container) => this.renderPanel(container),
@@ -274,7 +361,11 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
   // #region Hooks
 
   /** @internal */
-  override processRows(rows: readonly unknown[]): PivotDataRow[] {
+  override processRows(rows: readonly unknown[]): pivotEngine.PivotDataRow[] {
+    // Rows render after this in every ROWS+ flush. Drop the pin plan first: a direction change
+    // keeps the column array, so its identity key would replay the old side (#613).
+    this.pinPlan = null;
+
     // Auto-enable pivot if config.active is true and we have valid pivot fields
     if (!this.hasInitialized && this.config.active !== false && this.hasValidPivotConfig()) {
       this.hasInitialized = true;
@@ -282,13 +373,13 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     }
 
     if (!this.isActive) {
-      return [...rows] as PivotDataRow[];
+      return [...rows] as pivotEngine.PivotDataRow[];
     }
 
     const errors = validatePivotConfig(this.config);
     if (errors.length > 0) {
       this.warn(`Config errors: ${errors.join(', ')}`);
-      return [...rows] as PivotDataRow[];
+      return [...rows] as pivotEngine.PivotDataRow[];
     }
 
     this.buildFieldHeaderMap();
@@ -296,25 +387,28 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     this.defaultExpanded = this.config.defaultExpanded ?? true;
 
     // Build pivot first so we have the rows structure
-    this.pivotResult = buildPivot(rows as PivotDataRow[], this.config);
+    this.pivotResult = pivotEngine.buildPivot(rows as pivotEngine.PivotDataRow[], this.config);
+    // A ROWS-only flush (grid.rows update) skips processColumns, so new or vanished keys would keep
+    // stale columns. The scheduler serves this request in the current flush (#608).
+    if (!sameKeys(this.renderedColumnKeys, this.pivotResult.columnKeys)) this.requestColumnsRender();
 
     // When MultiSort is active, apply its sort model to pivot rows.
     // This overrides config.sortRows when MultiSort has active sorts.
     const multiSortConfigs = this.getMultiSortConfigs();
     if (multiSortConfigs) {
-      sortPivotMulti(this.pivotResult.rows, multiSortConfigs, this.config.valueFields ?? []);
+      pivotEngine.sortPivotMulti(this.pivotResult.rows, multiSortConfigs, this.config.valueFields ?? []);
     }
 
     // Initialize expanded state with defaults if first build AND user hasn't manually toggled
     // This prevents re-expanding when user collapses all groups
     if (this.expandedKeys.size === 0 && !this.userHasToggledExpand) {
-      const allKeys = getAllGroupKeys(this.pivotResult.rows);
-      this.expandedKeys = resolveDefaultExpanded(this.defaultExpanded, allKeys);
+      const allKeys = pivotEngine.getAllGroupKeys(this.pivotResult.rows);
+      this.expandedKeys = pivotEngine.resolveDefaultExpanded(this.defaultExpanded, allKeys);
     }
 
     // Cache column totals for percentage mode
     if (this.config.valueDisplayMode && this.config.valueDisplayMode !== 'raw') {
-      this.columnTotals = getColumnTotals(
+      this.columnTotals = pivotEngine.getColumnTotals(
         this.pivotResult.rows,
         this.pivotResult.columnKeys,
         this.config.valueFields ?? [],
@@ -324,22 +418,20 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     // Return flattened pivot rows respecting expanded state
     const indentWidth = this.config.indentWidth ?? 20;
     const flattenedDefExpanded = this.defaultExpanded === true || this.defaultExpanded === undefined;
-    const flatRows: PivotDataRow[] = flattenPivotRows(
-      this.pivotResult.rows,
-      this.expandedKeys,
-      flattenedDefExpanded,
-    ).map((pr) => ({
-      __pivotRowKey: pr.rowKey,
-      __pivotLabel: pr.rowLabel,
-      __pivotDepth: pr.depth,
-      __pivotIsGroup: pr.isGroup,
-      __pivotHasChildren: Boolean(pr.children?.length),
-      __pivotExpanded: this.expandedKeys.has(pr.rowKey),
-      __pivotRowCount: pr.rowCount ?? 0,
-      __pivotIndent: pr.depth * indentWidth,
-      __pivotTotal: pr.total,
-      ...pr.values,
-    }));
+    const flatRows: pivotEngine.PivotDataRow[] = pivotEngine
+      .flattenPivotRowsWithCacheKeys(this.filterPivotTree(this.pivotResult), this.expandedKeys, flattenedDefExpanded)
+      .map(({ row: pr, cacheKey }) => ({
+        ...pivotRows.createPivotRowIdentity(pr.rowKey, `pivot:row:${cacheKey}`),
+        __pivotLabel: pr.rowLabel,
+        __pivotDepth: pr.depth,
+        __pivotIsGroup: pr.isGroup,
+        __pivotHasChildren: Boolean(pr.children?.length),
+        __pivotExpanded: this.expandedKeys.has(pr.rowKey),
+        __pivotRowCount: pr.rowCount ?? 0,
+        __pivotIndent: pr.depth * indentWidth,
+        __pivotTotal: pr.total,
+        ...pr.values,
+      }));
 
     // Track which rows are newly visible (for animation)
     this.keysToAnimate.clear();
@@ -357,7 +449,7 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     // Grand total: include in row model when configured, otherwise rendered as sticky footer
     if (this.config.grandTotalInRowModel && this.config.showGrandTotal && this.pivotResult) {
       flatRows.push({
-        __pivotRowKey: '__grandTotal',
+        ...pivotRows.createPivotRowIdentity('__grandTotal', 'pivot:grand-total'),
         __pivotLabel: 'Grand Total',
         __pivotIsGrandTotal: true,
         __pivotDepth: 0,
@@ -369,11 +461,47 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     return flatRows;
   }
 
+  /**
+   * Cache the full source list (hidden included) and swap it back in for stale pivot output, so
+   * hidden columns keep their place once pivot stops producing columns (#605).
+   * While pivoting, hidden pivot columns are pulled out for `processColumns` to re-hide (#609).
+   * @internal
+   */
+  override orderColumns(columns: readonly ColumnConfig[]): ColumnConfig[] {
+    this.hiddenPivotColumns.clear();
+    if (!columns.some((c) => c.field === '__pivotLabel')) {
+      this.sourceColumns = [...columns];
+      this.sourceColumnFields = new Set(columns.map((column) => column.field));
+      return [...columns];
+    }
+    // Hidden source columns ride along in pivot output; adopt their latest objects (applyColumnState clones).
+    const current = new Map(columns.map((c) => [c.field, c]));
+    this.sourceColumns = this.sourceColumns.map((c) => current.get(c.field) ?? c);
+    this.sourceColumnFields = new Set(this.sourceColumns.map((column) => column.field));
+    // processRows already ran this flush, so pivotResult reflects the current config.
+    const pivoting = this.isActive && this.pivotResult !== null;
+    if (!pivoting) {
+      return this.sourceColumns.length === 0 ? [...columns] : [...this.sourceColumns];
+    }
+    // processColumns only sees visible columns and regenerates every pivot column, so a hidden one
+    // would come back visible (interleaveHiddenColumns skips fields already in its output). Removing
+    // it here also drops a hidden column whose key no longer exists.
+    const sourceFields = new Set(this.sourceColumns.map((c) => c.field));
+    const result: ColumnConfig[] = [];
+    for (const col of columns) {
+      if (col.hidden && !sourceFields.has(col.field)) this.hiddenPivotColumns.set(col.field, col as ColumnInternal);
+      else result.push(col);
+    }
+    return result;
+  }
+
   /** @internal */
   override processColumns(columns: readonly ColumnConfig[]): ColumnConfig[] {
     if (!this.isActive || !this.pivotResult) {
+      this.renderedColumnKeys = null;
       return [...columns];
     }
+    this.renderedColumnKeys = this.pivotResult.columnKeys;
 
     const pivotColumns: ColumnConfig[] = [];
 
@@ -418,21 +546,59 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
       });
     }
 
-    return pivotColumns;
+    return this.carryRuntimeState(pivotColumns as ColumnInternal[], columns as readonly ColumnInternal[]);
+  }
+
+  /**
+   * Core re-feeds the previous output each COLUMNS pass: keep runtime widths, visibility and pin
+   * of surviving fields on the regenerated pivot columns.
+   */
+  private carryRuntimeState(pivotColumns: ColumnInternal[], columns: readonly ColumnInternal[]): ColumnConfig[] {
+    const previous = new Map<string, ColumnInternal>();
+    for (const col of [...columns, ...this.hiddenPivotColumns.values()]) {
+      previous.set(col.field, col);
+    }
+    let pinned = false;
+    for (const col of pivotColumns) {
+      // merge() never sees pivot columns, so seed the reset target here.
+      col.__originalWidth = typeof col.width === 'number' ? col.width : undefined;
+      if (this.hiddenPivotColumns.has(col.field)) col.hidden = true;
+      const prev = previous.get(col.field);
+      if (!prev) continue;
+      if (prev.pinned != null) {
+        col.pinned = prev.pinned;
+        pinned = true;
+      }
+      if (prev.__renderedWidth === undefined) continue;
+      col.width = prev.width;
+      col.__renderedWidth = prev.__renderedWidth;
+      col.__userResized = prev.__userResized;
+    }
+
+    // PinnedColumnsPlugin moved the pin to the edge before this hook ran, but regeneration
+    // restored pivot order. Re-apply the edge order here instead of changing hook priority,
+    // which would reorder other plugins' processColumns relative to Pivot (#613).
+    if (!pinned) return pivotColumns;
+    const host = this.gridElement;
+    return reorderColumnsForPinning(pivotColumns, host ? getDirection(host) : 'ltr');
   }
 
   /** @internal */
   override renderRow(row: Record<string, unknown>, rowEl: HTMLElement, rowIndex: number): boolean {
-    const pivotRow = row as PivotRowData;
+    if (!this.renderPivotRow(row as pivotRows.PivotRowData, rowEl, rowIndex)) return false;
+    this.applyPinnedOffsets(rowEl);
+    return true;
+  }
 
+  private renderPivotRow(pivotRow: pivotRows.PivotRowData, rowEl: HTMLElement, rowIndex: number): boolean {
     // Handle grand total row in row model (when grandTotalInRowModel is true)
     if (pivotRow.__pivotIsGrandTotal) {
-      return renderPivotGrandTotalRow(pivotRow, rowEl, this.gridColumns, this.translate);
+      return pivotRows.renderPivotGrandTotalRow(pivotRow, rowEl, this.gridColumns, this.translate);
     }
 
     // Handle pivot group row (has children)
     if (pivotRow.__pivotRowKey && pivotRow.__pivotHasChildren) {
-      return renderPivotGroupRow(pivotRow, rowEl, {
+      return pivotRows.renderPivotGroupRow(pivotRow, rowEl, {
         columns: this.gridColumns,
         rowIndex,
         onToggle: (key) => this.toggle(key),
@@ -442,13 +608,60 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
 
     // Handle pivot leaf row (no children but in pivot mode)
     if (pivotRow.__pivotRowKey !== undefined && this.isActive) {
-      return renderPivotLeafRow(pivotRow, rowEl, this.gridColumns, rowIndex);
+      return pivotRows.renderPivotLeafRow(pivotRow, rowEl, this.gridColumns, rowIndex);
     }
 
     // Clean up any leftover pivot styling from pooled row elements
     this.cleanupPivotStyling(rowEl);
 
     return false;
+  }
+
+  /**
+   * Custom rows skip core's `afterCellRender`, so cells recreated outside `afterRender` (scroll
+   * recycling) would lose PinnedColumns' sticky styling. Re-apply its cached offsets from the
+   * shared pin plan; unpinned grids return after one identity check (#613).
+   */
+  private applyPinnedOffsets(rowEl: HTMLElement): void {
+    const plan = this.resolvePinPlan();
+    if (plan.size === 0) return;
+    for (const cell of rowEl.children) {
+      const field = cell.getAttribute('data-field');
+      const pin = field ? plan.get(field) : undefined;
+      if (pin) applyCellStickyOffset(cell as HTMLElement, pin.left, pin.right);
+    }
+  }
+
+  /**
+   * Sticky offset per pinned rendered field, for the side it is CURRENTLY pinned to: Pinned's
+   * cache keeps entries after an unpin and holds the old side after a side switch until its next
+   * measure, and `applyStickyOffsets` would not clear a replayed old side (#613). Rebuilt only when
+   * the rendered column array changes, Pinned re-measures (`PINNED_OFFSETS_CHANGE`), or a full
+   * render runs (`afterRender`, which also covers a direction change).
+   */
+  private resolvePinPlan(): ReadonlyMap<string, PinnedCellOffset> {
+    const columns = this.gridColumns;
+    if (this.pinPlan?.columns === columns) return this.pinPlan.cells;
+    const cells = new Map<string, PinnedCellOffset>();
+    let offsets: StickyOffsets | undefined;
+    let direction: TextDirection | undefined;
+    for (const col of columns) {
+      const pinned = getColumnPinned(col);
+      if (!pinned) continue;
+      offsets ??= this.grid?.query?.<StickyOffsets>('getStickyOffsets', null)?.[0];
+      if (!offsets) break;
+      // Only logical pins need the direction: one computed-style read per plan, none for left/right.
+      const host = this.gridElement;
+      const side =
+        pinned === 'left' || pinned === 'right'
+          ? pinned
+          : resolveInlinePosition(pinned, (direction ??= host ? getDirection(host) : 'ltr'));
+      const px = side === 'left' ? offsets.left[col.field] : offsets.right[col.field];
+      if (px === undefined) continue;
+      cells.set(col.field, side === 'left' ? { left: px, right: undefined } : { left: undefined, right: px });
+    }
+    this.pinPlan = { columns, cells };
+    return cells;
   }
 
   /**
@@ -506,7 +719,73 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
       if (multiConfigs) return multiConfigs;
       return this.config.sortRows ?? null;
     }
+    // Pivot rows are aggregates drawn by renderRow, so a utility column added after Pivot's
+    // processColumns (expander, drag handle) would be an empty cell; its owner skips it (#616).
+    if (query.type === 'columns:is-replaced') return this.replacesColumns();
+    // Filtering applies filters on these fields to pivot rows, not source rows (#622).
+    if (query.type === 'rows:is-generated-field') return this.isGeneratedField(query.context as string);
+    if (query.type === 'rows:generated-rows') {
+      const result = this.replacesColumns() ? this.pivotResult : null;
+      return result ? pivotEngine.flattenPivotRows(result.rows).map(pivotEngine.pivotRowFields) : undefined;
+    }
     return undefined;
+  }
+
+  /**
+   * A pivot output field exists only on pivot rows. Answered while pivot is off too, so a filter
+   * on one stays dormant instead of emptying the source rows. A source field wins a name clash.
+   */
+  private isGeneratedField(field: string): boolean {
+    if (!this.isPivotField(field)) return false;
+    return !this.sourceColumnFields.has(field) && !this.hasSourceDataField(field);
+  }
+
+  /**
+   * Cached per field for the current source-row array, so a miss (every generated field) scans the
+   * rows once, not on every Filtering query. Row inserts/removes replace the array; in-place
+   * updates and edits drop the cache (see `attach`), as does `refresh()`.
+   */
+  private hasSourceDataField(field: string): boolean {
+    const rows = this.sourceRows;
+    if (rows !== this.sourceFieldRows) {
+      this.sourceFieldRows = rows;
+      this.sourceFieldOwnership.clear();
+    }
+    let owned = this.sourceFieldOwnership.get(field);
+    if (owned === undefined) {
+      owned = readsSourceField(rows, field);
+      this.sourceFieldOwnership.set(field, owned);
+    }
+    return owned;
+  }
+
+  /**
+   * Apply filters on pivot output fields after aggregation; Filtering skips them on source rows
+   * (#622). Only fields the current build outputs count, so a filter on a column key that left
+   * the data cannot hide every row.
+   */
+  private filterPivotTree(result: PivotResult): PivotRow[] {
+    let outputFields: Set<string> | undefined;
+    const select = (field: string) => (outputFields ??= this.getOutputFields(result)).has(field);
+    const keep = this.grid?.query?.<(row: pivotEngine.PivotDataRow) => boolean>('filter:get-predicate', select)?.[0];
+    return keep
+      ? pivotEngine.filterPivotRows(result.rows, (row) => keep(pivotEngine.pivotRowFields(row)))
+      : result.rows;
+  }
+
+  private getOutputFields(result: PivotResult): Set<string> {
+    const fields = new Set(['__pivotLabel']);
+    if (this.config.showTotals) fields.add('__pivotTotal');
+    const valueFields = this.config.valueFields ?? [];
+    for (const colKey of result.columnKeys) {
+      for (const key of createValueKeys([colKey], valueFields)) fields.add(key);
+    }
+    return fields;
+  }
+
+  /** Whether `processColumns` replaces the columns; processRows already ran on COLUMNS flushes. */
+  private replacesColumns(): boolean {
+    return this.isActive && this.pivotResult !== null;
   }
 
   /** @internal */
@@ -554,7 +833,8 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
       property: 'sortRows',
     });
 
-    this.refresh();
+    // Row sort leaves the column layout unchanged, so skip the COLUMNS pass.
+    this.requestRender();
 
     // Announce for screen readers
     const gridEl = this.gridElement;
@@ -626,6 +906,9 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
 
   /** @internal */
   override afterRender(): void {
+    // A full render can follow a direction change, which the pin plan's column key cannot see.
+    this.pinPlan = null;
+
     // Render grand total as a sticky pinned footer when pivot is active
     // Skip when grandTotalInRowModel is true (grand total is already in the row model)
     if (this.isActive && this.config.showGrandTotal && this.pivotResult && !this.config.grandTotalInRowModel) {
@@ -717,12 +1000,11 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     // Create footer if it doesn't exist
     if (!this.grandTotalFooter) {
       this.grandTotalFooter = document.createElement('div');
-      this.grandTotalFooter.className = 'pivot-grand-total-footer';
       container.appendChild(this.grandTotalFooter);
     }
 
     // Build the row data for grand total
-    const grandTotalRow: PivotRowData = {
+    const grandTotalRow: pivotRows.PivotRowData = {
       __pivotRowKey: '__grandTotal',
       __pivotLabel: 'Grand Total',
       __pivotIsGrandTotal: true,
@@ -731,7 +1013,9 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     };
 
     // Render the grand total row into the footer
-    renderPivotGrandTotalRow(grandTotalRow, this.grandTotalFooter, this.gridColumns, this.translate);
+    pivotRows.renderPivotGrandTotalRow(grandTotalRow, this.grandTotalFooter, this.gridColumns, this.translate);
+    // The shared row renderer overwrites className, so the footer class is re-added on every render (#634)
+    this.grandTotalFooter.classList.add('pivot-grand-total-footer');
     // Footer is outside the grid's role=grid element — use presentation role
     this.grandTotalFooter.setAttribute('role', 'presentation');
   }
@@ -809,7 +1093,7 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
    */
   private expandAllKeys(): void {
     if (!this.pivotResult) return;
-    const allKeys = getAllGroupKeys(this.pivotResult.rows);
+    const allKeys = pivotEngine.getAllGroupKeys(this.pivotResult.rows);
     for (const key of allKeys) {
       this.expandedKeys.add(key);
     }
@@ -856,7 +1140,7 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     }
     this.isActive = true;
     this.emit<PivotStateChangeDetail>('pivot-state-change', { active: true });
-    this.requestRender();
+    this.requestColumnsRender();
   }
 
   /**
@@ -868,7 +1152,7 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
     this.isActive = false;
     this.pivotResult = null;
     this.emit<PivotStateChangeDetail>('pivot-state-change', { active: false });
-    this.requestRender();
+    this.requestColumnsRender();
   }
 
   /**
@@ -957,11 +1241,14 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
    * Force re-computation of the pivot result.
    *
    * Clears the cached pivot result and triggers a full re-render.
-   * Call this after changing the underlying row data.
+   * Assigning `grid.rows` already rebuilds the pivot, including columns for added or
+   * removed column keys; call this after mutating row objects in place.
    */
   refresh(): void {
     this.pivotResult = null;
-    this.requestRender();
+    this.sourceFieldRows = null;
+    // The pivot columns derive from the rebuilt result, so processColumns must re-run (#605).
+    this.requestColumnsRender();
   }
 
   // #endregion
@@ -1021,8 +1308,9 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
 
   // #region Private Helpers
 
+  /** Rendered (visible, possibly windowed) columns: pivot rows must match the header/template tracks. */
   private get gridColumns(): ColumnConfig[] {
-    return (this.grid.columns ?? []) as ColumnConfig[];
+    return this.visibleColumns;
   }
 
   /**
@@ -1115,7 +1403,14 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
       getAvailableFields: () => this.getAvailableFields(),
     };
 
-    return renderPivotPanel(container, this.config, this.isActive, callbacks, this.translate);
+    return renderPivotPanel(
+      container,
+      this.config,
+      this.isActive,
+      callbacks,
+      this.translate,
+      gridIconHTML(this.grid?.gridConfig?.icons, 'close'),
+    );
   }
 
   private refreshPanel(): void {
@@ -1226,7 +1521,8 @@ export class PivotPlugin extends BaseGridPlugin<PivotConfig> {
   // #region Event Helpers
 
   private emitToggle(key: string, expanded: boolean): void {
-    const flatRow = this.rows.find((r) => (r as PivotDataRow).__pivotRowKey === key) as PivotDataRow | undefined;
+    const flatRow = this.rows.find((r) => (r as pivotEngine.PivotDataRow).__pivotRowKey === key) as
+      pivotEngine.PivotDataRow | undefined;
     this.emit<PivotToggleDetail>('pivot-toggle', {
       key,
       expanded,

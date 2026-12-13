@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleGridKeyDown } from './keyboard';
 import { setRowFlow } from './row-flow';
+import { createIdentityScrollMapping } from './virtualization';
 
 function key(grid: any, k: string, opts: any = {}) {
   const e: any = new KeyboardEvent('keydown', {
@@ -151,10 +152,24 @@ describe('keyboard navigation', () => {
     g._focusRow = 1;
     g._focusCol = 1;
     g.commitActiveRowEdit = vi.fn();
-    key(g, 'Tab');
+    const e = key(g, 'Tab');
     expect(g._focusRow).toBe(1);
     expect(g._focusCol).toBe(1); // stays put
     expect(g.commitActiveRowEdit).toHaveBeenCalledTimes(1);
+    expect(e.defaultPrevented).toBe(false); // native Tab leaves the grid (#746)
+  });
+  it('Tab is only cancelled when it moves focus; it leaves at either end and with no rows (#746)', () => {
+    const g = makeGrid(2, 2);
+    expect(key(g, 'Tab').defaultPrevented).toBe(true);
+    expect(key(g, 'Tab', { shiftKey: true }).defaultPrevented).toBe(true);
+    // First cell: Shift+Tab leaves.
+    expect(key(g, 'Tab', { shiftKey: true }).defaultPrevented).toBe(false);
+    expect([g._focusRow, g._focusCol]).toEqual([0, 0]);
+
+    const empty = makeGrid(0, 3);
+    expect(key(empty, 'Tab').defaultPrevented).toBe(false);
+    expect(key(empty, 'Tab', { shiftKey: true }).defaultPrevented).toBe(false);
+    expect(empty._focusCol).toBe(0); // no phantom column walk
   });
   it('arrow down while editing commits active row edit', () => {
     const g = makeGrid(5, 2);
@@ -293,6 +308,34 @@ describe('keyboard navigation', () => {
       expect(scrollArea.scrollLeft).toBe(500); // 1000 - 500
     });
 
+    it('End key scrolls to inline-end in RTL (#850)', () => {
+      const { grid, scrollArea } = makeGridWithScrollArea();
+      scrollArea.setAttribute('dir', 'rtl');
+      scrollArea.style.direction = 'rtl';
+      scrollArea.scrollLeft = 0;
+      key(grid, 'End');
+      expect(scrollArea.scrollLeft).toBe(-500);
+    });
+
+    it('End key honors a computed LTR override under RTL ancestry (#850)', () => {
+      const { grid, scrollArea } = makeGridWithScrollArea();
+      const ancestry = document.createElement('div');
+      ancestry.setAttribute('dir', 'rtl');
+      const host = document.createElement('div');
+      host.style.direction = 'ltr';
+      ancestry.appendChild(host);
+      host.appendChild(scrollArea);
+      scrollArea.scrollLeft = 0;
+      const styleSpy = vi.spyOn(globalThis, 'getComputedStyle').mockReturnValue({
+        direction: 'ltr',
+      } as CSSStyleDeclaration);
+
+      key(grid, 'End');
+
+      expect(scrollArea.scrollLeft).toBe(500);
+      styleSpy.mockRestore();
+    });
+
     it('Home key scrolls left even when target cell is pinned (would normally skip scroll)', () => {
       const { grid, scrollArea } = makeGridWithScrollArea();
       // Make getHorizontalScrollOffsets return skipScroll: true (as if first column is pinned)
@@ -324,6 +367,19 @@ describe('keyboard navigation', () => {
       expect(grid._focusCol).toBe(9); // 10 cols, last is index 9
       expect(scrollArea.scrollLeft).toBe(500); // 1000 - 500
     });
+
+    it('CTRL+End scrolls to inline-end in RTL (#850)', () => {
+      const { grid, scrollArea } = makeGridWithScrollArea();
+      scrollArea.setAttribute('dir', 'rtl');
+      scrollArea.style.direction = 'rtl';
+      grid._focusRow = 0;
+      grid._focusCol = 0;
+      scrollArea.scrollLeft = 0;
+      key(grid, 'End', { ctrlKey: true });
+      expect(grid._focusRow).toBe(4);
+      expect(grid._focusCol).toBe(9);
+      expect(scrollArea.scrollLeft).toBe(-500);
+    });
   });
 
   describe('cell-activate event', () => {
@@ -351,6 +407,19 @@ describe('keyboard navigation', () => {
       const activateEvent = grid.__events.find((e: CustomEvent) => e.type === 'cell-activate');
       expect(activateEvent).toBeDefined();
       expect(activateEvent.cancelable).toBe(true);
+    });
+
+    it('keyboard cell-activate bubbles and crosses shadow roots like the pointer one', () => {
+      const grid = makeGrid(3, 3);
+      grid._focusRow = 1;
+      grid._focusCol = 1;
+
+      key(grid, 'Enter');
+
+      const activateEvent = grid.__events.find((e: CustomEvent) => e.type === 'cell-activate');
+      expect(activateEvent.detail.trigger).toBe('keyboard');
+      expect(activateEvent.bubbles).toBe(true);
+      expect(activateEvent.composed).toBe(true);
     });
 
     it('prevents keyboard default when event.preventDefault() is called', () => {
@@ -591,6 +660,7 @@ describe('keyboard navigation', () => {
           rowHeight: ROW_H,
           container: scrollEl,
           viewportEl: makeViewportEl(VIEWPORT_H),
+          scrollMapping: createIdentityScrollMapping(),
           start: 0,
           end: 100,
         },
@@ -600,7 +670,7 @@ describe('keyboard navigation', () => {
         },
         dispatchEvent: () => true,
         querySelector: () => null,
-        _getVerticalScrollOffsets: () => offsets ?? { top: 0, bottom: 0 },
+        _pluginManager: { onKeyDown: () => false, getVerticalScrollOffsets: () => offsets ?? { top: 0, bottom: 0 } },
       };
       return { grid, scrollEl };
     }
@@ -613,7 +683,7 @@ describe('keyboard navigation', () => {
       expect(grid._focusRow).toBe(5);
     });
 
-    it('preserves legacy estimated-height focus scrolling with a variable-height cache', () => {
+    it('scrolls focus using measured geometry from the variable-height cache', () => {
       const { grid, scrollEl } = makeVirtualGrid(19, { top: 60, bottom: 24 });
       grid._virtualization.variableHeights = true;
       grid._virtualization.positionCache = grid._rows.map((_: unknown, index: number) => ({
@@ -625,7 +695,7 @@ describe('keyboard navigation', () => {
       key(grid, 'ArrowDown');
 
       expect(grid._focusRow).toBe(20);
-      expect(scrollEl.scrollTop).toBe(354);
+      expect(scrollEl.scrollTop).toBe(580); // 800 + 56 - (300 - 60 - 24) - 60
     });
 
     it('PageDown excludes the band an overlay obscures', () => {
@@ -695,6 +765,21 @@ describe('keyboard navigation', () => {
       expect(grid._focusRow).toBe(4);
       key(grid, 'PageUp');
       expect(grid._focusRow).toBe(3);
+    });
+
+    it('scrolls a variable-height row fully into view using its measured geometry', () => {
+      // Rows are 90px tall: row 4 spans 360..450, below the 300px viewport.
+      // A uniform `index × rowHeight` estimate (120..150) would wrongly treat it as visible.
+      const { grid, scrollEl } = makeVirtualGrid(3);
+      grid._virtualization.variableHeights = true;
+      grid._virtualization.positionCache = grid._rows.map((_: unknown, i: number) => ({
+        offset: i * 90,
+        height: 90,
+        measured: true,
+      }));
+      key(grid, 'ArrowDown');
+      expect(grid._focusRow).toBe(4);
+      expect(scrollEl.scrollTop).toBe(150); // 450 - 300
     });
 
     it('scrolls a row clear of an overlay covering the top of the viewport', () => {

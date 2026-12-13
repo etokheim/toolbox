@@ -25,7 +25,7 @@ function createGridMockForPlugin(rows: Record<string, unknown>[] = [], columns: 
     queryPlugins: () => [],
     addEventListener: vi.fn(),
     removeEventListener: vi.fn(),
-    dispatchEvent: vi.fn(() => true),
+    dispatchEvent: vi.fn((_event: Event) => true),
     requestRender: vi.fn(),
     children: [document.createElement('div')],
     querySelectorAll: () => [],
@@ -33,6 +33,21 @@ function createGridMockForPlugin(rows: Record<string, unknown>[] = [], columns: 
     clientWidth: 800,
     classList: { add: vi.fn(), remove: vi.fn() },
   };
+}
+
+class FakeClipboardItem {
+  constructor(readonly items: Record<string, Blob>) {}
+}
+
+function stubClipboardItemClipboard() {
+  const write = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, 'clipboard', {
+    value: { write, writeText: vi.fn().mockResolvedValue(undefined) },
+    writable: true,
+    configurable: true,
+  });
+  vi.stubGlobal('ClipboardItem', FakeClipboardItem);
+  return write;
 }
 
 /** The `text/plain` the plugin would copy for `rows` × `columns` — the live copy path. */
@@ -274,6 +289,24 @@ describe('clipboard', () => {
       ]);
     });
 
+    it('should preserve quotes inside unquoted values', () => {
+      const text = '5" pipe\t10\n6" pipe\t20';
+
+      expect(parseClipboardText(text, defaultConfig)).toEqual([
+        ['5" pipe', '10'],
+        ['6" pipe', '20'],
+      ]);
+    });
+
+    it('should parse normalized line endings when CRLF is configured', () => {
+      const text = 'a\tb\r\nc\td\r\n';
+
+      expect(parseClipboardText(text, { ...defaultConfig, newline: '\r\n' })).toEqual([
+        ['a', 'b'],
+        ['c', 'd'],
+      ]);
+    });
+
     it('should handle old Mac CR line endings', () => {
       const text = '1\tAlice\r2\tBob';
       const result = parseClipboardText(text, defaultConfig);
@@ -359,9 +392,12 @@ describe('clipboard', () => {
     // Mock grid with the minimal surface defaultPasteHandler touches. Typed via
     // `satisfies Partial<GridElement>` so member shapes stay checked (unlike an
     // `as unknown as` cast), then widened to GridElement for the call.
-    const createMockGrid = (rows: Record<string, unknown>[], columns: ColumnConfig[]): GridElement =>
-      ({
+    const createMockGrid = (rows: Record<string, unknown>[], columns: ColumnConfig[]): GridElement => {
+      let sourceRows = [...rows];
+      const mock = ({
         rows: [...rows],
+        requestRender: vi.fn(),
+        updateRows: vi.fn(),
         effectiveConfig: { columns },
         // Simulate the editing plugin responding to the `getCellEditableResolver`
         // query: it returns a predicate that resolves per-cell editability from
@@ -380,12 +416,135 @@ describe('clipboard', () => {
           return [];
         },
       }) satisfies Partial<GridElement> as GridElement;
+      Object.defineProperty(mock, 'sourceRows', {
+        get: () => sourceRows,
+        set: (value: Record<string, unknown>[]) => {
+          sourceRows = value;
+          mock.rows = value;
+        },
+      });
+      return mock;
+    };
 
     const columns: ColumnConfig[] = [
       { field: 'col1', header: 'Column 1', editable: true },
       { field: 'col2', header: 'Column 2', editable: true },
       { field: 'col3', header: 'Column 3', editable: true },
     ];
+
+    const createFilteredMockGrid = (
+      visibleRows: Record<string, unknown>[],
+      sourceRows: Record<string, unknown>[],
+      serverSideActive = false,
+      effectiveColumns: ColumnConfig[] = columns,
+    ): GridElement =>
+      ({
+        rows: visibleRows,
+        sourceRows,
+        requestRender: vi.fn(),
+        updateRows: vi.fn(),
+        effectiveConfig: { columns: effectiveColumns },
+        getRowId: (row: Record<string, unknown>): string => {
+          if (row.id == null) throw new Error('Missing row id');
+          return String(row.id);
+        },
+        query: <U>(type: string): U[] => {
+          if (type === 'getCellEditableResolver') {
+            return [(_field: string, _row: unknown) => true] as U[];
+          }
+          if (type === 'datasource:is-active') {
+            return [serverSideActive] as U[];
+          }
+          return [];
+        },
+      }) satisfies Partial<GridElement> as GridElement;
+
+    it('preserves filtered-out source rows when pasting an id-less direct write', () => {
+      const filteredOut = { col1: 'HIDDEN', col2: 'KEEP', col3: 'ME' };
+      const visible = { col1: 'VISIBLE', col2: 'OLD', col3: 'ME' };
+      const sourceRows = [filteredOut, visible];
+      const grid = createFilteredMockGrid([visible], sourceRows);
+
+      const detail: PasteDetail = {
+        rows: [['PASTED']],
+        text: 'PASTED',
+        target: { row: 0, col: 0, field: 'col1', bounds: null },
+        fields: ['col1'],
+      };
+
+      defaultPasteHandler(detail, grid);
+
+      expect(grid.sourceRows).toEqual([filteredOut, { col1: 'PASTED', col2: 'OLD', col3: 'ME' }]);
+      expect(grid.rows).toEqual([{ col1: 'PASTED', col2: 'OLD', col3: 'ME' }]);
+    });
+
+    it('appends pasted rows to source rows instead of replacing filtered source rows', () => {
+      const hidden = { col1: 'HIDDEN', col2: 'KEEP', col3: 'ME' };
+      const visible = { col1: 'VISIBLE', col2: 'OLD', col3: 'ME' };
+      const sourceRows = [hidden, visible];
+      const grid = createFilteredMockGrid([visible], sourceRows);
+
+      const detail: PasteDetail = {
+        rows: [['VISIBLE-EDIT'], ['NEW-1'], ['NEW-2']],
+        text: 'VISIBLE-EDIT\nNEW-1\nNEW-2',
+        target: { row: 0, col: 0, field: 'col1', bounds: null },
+        fields: ['col1'],
+      };
+
+      defaultPasteHandler(detail, grid);
+
+      expect(grid.sourceRows).toHaveLength(4);
+      expect(grid.sourceRows[0]).toBe(hidden);
+      expect(grid.sourceRows[1].col1).toBe('VISIBLE-EDIT');
+      expect(grid.sourceRows[2].col1).toBe('NEW-1');
+      expect(grid.sourceRows[3].col1).toBe('NEW-2');
+    });
+
+    it('does not grow server-side source data when sourceRows is empty', () => {
+      const loaded = { col1: 'LOADED', col2: 'OLD', col3: 'ME' };
+      const grid = createFilteredMockGrid([loaded], [], true);
+
+      const detail: PasteDetail = {
+        rows: [['EDITED'], ['PASTED']],
+        text: 'EDITED\nPASTED',
+        target: { row: 0, col: 0, field: 'col1', bounds: null },
+        fields: ['col1'],
+      };
+
+      defaultPasteHandler(detail, grid);
+
+      expect(grid.sourceRows).toEqual([]);
+      expect(grid.rows).toEqual([{ col1: 'EDITED', col2: 'OLD', col3: 'ME' }]);
+    });
+
+    it('writes directly to appended id-backed rows instead of routing empty IDs through updateRows', () => {
+      const sourceRows = [{ id: 1, col1: 'EXISTING' }];
+      const idColumns: ColumnConfig[] = [
+        { field: 'id', header: 'ID', editable: true },
+        { field: 'col1', header: 'Column 1', editable: true },
+        { field: 'col2', header: 'Column 2', editable: true },
+        { field: 'col3', header: 'Column 3', editable: true },
+      ];
+      const grid = createFilteredMockGrid(sourceRows, sourceRows, false, idColumns);
+
+      const detail: PasteDetail = {
+        rows: [['EDITED'], ['APPENDED']],
+        text: 'EDITED\nAPPENDED',
+        target: { row: 0, col: 0, field: 'col1', bounds: null },
+        fields: ['col1'],
+      };
+
+      const updateRows = vi.spyOn(grid, 'updateRows');
+      defaultPasteHandler(detail, grid);
+
+      expect(updateRows).toHaveBeenCalledWith(
+        [{ id: '1', changes: { col1: 'EDITED' } }],
+        'paste',
+      );
+      expect(grid.sourceRows).toHaveLength(2);
+      expect(grid.sourceRows[1].id).toBe('');
+      expect(grid.sourceRows[1].col1).toBe('APPENDED');
+    });
 
     it('should apply paste data starting at target cell', () => {
       const rows = [
@@ -1081,6 +1240,16 @@ describe('clipboard', () => {
     const getPasteHandler = (grid: ReturnType<typeof createGridMockForPlugin>) =>
       grid.addEventListener.mock.calls.find((c: unknown[]) => c[0] === 'paste')?.[1] as (e: ClipboardEvent) => void;
 
+    const emittedPasteDetail = (grid: ReturnType<typeof createGridMockForPlugin>): PasteDetail => {
+      const event = grid.dispatchEvent.mock.calls
+        .map(([dispatchedEvent]) => dispatchedEvent)
+        .find((dispatchedEvent): dispatchedEvent is CustomEvent<PasteDetail> =>
+          dispatchedEvent instanceof CustomEvent && dispatchedEvent.type === 'paste',
+        );
+      if (!event) throw new Error('Expected a paste event');
+      return event.detail;
+    };
+
     const firePaste = (handler: (e: ClipboardEvent) => void, text: string, html?: string) => {
       const dt = new DataTransfer();
       dt.setData('text/plain', text);
@@ -1306,6 +1475,18 @@ describe('clipboard', () => {
       return grid;
     }
 
+    const disjointRanges = [
+      { from: { row: 0, col: 0 }, to: { row: 1, col: 0 } },
+      { from: { row: 2, col: 2 }, to: { row: 3, col: 2 } },
+    ];
+
+    function createDisjointRangeClipboard() {
+      const grid = createRangeSelectionGrid(disjointRanges);
+      const plugin = new ClipboardPlugin();
+      plugin.attach(grid as any);
+      return { grid, plugin };
+    }
+
     it('copies the union bounding box of two disjoint ranges, blanking the gaps', () => {
       const grid = createRangeSelectionGrid([
         { from: { row: 0, col: 0 }, to: { row: 1, col: 0 } },
@@ -1395,45 +1576,21 @@ describe('clipboard', () => {
         writable: true,
         configurable: true,
       });
-      const grid = createRangeSelectionGrid([
-        { from: { row: 0, col: 0 }, to: { row: 1, col: 0 } },
-        { from: { row: 2, col: 2 }, to: { row: 3, col: 2 } },
-      ]);
-      const plugin = new ClipboardPlugin();
-      plugin.attach(grid as any);
+      const { plugin } = createDisjointRangeClipboard();
 
       await expect(plugin.copyRows([0, 3])).resolves.toBe(['a0\tb0\tc0', 'a3\tb3\tc3'].join('\n'));
     });
 
     it('does not mask when the caller supplies explicit columns', () => {
-      const grid = createRangeSelectionGrid([
-        { from: { row: 0, col: 0 }, to: { row: 1, col: 0 } },
-        { from: { row: 2, col: 2 }, to: { row: 3, col: 2 } },
-      ]);
-      const plugin = new ClipboardPlugin();
-      plugin.attach(grid as any);
+      const { plugin } = createDisjointRangeClipboard();
 
       expect(plugin.getSelectionAsText({ columns: ['a'] })).toBe(['a0', 'a1', 'a2', 'a3'].join('\n'));
     });
 
     it('masks the text/html payload identically to text/plain', async () => {
-      const write = vi.fn().mockResolvedValue(undefined);
-      Object.defineProperty(navigator, 'clipboard', {
-        value: { write, writeText: vi.fn().mockResolvedValue(undefined) },
-        writable: true,
-        configurable: true,
-      });
-      class FakeClipboardItem {
-        constructor(readonly items: Record<string, Blob>) {}
-      }
-      vi.stubGlobal('ClipboardItem', FakeClipboardItem);
+      const write = stubClipboardItemClipboard();
 
-      const grid = createRangeSelectionGrid([
-        { from: { row: 0, col: 0 }, to: { row: 1, col: 0 } },
-        { from: { row: 2, col: 2 }, to: { row: 3, col: 2 } },
-      ]);
-      const plugin = new ClipboardPlugin();
-      plugin.attach(grid as any);
+      const { plugin } = createDisjointRangeClipboard();
       await plugin.copy();
 
       const item = write.mock.calls[0][0][0] as FakeClipboardItem;
@@ -1511,6 +1668,77 @@ describe('clipboard', () => {
       const detail = (call![0] as CustomEvent).detail as { rawRows?: unknown[][] };
       expect(detail.rawRows).toEqual([[owners]]);
     });
+
+    it('uses the source HTML payload when another grid has matching text in memory', async () => {
+      const write = stubClipboardItemClipboard();
+
+      try {
+        const columns: ColumnConfig[] = [{ field: 'owners' }];
+        const target = createGridMockForPlugin([{ owners: [{ id: 'target' }] }], columns);
+        const source = createGridMockForPlugin([{ owners: [{ id: 'source' }] }], columns);
+        const targetPlugin = new ClipboardPlugin({ processCell: () => 'same' });
+        const sourcePlugin = new ClipboardPlugin({ processCell: () => 'same' });
+        targetPlugin.attach(target as any);
+        sourcePlugin.attach(source as any);
+        await targetPlugin.copy();
+        const text = await sourcePlugin.copy();
+        const html = await (write.mock.calls[1][0][0] as FakeClipboardItem).items['text/html'].text();
+
+        firePaste(getPasteHandler(target), text, html);
+
+        const detail = emittedPasteDetail(target);
+        expect(detail.rawRows).toEqual([[[{ id: 'source' }]]]);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('prefers a legacy HTML payload without a copy ID over matching local text', async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        writable: true,
+        configurable: true,
+      });
+
+      const columns: ColumnConfig[] = [{ field: 'owners' }];
+      const grid = createGridMockForPlugin([{ owners: [{ id: 'target' }] }], columns);
+      const plugin = new ClipboardPlugin({ processCell: () => 'same' });
+      plugin.attach(grid as any);
+      await plugin.copy();
+
+      const legacyHtml = buildClipboardHtml(null, [['same']], {
+        v: 1,
+        fields: ['owners'],
+        rows: [[{ id: 'source' }]],
+      });
+      firePaste(getPasteHandler(grid), 'same', legacyHtml);
+
+      const detail = emittedPasteDetail(grid);
+      expect(detail.rawRows).toEqual([[{ id: 'source' }]]);
+    });
+
+    it('preserves same-grid Date values when a structured payload is present', async () => {
+      const write = stubClipboardItemClipboard();
+
+      try {
+        const date = new Date('2026-12-09T12:00:00.000Z');
+        const columns: ColumnConfig[] = [{ field: 'createdAt' }];
+        const grid = createGridMockForPlugin([{ createdAt: date }], columns);
+        const plugin = new ClipboardPlugin();
+        plugin.attach(grid as any);
+        const text = await plugin.copy();
+        const html = await (write.mock.calls[0][0][0] as FakeClipboardItem).items['text/html'].text();
+
+        firePaste(getPasteHandler(grid), text, html);
+
+        const detail = emittedPasteDetail(grid);
+        expect(detail.rawRows?.[0][0]).toBeInstanceOf(Date);
+        expect(detail.rawRows?.[0][0]).toEqual(date);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
     // #endregion
 
     it('should copy specific rows via copyRows', async () => {
@@ -1574,7 +1802,7 @@ describe('clipboard', () => {
       expect(result).toBeNull();
     });
 
-    it('should handle onKeyDown for Ctrl+C and preventDefault', () => {
+    it('should handle onKeyDown for Ctrl+C when event.key is uppercase', () => {
       Object.defineProperty(navigator, 'clipboard', {
         value: { writeText: vi.fn().mockResolvedValue(undefined) },
         writable: true,
@@ -1586,8 +1814,9 @@ describe('clipboard', () => {
       const plugin = new ClipboardPlugin();
       const grid = createGridMockForPlugin(rows, columns);
       plugin.attach(grid as any);
+      const copySpy = vi.spyOn(plugin, 'copy').mockResolvedValue('');
 
-      const event = new KeyboardEvent('keydown', { key: 'c', ctrlKey: true });
+      const event = new KeyboardEvent('keydown', { key: 'C', ctrlKey: true });
       const preventSpy = vi.spyOn(event, 'preventDefault');
       const cell = document.createElement('div');
       Object.defineProperty(event, 'target', { value: cell });
@@ -1595,6 +1824,24 @@ describe('clipboard', () => {
       const result = plugin.onKeyDown(event);
       expect(result).toBe(true);
       expect(preventSpy).toHaveBeenCalled();
+      expect(copySpy).toHaveBeenCalled();
+    });
+
+    it('should not handle onKeyDown for Ctrl+Shift+C', () => {
+      const columns: ColumnConfig[] = [{ field: 'name', header: 'Name' }];
+      const rows = [{ name: 'Alice' }];
+      const plugin = new ClipboardPlugin();
+      const grid = createGridMockForPlugin(rows, columns);
+      plugin.attach(grid as any);
+      const copySpy = vi.spyOn(plugin, 'copy');
+
+      const event = new KeyboardEvent('keydown', { key: 'C', ctrlKey: true, shiftKey: true });
+      const preventSpy = vi.spyOn(event, 'preventDefault');
+      Object.defineProperty(event, 'target', { value: document.createElement('div') });
+
+      expect(plugin.onKeyDown(event)).toBe(false);
+      expect(preventSpy).not.toHaveBeenCalled();
+      expect(copySpy).not.toHaveBeenCalled();
     });
 
     it('should not handle onKeyDown for non-copy keys', () => {
@@ -1700,6 +1947,29 @@ describe('clipboard', () => {
 
       const text = plugin.getSelectionAsText();
       expect(text).toBe('Active Badge');
+    });
+
+    it('should read renderer text for a quoted data-derived field', () => {
+      const field = '24" monitor|c1';
+      const columns: ColumnConfig[] = [
+        { field, header: 'Monitor', renderer: () => document.createElement('span') },
+      ];
+      const rows = [{ [field]: 'active' }];
+      const host = document.createElement('div');
+      const cell = document.createElement('div');
+      cell.className = 'cell';
+      cell.setAttribute('data-row', '0');
+      cell.setAttribute('data-field', field);
+      cell.textContent = 'Active Badge';
+      host.appendChild(cell);
+      const grid = {
+        ...createGridMockForPlugin(rows, columns),
+        _hostElement: host,
+      };
+      const plugin = new ClipboardPlugin();
+      plugin.attach(grid as any);
+
+      expect(plugin.getSelectionAsText()).toBe('Active Badge');
     });
 
     it('should exclude a custom cell loader from DOM text of a loading renderer cell', () => {

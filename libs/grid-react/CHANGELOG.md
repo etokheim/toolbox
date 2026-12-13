@@ -1,5 +1,48 @@
 # Changelog
 
+## [2.6.9](https://github.com/OysteinAmundsen/toolbox/compare/grid-react-2.6.8...grid-react-2.6.9) (2026-12-04)
+
+
+### Bug Fixes
+
+* **grid-react/grid-vue:** key GridTypeProvider defaults per grid element ([#957](https://github.com/OysteinAmundsen/toolbox/issues/957)) ([#962](https://github.com/OysteinAmundsen/toolbox/issues/962)) ([ea35048](https://github.com/OysteinAmundsen/toolbox/commit/ea35048cf95b42f043354fba00986bf97a9fc86d))
+* **grid-react:** apply columns-prop renderers, GridTypeProvider format and deprecate onRowsChange ([#828](https://github.com/OysteinAmundsen/toolbox/issues/828)) ([#944](https://github.com/OysteinAmundsen/toolbox/issues/944)) ([6cd254a](https://github.com/OysteinAmundsen/toolbox/commit/6cd254a4a473692d1a1476f1d16db29fd1042bee))
+* **grid-react:** portal config renderers into the owning grid when several DataGrids are mounted ([#826](https://github.com/OysteinAmundsen/toolbox/issues/826)) ([#946](https://github.com/OysteinAmundsen/toolbox/issues/946)) ([f1939f7](https://github.com/OysteinAmundsen/toolbox/commit/f1939f780a258b3a08330b86eda03208f08a10c6))
+* **grid-react:** support explicit grid targets for feature hooks ([#827](https://github.com/OysteinAmundsen/toolbox/issues/827)) ([#984](https://github.com/OysteinAmundsen/toolbox/issues/984)) ([0c1d974](https://github.com/OysteinAmundsen/toolbox/commit/0c1d974e0667582619b4dcc5a4c849871170118b))
+* **grid-vue:** resolve the grid for composables called in the component that renders TbwGrid ([#834](https://github.com/OysteinAmundsen/toolbox/issues/834)) ([#945](https://github.com/OysteinAmundsen/toolbox/issues/945)) ([99cf9e0](https://github.com/OysteinAmundsen/toolbox/commit/99cf9e0b56a3b8c965c49dd40273b69d62ea0707))
+* **grid:** apply adapter type defaults' width, cellClass and other column keys ([#942](https://github.com/OysteinAmundsen/toolbox/issues/942)) ([#956](https://github.com/OysteinAmundsen/toolbox/issues/956)) ([628912f](https://github.com/OysteinAmundsen/toolbox/commit/628912f094ec62eb875ac694d06b310a93ff22f5))
+* **grid:** make every plugin icon themable; submenu arrow supports -mask ([#938](https://github.com/OysteinAmundsen/toolbox/issues/938)) ([#941](https://github.com/OysteinAmundsen/toolbox/issues/941)) ([292ba97](https://github.com/OysteinAmundsen/toolbox/commit/292ba97e2e1ce6ba5d89cce460c765432b8fcf0a))
+
+## [2.6.8](https://github.com/OysteinAmundsen/toolbox/compare/grid-react-2.6.7...grid-react-2.6.8) (2026-12-03)
+
+
+### Bug Fixes
+
+* **grid-react:** preserve DataGrid config with JSX children ([#823](https://github.com/OysteinAmundsen/toolbox/issues/823)) ([#898](https://github.com/OysteinAmundsen/toolbox/issues/898)) ([5d3924f](https://github.com/OysteinAmundsen/toolbox/commit/5d3924fc816b40feaaa0ee35c2ed231d8f2f19c6))
+* **grid-react:** return no editor when GridColumn has none ([#822](https://github.com/OysteinAmundsen/toolbox/issues/822)) ([#904](https://github.com/OysteinAmundsen/toolbox/issues/904)) ([faaf44f](https://github.com/OysteinAmundsen/toolbox/commit/faaf44f9016f27e0f9b9784b694e13a45ef76ad8))
+
+## [2.6.7](https://github.com/OysteinAmundsen/toolbox/compare/grid-react-2.6.6...grid-react-2.6.7) (2026-11-27)
+
+
+### Bug Fixes
+
+* **grid-angular/grid-react:** clear disabled features ([#684](https://github.com/OysteinAmundsen/toolbox/issues/684)) ([#699](https://github.com/OysteinAmundsen/toolbox/issues/699)) ([44187a9](https://github.com/OysteinAmundsen/toolbox/commit/44187a9813b98781b94801e14c2e178cafa3f3b6))
+* **grid-react:** refresh feature callbacks without losing state ([#685](https://github.com/OysteinAmundsen/toolbox/issues/685)) ([#700](https://github.com/OysteinAmundsen/toolbox/issues/700)) ([3074a41](https://github.com/OysteinAmundsen/toolbox/commit/3074a41e9d95f160cfd7cb67cbdad2eadfacf635))
+
+## [2.6.6](https://github.com/OysteinAmundsen/toolbox/compare/grid-react-2.6.5...grid-react-2.6.6) (2026-11-17)
+
+
+### Bug Fixes
+
+* **grid:** keep omitted light-DOM sortable undefined so column and type defaults apply ([#661](https://github.com/OysteinAmundsen/toolbox/issues/661)) ([0ee4647](https://github.com/OysteinAmundsen/toolbox/commit/0ee4647a0234f9317c451571e8afb67f57aca79f))
+
+## [2.6.5](https://github.com/OysteinAmundsen/toolbox/compare/grid-react-2.6.4...grid-react-2.6.5) (2026-11-16)
+
+
+### Bug Fixes
+
+* **grid/grid-react/grid-vue:** emit ESM-valid .js specifiers in published .d.ts for node16/nodenext ([#659](https://github.com/OysteinAmundsen/toolbox/issues/659)) ([#660](https://github.com/OysteinAmundsen/toolbox/issues/660)) ([ab17ae9](https://github.com/OysteinAmundsen/toolbox/commit/ab17ae9b7e456d9504b202f861d86706079ae081))
+
 ## [2.6.4](https://github.com/OysteinAmundsen/toolbox/compare/grid-react-2.6.3...grid-react-2.6.4) (2026-10-23)
 
 

@@ -41,7 +41,10 @@ async function setup(columns: Partial<ColumnConfig<Row>>[], dir?: 'rtl') {
   mockLayout();
   const editing = new EditingPlugin<Row>();
   const grid = document.createElement(DataGridElement.activeTag) as DataGridElement<Row>;
-  if (dir) grid.setAttribute('dir', dir);
+  if (dir) {
+    grid.setAttribute('dir', dir);
+    grid.style.direction = dir;
+  }
   grid.gridConfig = {
     getRowId: (row) => row.id,
     plugins: [editing],

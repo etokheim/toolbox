@@ -3,9 +3,18 @@
  * and edit lifecycle triggers while respecting active form field interactions.
  */
 import { FOCUSABLE_EDITOR_SELECTOR, GridClasses } from '../constants';
-import type { GridHost } from '../types';
+import type { CellClickEvent } from '../plugin/types';
+import type { CellActivateTrigger, ColumnConfig, GridHost, ScrollToRowOptions } from '../types';
 import { disclosureNavigationCell, isControlEvent } from './control-lifecycle';
-import { clearCellFocus, getColIndexFromCell, getRowIndexFromCell, isRTL } from './utils';
+import {
+  clearCellFocus,
+  getColIndexFromCell,
+  getRowIndexFromCell,
+  indexOfColumn,
+  isHeaderControlEvent,
+  isOwnTarget,
+  isRTL,
+} from './utils';
 import { readCellField } from './value-accessor';
 import { fromVirtualScrollTop, getRowIndexAtOffset, toVirtualScrollTop } from './virtualization';
 import { getRowWindow } from './row-window';
@@ -42,6 +51,9 @@ function shouldIgnoreKeyDown(grid: GridHost, e: KeyboardEvent, target: HTMLEleme
   // user's actual interaction target on the very next render cycle.
   // Cells and the grid host itself remain valid navigation targets.
   if (target && target !== grid && !target.closest?.('.rows-body')) return true;
+  // Same for a control rendered in a header cell (filter input, button): column navigation may
+  // re-render the header (a column window reveal, #640) and detach it mid-key.
+  if (isHeaderControlEvent(e)) return true;
 
   if (isFormField(target)) {
     switch (e.key) {
@@ -68,39 +80,75 @@ function shouldIgnoreKeyDown(grid: GridHost, e: KeyboardEvent, target: HTMLEleme
   return isRowEditing(grid) && colType === 'select' && (e.key === 'ArrowDown' || e.key === 'ArrowUp');
 }
 
-/** Tab / Shift+Tab: advance one cell, wrapping to the next/previous row. */
-function navigateTab(grid: GridHost, e: KeyboardEvent, maxRow: number, maxCol: number): void {
-  e.preventDefault();
-  if (!e.shiftKey) {
-    if (grid._focusCol < maxCol) {
-      grid._focusCol += 1;
-      return;
-    }
-    tryCommitEdit(grid);
-    if (grid._focusRow < maxRow) {
+/**
+ * Tab / Shift+Tab: advance one cell, wrapping to the next/previous row. Returns `false` (default
+ * NOT prevented) past the last/first cell or with no rows, so Tab leaves the grid (#746, SC 2.1.2).
+ */
+function navigateTab(grid: GridHost, e: KeyboardEvent, maxRow: number): boolean {
+  if (maxRow < 0) return false;
+  const forward = !e.shiftKey;
+  if (!stepColumn(grid, forward ? 1 : -1)) {
+    if (forward) {
+      tryCommitEdit(grid);
+      if (grid._focusRow >= maxRow) return false;
       grid._focusRow += 1;
-      grid._focusCol = 0;
+      focusEdgeColumn(grid, false);
+    } else {
+      if (grid._focusRow <= 0) return false;
+      if (grid._activeEditRows === grid._focusRow) tryCommitEdit(grid);
+      grid._focusRow -= 1;
+      focusEdgeColumn(grid, true);
     }
-    return;
   }
-  if (grid._focusCol > 0) {
-    grid._focusCol -= 1;
-  } else if (grid._focusRow > 0) {
-    if (grid._activeEditRows === grid._focusRow) tryCommitEdit(grid);
-    grid._focusRow -= 1;
-    grid._focusCol = maxCol;
-  }
+  e.preventDefault();
+  return true;
 }
 
 /**
  * ArrowLeft/ArrowRight. `towardEnd` is the LOGICAL direction (ArrowRight); in
  * RTL the physical arrow maps to the opposite column index.
  */
-function navigateHorizontal(grid: GridHost, e: KeyboardEvent, maxCol: number, towardEnd: boolean): void {
+function navigateHorizontal(grid: GridHost, e: KeyboardEvent, towardEnd: boolean): void {
   const forward = isRTL(grid) ? !towardEnd : towardEnd;
-  grid._focusCol = forward ? Math.min(maxCol, grid._focusCol + 1) : Math.max(0, grid._focusCol - 1);
+  stepColumn(grid, forward ? 1 : -1);
   e.preventDefault();
 }
+
+// #region Column stepping
+// Column windowing (ColumnVirtualization) renders a window plus always-rendered pinned columns, so
+// `_focusCol ± 1` skips every column outside the window or jumps into a pinned one (#633, #640).
+// Horizontal moves step the full visible list by column identity (columns may share a field);
+// `_focusColumn` reveals and resolves the target. Hosts without it (unit-test mocks) step the
+// rendered index.
+
+/** Visible columns in display order, never narrowed by column windowing. */
+function fullColumns(grid: GridHost): readonly ColumnConfig[] {
+  return grid._focusColumn ? (grid._columns ?? []).filter((c) => !c.hidden) : grid._visibleColumns;
+}
+
+/** Focus `columns[index]` (a {@link fullColumns} list). */
+function focusFullColumn(grid: GridHost, columns: readonly ColumnConfig[], index: number): void {
+  if (grid._focusColumn) grid._focusColumn(columns[index]);
+  else grid._focusCol = index;
+}
+
+/** Move focus `delta` columns; `false` (focus unchanged) past either end. */
+function stepColumn(grid: GridHost, delta: number): boolean {
+  const columns = fullColumns(grid);
+  const focused = grid._visibleColumns[grid._focusCol];
+  const from = grid._focusColumn ? (focused ? indexOfColumn(columns, focused) : -1) : grid._focusCol;
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= columns.length) return false;
+  focusFullColumn(grid, columns, to);
+  return true;
+}
+
+/** Focus the first or last column of the whole grid. */
+function focusEdgeColumn(grid: GridHost, toEnd: boolean): void {
+  const columns = fullColumns(grid);
+  if (columns.length > 0) focusFullColumn(grid, columns, toEnd ? columns.length - 1 : 0);
+}
+// #endregion
 
 /** Commit any active row edit, then focus the first/last row (column unchanged). */
 function jumpToRowEdge(grid: GridHost, maxRow: number, toEnd: boolean): void {
@@ -127,7 +175,7 @@ function pageTargetRow(grid: GridHost, maxRow: number, down: boolean): number {
   const virt = grid._virtualization;
   const viewportH =
     getRowWindow(grid)?.pageHeight?.() ?? virt?.viewportEl?.clientHeight ?? virt?.container?.clientHeight ?? 0;
-  const offsets = grid._getVerticalScrollOffsets?.(from);
+  const offsets = grid._pluginManager?.getVerticalScrollOffsets(from);
   const usable = viewportH - Math.max(0, offsets?.top ?? 0) - Math.max(0, offsets?.bottom ?? 0);
   const pc = virt?.variableHeights ? virt.positionCache : null;
   let target: number;
@@ -144,36 +192,48 @@ function pageTargetRow(grid: GridHost, maxRow: number, down: boolean): number {
 }
 
 /** Home/End (plus Ctrl/Cmd variants which also jump to the first/last row). */
-function navigateRowEdge(grid: GridHost, e: KeyboardEvent, maxRow: number, maxCol: number, toEnd: boolean): void {
+function navigateRowEdge(grid: GridHost, e: KeyboardEvent, maxRow: number, toEnd: boolean): void {
   if (e.ctrlKey || e.metaKey) jumpToRowEdge(grid, maxRow, toEnd);
-  grid._focusCol = toEnd ? maxCol : 0;
+  focusEdgeColumn(grid, toEnd);
   e.preventDefault();
   ensureCellVisible(grid, toEnd ? { forceScrollRight: true } : { forceScrollLeft: true });
 }
 
-/** Dispatch the unified `cell-activate` event. Returns true when cancelled. */
-function emitCellActivate(grid: GridHost, e: KeyboardEvent): boolean {
-  const rowIndex = grid._focusRow;
-  const colIndex = grid._focusCol;
+/**
+ * Dispatch the unified, cancelable `cell-activate` event — ONE payload shape for
+ * pointer (`grid.ts#_dispatchCellClick`) and keyboard (Enter) activation, both
+ * bubbling + composed. Returns the activation detail (without `trigger`, reused as
+ * the plugin `CellClickEvent`), or `undefined` when a listener cancelled it.
+ */
+export function dispatchCellActivate(
+  grid: GridHost,
+  rowIndex: number,
+  colIndex: number,
+  cellEl: HTMLElement | null,
+  trigger: CellActivateTrigger,
+  originalEvent: MouseEvent | KeyboardEvent,
+): CellClickEvent | undefined {
   const column = grid._visibleColumns[colIndex];
   const row = grid._rows[rowIndex];
   const field = column?.field ?? '';
+  const detail = {
+    row,
+    rowIndex,
+    colIndex,
+    column,
+    field,
+    value: field && row ? readCellField(row, field) : undefined,
+    cellEl,
+    originalEvent,
+  } as CellClickEvent;
   const activateEvent = new CustomEvent('cell-activate', {
     cancelable: true,
-    detail: {
-      rowIndex,
-      colIndex,
-      column,
-      field,
-      value: field && row ? readCellField(row, field) : undefined,
-      row,
-      cellEl: grid.querySelector(`[data-row="${rowIndex}"][data-col="${colIndex}"]`) as HTMLElement | undefined,
-      trigger: 'keyboard' as const,
-      originalEvent: e,
-    },
+    bubbles: true,
+    composed: true,
+    detail: { ...detail, trigger },
   });
   grid.dispatchEvent(activateEvent);
-  return activateEvent.defaultPrevented;
+  return activateEvent.defaultPrevented ? undefined : detail;
 }
 
 export function handleGridKeyDown(grid: GridHost, e: KeyboardEvent): void {
@@ -184,21 +244,35 @@ export function handleGridKeyDown(grid: GridHost, e: KeyboardEvent): void {
     grid._focusRow = getRowIndexFromCell(cell);
     grid._focusCol = getColIndexFromCell(cell);
     // Shift+←/→ on a disclosure is a recursive toggle request; let the owning plugin claim it.
-    if (e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && grid._dispatchKeyDown?.(e)) return;
+    if (e.shiftKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && grid._pluginManager?.onKeyDown(e)) return;
   }
-  // Dispatch to plugin system first - if any plugin handles it, stop here
-  if (!controlEvent && grid._dispatchKeyDown?.(e)) return;
-
   const path = e.composedPath?.() ?? [];
   const target = (path.length ? path[0] : e.target) as HTMLElement | null;
-  if (shouldIgnoreKeyDown(grid, e, target)) return;
+
+  // A key pressed inside a nested grid (its host, or any cell/editor within it)
+  // bubbles up here through the light DOM; it belongs to that grid and its
+  // plugins, so neither our plugins nor our navigation may act on it (#585).
+  // Resolved from the EVENT (dispatch-time path): the child's own handler ran
+  // first and may already have torn the target out of the DOM.
+  if (!isOwnTarget(grid._hostElement, e)) return;
+
+  // Dispatch to plugin system first - if any plugin handles it, stop here
+  if (!controlEvent && grid._pluginManager?.onKeyDown(e)) return;
+
+  // A plugin can re-render the body cell the key came from (ColumnVirtualization revealing an
+  // off-window focused column, #633): it was a navigation target, so navigate from the host instead.
+  const navTarget = target?.isConnected === false && target.hasAttribute?.('data-row') ? grid : target;
+  if (shouldIgnoreKeyDown(grid, e, navTarget)) return;
+
+  // Still parked: the focused column is scrolled out of a column window and the key came from a
+  // control or the header, so there is no rendered focused cell to navigate from (#633).
+  if (grid._focusCol < 0) return;
 
   const maxRow = grid._rows.length - 1;
-  const maxCol = grid._visibleColumns.length - 1;
 
   switch (e.key) {
     case 'Tab':
-      navigateTab(grid, e, maxRow, maxCol);
+      if (!navigateTab(grid, e, maxRow)) return;
       break;
     case 'ArrowDown':
       navigateVertical(grid, e, maxRow, true);
@@ -207,16 +281,16 @@ export function handleGridKeyDown(grid: GridHost, e: KeyboardEvent): void {
       navigateVertical(grid, e, maxRow, false);
       break;
     case 'ArrowRight':
-      navigateHorizontal(grid, e, maxCol, true);
+      navigateHorizontal(grid, e, true);
       break;
     case 'ArrowLeft':
-      navigateHorizontal(grid, e, maxCol, false);
+      navigateHorizontal(grid, e, false);
       break;
     case 'Home':
-      navigateRowEdge(grid, e, maxRow, maxCol, false);
+      navigateRowEdge(grid, e, maxRow, false);
       return;
     case 'End':
-      navigateRowEdge(grid, e, maxRow, maxCol, true);
+      navigateRowEdge(grid, e, maxRow, true);
       return;
     case 'PageDown':
       grid._focusRow = pageTargetRow(grid, maxRow, true);
@@ -228,12 +302,16 @@ export function handleGridKeyDown(grid: GridHost, e: KeyboardEvent): void {
       break;
     // NOTE: Enter is normally handled by EditingPlugin. If no plugin handled
     // it, dispatch the unified cell-activate event for custom handling.
-    case 'Enter':
-      if (emitCellActivate(grid, e)) {
+    case 'Enter': {
+      const rowIndex = grid._focusRow;
+      const colIndex = grid._focusCol;
+      const cellEl = grid.querySelector<HTMLElement>(`[data-row="${rowIndex}"][data-col="${colIndex}"]`);
+      if (!dispatchCellActivate(grid, rowIndex, colIndex, cellEl, 'keyboard', e)) {
         e.preventDefault();
         return;
       }
       break;
+    }
     default:
       return;
   }
@@ -255,50 +333,79 @@ interface EnsureCellVisibleOptions {
 }
 
 /**
- * Vertical: scroll the virtualized container so the focused row is in view.
+ * Scroll the virtualized container so row `rowIndex` lands inside the visible
+ * band — shared by keyboard navigation (`'nearest'`) and `grid.scrollToRow()`.
  *
- * `y` is in raw row-content space (rowHeight × index). Above the browser height
- * cap (#326), `scrollEl.scrollTop` is in clamped spacer space — the two
- * coordinate systems are not interchangeable, so translate scrollTop into
- * virtual space for the comparison and back into native space when writing.
- * For sub-cap datasets the mapping is identity, so this is a no-op.
+ * Row geometry comes from the position cache when variable heights are on.
+ * Above the browser height cap (#326) native `scrollTop` is in clamped spacer
+ * space, so it is translated into virtual row-content space for the
+ * comparison and back into native space when writing (identity below the cap).
  *
  * Plugins that paint over the viewport (sticky rows) report the space they
- * obscure via `_getVerticalScrollOffsets`, so the row lands clear of the
+ * obscure via `getVerticalScrollOffsets`, so the row lands clear of the
  * overlay instead of underneath it — WCAG 2.2 SC 2.4.11 Focus Not Obscured.
  */
-function scrollFocusedRowIntoView(grid: GridHost): void {
-  if (getRowWindow(grid)) {
-    grid.scrollToRow?.(grid._focusRow);
+export function scrollRowIntoView(grid: GridHost, rowIndex: number, options?: ScrollToRowOptions): void {
+  const reveal = getRowWindow(grid)?.reveal;
+  if (reveal) {
+    reveal(rowIndex, options);
     return;
   }
-  if (!grid._virtualization?.enabled) return;
-  const { rowHeight, container, viewportEl, scrollMapping } = grid._virtualization;
+  const virt = grid._virtualization;
+  if (!virt?.enabled) return;
   // container is the faux scrollbar element that handles actual scrolling;
   // viewportEl is the visible area element that has the correct height.
-  const scrollEl = container as HTMLElement | undefined;
-  const visibleHeight = viewportEl?.clientHeight ?? scrollEl?.clientHeight ?? 0;
-  if (!scrollEl || visibleHeight <= 0) return;
+  const scrollEl = virt.container as HTMLElement | undefined;
+  const totalRows = grid._rows.length;
+  if (!scrollEl || !totalRows) return;
 
-  const offsets = grid._getVerticalScrollOffsets?.(grid._focusRow) ?? { top: 0, bottom: 0 };
+  const idx = Math.max(0, Math.min(rowIndex, totalRows - 1));
+  // Scoped non-data gaps need the position cache even with uniform row heights.
+  const pc = virt.variableHeights || getRowFlow(grid) ? virt.positionCache : null;
+  const rowTop = pc?.[idx] ? pc[idx].offset : idx * virt.rowHeight;
+  const rowH = pc?.[idx] ? pc[idx].height : virt.rowHeight;
+
+  const viewportH = virt.viewportEl?.clientHeight ?? scrollEl.clientHeight ?? 0;
+  if (viewportH <= 0) return;
+
+  const offsets = grid._pluginManager?.getVerticalScrollOffsets(idx) ?? { top: 0, bottom: 0 };
   if (offsets.skipScroll) return;
   // A malformed or oversized report must never invert the visible band.
-  const top = Math.max(0, offsets.top);
-  const bottom = Math.max(0, offsets.bottom);
-  const usableHeight = visibleHeight - top - bottom;
-  if (usableHeight <= 0) return;
+  const obscuredTop = Math.max(0, offsets.top);
+  const usableH = viewportH - obscuredTop - Math.max(0, offsets.bottom);
+  if (usableH <= 0) return;
 
-  // Scoped non-data gaps require the same row geometry as public reveal.
-  const position = getRowFlow(grid) ? grid._virtualization.positionCache?.[grid._focusRow] : undefined;
-  const y = position?.offset ?? grid._focusRow * rowHeight;
-  const height = position?.height ?? rowHeight;
-  const virtualScrollTop = scrollMapping ? toVirtualScrollTop(scrollEl.scrollTop, scrollMapping) : scrollEl.scrollTop;
-  if (y < virtualScrollTop + top) {
-    const target = Math.max(0, y - top);
-    scrollEl.scrollTop = scrollMapping ? fromVirtualScrollTop(target, scrollMapping) : target;
-  } else if (y + height > virtualScrollTop + top + usableHeight) {
-    const target = Math.max(0, y - usableHeight + height - top);
-    scrollEl.scrollTop = scrollMapping ? fromVirtualScrollTop(target, scrollMapping) : target;
+  const viewTop = toVirtualScrollTop(scrollEl.scrollTop, virt.scrollMapping) + obscuredTop;
+  const rowBottom = rowTop + rowH;
+
+  let target: number;
+  switch (options?.align) {
+    case 'start':
+      target = rowTop - obscuredTop;
+      break;
+    case 'center':
+      target = rowTop - obscuredTop - usableH / 2 + rowH / 2;
+      break;
+    case 'end':
+      target = rowBottom - usableH - obscuredTop;
+      break;
+    default:
+      // 'nearest': already fully visible → no scroll; else minimum movement.
+      if (rowTop >= viewTop && rowBottom <= viewTop + usableH) return;
+      target = rowTop < viewTop ? rowTop - obscuredTop : rowBottom - usableH - obscuredTop;
+  }
+
+  // Translate from virtual row-content space into native scrollTop (clamped spacer space).
+  const nativeTarget = fromVirtualScrollTop(Math.max(0, target), virt.scrollMapping);
+
+  // An explicit `behavior: 'smooth'` still yields to the user's motion preference.
+  if (
+    options?.behavior === 'smooth' &&
+    getComputedStyle(grid).getPropertyValue('--tbw-animation-enabled').trim() !== '0'
+  ) {
+    scrollEl.scrollTo({ top: nativeTarget, behavior: 'smooth' });
+  } else {
+    scrollEl.scrollTop = nativeTarget;
   }
 }
 
@@ -308,17 +415,24 @@ function scrollFocusedRowIntoView(grid: GridHost): void {
  */
 function findFocusedCell(grid: GridHost): { rowEl: HTMLElement | null; cell: HTMLElement } | undefined {
   const rowIndex = grid._focusRow;
-  const rowEl = grid.findRenderedRowElement
-    ? grid.findRenderedRowElement(rowIndex)
-    : (grid._bodyEl.querySelectorAll('.data-grid-row')[
-        rowIndex - (grid._virtualization.start ?? 0)
-      ] as HTMLElement | null);
+  // -1: the focused column is scrolled out of a column window, so no rendered cell holds focus.
+  if (grid._focusCol < 0) return undefined;
+  let rowEl: HTMLElement | null;
+  if (grid.findRenderedRowElement) {
+    rowEl = grid.findRenderedRowElement(rowIndex);
+  } else {
+    const vStart = grid._virtualization.start ?? 0;
+    const vEnd = grid._virtualization.end ?? grid._rows.length;
+    if (rowIndex < vStart || rowIndex >= vEnd) return undefined;
+    // Own rows only (`:scope >`): a nested grid's rows would shift the index (#581).
+    rowEl = grid._bodyEl.querySelectorAll(':scope > .data-grid-row')[rowIndex - vStart] as HTMLElement | null;
+  }
   // Try exact column match first, then query by data-col, then fall back to the
   // first cell (full-width group rows).
   let cell = rowEl?.children[grid._focusCol] as HTMLElement | undefined;
   if (!cell || !cell.classList?.contains('cell')) {
-    cell = (rowEl?.querySelector(`.cell[data-col="${grid._focusCol}"]`) ?? rowEl?.querySelector('.cell[data-col]')) as
-      HTMLElement | undefined;
+    cell = (rowEl?.querySelector(`:scope > .cell[data-col="${grid._focusCol}"]`) ??
+      rowEl?.querySelector(':scope > .cell[data-col]')) as HTMLElement | undefined;
   }
   return cell ? { rowEl: rowEl ?? null, cell } : undefined;
 }
@@ -339,14 +453,15 @@ function scrollCellIntoViewHorizontally(
     return;
   }
   if (options?.forceScrollRight) {
-    scrollArea.scrollLeft = scrollArea.scrollWidth - scrollArea.clientWidth;
+    const maxScroll = scrollArea.scrollWidth - scrollArea.clientWidth;
+    scrollArea.scrollLeft = isRTL(scrollArea) ? -maxScroll : maxScroll;
     return;
   }
 
   // Plugins (e.g. pinned columns) report how much of the scroll area they
   // obscure, and whether the focused cell should skip scrolling entirely
   // (pinned cells are always visible).
-  const offsets = grid._getHorizontalScrollOffsets?.(rowEl ?? undefined, cell) ?? { left: 0, right: 0 };
+  const offsets = grid._pluginManager?.getHorizontalScrollOffsets(rowEl ?? undefined, cell) ?? { left: 0, right: 0 };
   if (offsets.skipScroll) return;
 
   const cellRect = cell.getBoundingClientRect();
@@ -421,17 +536,22 @@ function applyFocusTarget(grid: GridHost, cell: HTMLElement, isEditing: boolean)
  * and apply visual focus styling / tabindex management.
  */
 export function ensureCellVisible(grid: GridHost, options?: EnsureCellVisibleOptions): void {
-  scrollFocusedRowIntoView(grid);
+  scrollRowIntoView(grid, grid._focusRow);
 
   const isEditing = isRowEditing(grid) || !!grid._isGridEditMode;
   // Skip refreshVirtualWindow when in edit mode to avoid wiping editors
   if (!isEditing) grid.refreshVirtualWindow(false);
 
   clearCellFocus(grid._bodyEl);
-  // Clear previous aria-selected markers
-  Array.from(grid._bodyEl.querySelectorAll('[aria-selected="true"]')).forEach((el) => {
-    el.setAttribute('aria-selected', 'false');
-  });
+  // Clear previous aria-selected markers on own rows/cells only — a nested grid
+  // (detail panel, cell renderer) owns its own markers (#581).
+  grid._bodyEl
+    .querySelectorAll(
+      ':scope > .data-grid-row[aria-selected="true"], :scope > .data-grid-row > .cell[aria-selected="true"]',
+    )
+    .forEach((el) => {
+      el.setAttribute('aria-selected', 'false');
+    });
 
   const focused = findFocusedCell(grid);
   if (!focused) return;

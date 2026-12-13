@@ -26,6 +26,7 @@
     },
     "build": {
       "outputs": ["{projectRoot}/{options.outDir}", "{workspaceRoot}/dist/libs/grid-react"],
+      "inputs": ["production", "^production", "{workspaceRoot}/tools/vite-dts-esm-specifiers.mts"],
       "defaultConfiguration": "production",
       "dependsOn": [
         "typecheck",
@@ -56,6 +57,13 @@
       }
     },
     "test": {
+      "inputs": [
+        "default",
+        "^production",
+        { "externalDependencies": ["vitest"] },
+        "{workspaceRoot}/libs/grid-vue/src/lib/feature-prop-keys.ts",
+        "{workspaceRoot}/libs/grid-angular/src/lib/directives/grid.directive.ts"
+      ],
       "outputs": ["{projectRoot}/{options.coverage.reportsDirectory}", "{workspaceRoot}/coverage/libs/grid-react"],
       "options": {
         "passWithNoTests": true,
@@ -75,8 +83,9 @@
     },
     "typedoc": {
       "command": "bunx typedoc --options typedoc.json && bun run scripts/typedoc-to-mdx.ts",
-      "dependsOn": ["grid:build"],
+      "dependsOn": ["grid:build", "grid:typedoc"],
       "inputs": [
+        { "dependentTasksOutputFiles": "**/api-generated/api.json" },
         "{projectRoot}/src/**/*.ts",
         "{projectRoot}/src/**/*.tsx",
         "{projectRoot}/typedoc.json",

@@ -30,6 +30,7 @@ import {
   suppressNextClick,
 } from './column-drag';
 import { LIFTED, LivePreviewStyle } from './live-preview-style';
+import { dataFieldSelector } from '../shared/data-field-selector';
 import styles from './reorder.css?inline';
 import type { ColumnMoveDetail, ReorderConfig } from './types';
 
@@ -188,13 +189,25 @@ export class ReorderPlugin extends BaseGridPlugin<ReorderConfig> {
     if (query.type === QUERY_GET_CONTEXT_MENU_ITEMS) {
       const params = query.context as ContextMenuParams | undefined;
       if (!params?.isHeader) return undefined;
-      return this.#moveActions(params.field)?.map((action, i): HeaderContextMenuItem => ({
-        id: `reorder-${i}`,
-        label: action.label,
-        disabled: action.disabled,
-        action: action.run,
-        order: MOVE_ITEM_ORDER + i,
-      }));
+      const actions = this.#moveActions(params.field);
+      if (!actions) return undefined;
+      // One slot (#922): the four moves live in a flyout.
+      return [
+        {
+          id: 'reorder/move',
+          label: this.t('reorderColumns.moveColumn', 'Move Column'),
+          order: MOVE_ITEM_ORDER,
+          action: () => undefined,
+          subMenu: actions.map(
+            (action, i): HeaderContextMenuItem => ({
+              id: `reorder-${i}`,
+              label: action.label,
+              disabled: action.disabled,
+              action: action.run,
+            }),
+          ),
+        },
+      ] satisfies HeaderContextMenuItem[];
     }
     return undefined;
   }
@@ -657,12 +670,12 @@ export class ReorderPlugin extends BaseGridPlugin<ReorderConfig> {
         if (this.draggedGroupFields.length > 0) {
           for (const f of this.draggedGroupFields) {
             this.gridElement
-              ?.querySelector(`.header-row > .cell[data-field="${f}"]`)
+              ?.querySelector(`.header-row > .cell${dataFieldSelector(f)}`)
               ?.classList.add(GridClasses.DRAGGING);
           }
         } else if (this.draggedField) {
           this.gridElement
-            ?.querySelector(`.header-row > .cell[data-field="${this.draggedField}"]`)
+            ?.querySelector(`.header-row > .cell${dataFieldSelector(this.draggedField)}`)
             ?.classList.add(GridClasses.DRAGGING);
         }
         headerEl.classList.add('drop-target');
@@ -793,7 +806,7 @@ export class ReorderPlugin extends BaseGridPlugin<ReorderConfig> {
         groupHeaderEl.classList.add(GridClasses.DRAGGING);
         // Also mark the individual column headers as dragging
         for (const f of fragmentFields) {
-          gridEl.querySelector(`.header-row > .cell[data-field="${f}"]`)?.classList.add(GridClasses.DRAGGING);
+          gridEl.querySelector(`.header-row > .cell${dataFieldSelector(f)}`)?.classList.add(GridClasses.DRAGGING);
         }
         this.#startLive(fragmentFields, fragmentFields[0], e.clientX, false);
       });
@@ -956,8 +969,16 @@ export class ReorderPlugin extends BaseGridPlugin<ReorderConfig> {
 
     this.moveColumn(column.field, toIndex);
 
-    // Update focus to follow the moved column and refresh visual focus state
-    grid._focusCol = toIndex;
+    // Follow the moved column by FIELD: `toIndex` indexes the full order (hidden columns, column
+    // windowing) while `_focusCol` is a rendered index, and a swap of unequal widths can shift the
+    // virtualized window. `setColumnOrder` applies synchronously, so the re-windowed list is current.
+    let movedIndex = grid._visibleColumns.findIndex((c) => c.field === column.field);
+    // A swap of unequal widths can push the moved column out of the window: ask the windowing
+    // plugin to scroll it back in, then resolve its rendered index again (PR #607 review).
+    if (movedIndex < 0 && this.queryBoolean('revealColumn', column.field)) {
+      movedIndex = grid._visibleColumns.findIndex((c) => c.field === column.field);
+    }
+    grid._focusCol = movedIndex >= 0 ? movedIndex : focusCol;
     ensureCellVisible(this.#internalGrid);
 
     event.preventDefault();
@@ -1198,7 +1219,7 @@ export class ReorderPlugin extends BaseGridPlugin<ReorderConfig> {
     const area = this.gridElement?.querySelector<HTMLElement>('.tbw-scroll-area');
     if (!area || area.scrollWidth <= area.clientWidth) return;
     const r = area.getBoundingClientRect();
-    const pinned = this.#internalGrid._getHorizontalScrollOffsets?.() ?? { left: 0, right: 0 };
+    const pinned = this.#internalGrid._pluginManager?.getHorizontalScrollOffsets() ?? { left: 0, right: 0 };
     const lo = r.left + pinned.left + EDGE;
     const hi = r.right - pinned.right - EDGE;
     const over = live.lastX < lo ? live.lastX - lo : live.lastX > hi ? live.lastX - hi : 0;

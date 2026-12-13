@@ -48,6 +48,11 @@ without changing their logical occurrences.
 | `groupRowRenderer` | `(params) => HTMLElement \| string \| void`                 | -         | Custom group row renderer                            |
 | `formatLabel`      | `(value, depth, key) => string`                             | -         | Custom format function for group label               |
 
+To sort groups from a column header, the group values must correspond to that column's
+values and identify it uniquely. For collisions, GroupingRows checks the first grouped
+row and up to eight following sibling rows. It leaves the depth unmapped if those rows
+disagree or multiple columns still match.
+
 ## Disclosure Controls
 
 Use `disclosureRenderer` to customize only the expand/collapse control, preserving
@@ -120,6 +125,8 @@ new GroupingRowsPlugin({
   groupOn: (row) => [row.region, row.country, row.city],
 });
 ```
+
+Paths may differ in length: a row whose path stops early is listed directly under its last group, ahead of that group's sub-groups. A row whose path is `null`, `false` or `[]` renders without a group header, ahead of the top-level groups.
 
 ## Grouping Tree Children
 

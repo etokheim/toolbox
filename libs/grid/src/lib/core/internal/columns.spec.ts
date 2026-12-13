@@ -225,6 +225,35 @@ describe('parseLightDomColumns', () => {
       expect(col.headerRenderer).toBeUndefined();
       expect(col.headerLabelRenderer).toBeUndefined();
     });
+
+    it('prefers the owning grid adapter over a first-registered global adapter', () => {
+      const globalAdapter = {
+        canHandle: () => true,
+        createRenderer: () => () => document.createTextNode('wrong'),
+        createEditor: () => undefined,
+      };
+      const ownerAdapter = {
+        canHandle: () => true,
+        createRenderer: () => () => document.createTextNode('owner'),
+        createEditor: () => undefined,
+      };
+      (globalThis as any).DataGridElement = { getAdapters: () => [globalAdapter] };
+
+      const grid = document.createElement('tbw-grid') as HTMLElement & {
+        __frameworkAdapter?: typeof ownerAdapter;
+      };
+      grid.__frameworkAdapter = ownerAdapter;
+      grid.innerHTML = `
+        <tbw-grid-column field="x">
+          <tbw-grid-column-view></tbw-grid-column-view>
+        </tbw-grid-column>
+      `;
+      document.body.appendChild(grid);
+
+      const [col] = parseLightDomColumns(grid);
+      expect(((col.viewRenderer as () => Node)()) as Node).toBeDefined();
+      expect(((col.viewRenderer as () => Node)()).textContent).toBe('owner');
+    });
   });
 });
 
@@ -267,6 +296,58 @@ describe('parseLightDomTypeDefaults', () => {
 });
 
 describe('mergeColumns', () => {
+  it.each(['sortable', 'resizable'] as const)(
+    'preserves %s defaults and explicit settings when supplementing programmatic columns',
+    (flag) => {
+      const host = document.createElement('div');
+      host.innerHTML = `
+        <tbw-grid-column field="default"></tbw-grid-column>
+        <tbw-grid-column field="disabled"></tbw-grid-column>
+        <tbw-grid-column field="domDisabled" ${flag}="false"></tbw-grid-column>
+        <tbw-grid-column field="enabled" ${flag}></tbw-grid-column>
+        <tbw-grid-column field="disabledOverride" ${flag}></tbw-grid-column>
+      `;
+      const merged = mergeColumns(
+        [
+          { field: 'default' },
+          { field: 'disabled', [flag]: false },
+          { field: 'domDisabled' },
+          { field: 'enabled' },
+          { field: 'disabledOverride', [flag]: false },
+        ],
+        parseLightDomColumns(host),
+      );
+      const valueOf = (field: string) => merged.find((col) => col.field === field)?.[flag];
+
+      expect(valueOf('default')).toBeUndefined();
+      expect(valueOf('disabled')).toBe(false);
+      expect(valueOf('domDisabled')).toBe(false);
+      expect(valueOf('enabled')).toBe(true);
+      expect(valueOf('disabledOverride')).toBe(false);
+    },
+  );
+
+  it.each(['sortable', 'resizable'] as const)(
+    'keeps the first defined %s across duplicate DOM columns unless a later one enables it',
+    (flag) => {
+      const host = document.createElement('div');
+      host.innerHTML = `
+        <tbw-grid-column field="off" ${flag}="false"></tbw-grid-column>
+        <tbw-grid-column field="off"></tbw-grid-column>
+        <tbw-grid-column field="on" ${flag}="false"></tbw-grid-column>
+        <tbw-grid-column field="on" ${flag}></tbw-grid-column>
+        <tbw-grid-column field="late"></tbw-grid-column>
+        <tbw-grid-column field="late" ${flag}="false"></tbw-grid-column>
+      `;
+      const merged = mergeColumns([{ field: 'other' }], parseLightDomColumns(host));
+      const valueOf = (field: string) => merged.find((col) => col.field === field)?.[flag];
+
+      expect(valueOf('off')).toBe(false);
+      expect(valueOf('on')).toBe(true);
+      expect(valueOf('late')).toBe(false);
+    },
+  );
+
   it('returns empty when both inputs empty', () => {
     expect(mergeColumns(undefined as any, undefined as any)).toEqual([]);
   });
@@ -501,6 +582,36 @@ describe('applyInitialOrder', () => {
     // Unordered columns (a, c, d) should stay in relative order
     // b goes to index 2: a, c, b, d
     expect(cols.map((c: any) => c.field)).toEqual(['a', 'c', 'b', 'd']);
+  });
+
+  it('keeps a runtime column already placed by its unchanged order where it is (#629)', () => {
+    // Pinned `d` moved to the front after `b` was placed at index 1.
+    const cols: any = [{ field: 'd' }, { field: 'a' }, { field: 'b', order: 1, __placedOrder: 1 }, { field: 'c' }];
+    applyInitialOrder(cols);
+    expect(cols.map((c: any) => c.field)).toEqual(['d', 'a', 'b', 'c']);
+  });
+
+  it('re-applies an order that changed since the column was placed', () => {
+    const cols: any = [{ field: 'a' }, { field: 'b' }, { field: 'c', order: 0, __placedOrder: 2 }];
+    applyInitialOrder(cols);
+    expect(cols.map((c: any) => c.field)).toEqual(['c', 'a', 'b']);
+  });
+
+  it('keeps tied orders in declaration order (PR #639)', () => {
+    const cols: any = [{ field: 'a' }, { field: 'b', order: 0 }, { field: 'c', order: 0 }, { field: 'd' }];
+    applyInitialOrder(cols);
+    expect(cols.map((c: any) => c.field)).toEqual(['b', 'c', 'a', 'd']);
+  });
+
+  it.each([
+    ['ties', [{ field: 'a' }, { field: 'b', order: 1 }, { field: 'c', order: 1 }, { field: 'd', order: 2 }]],
+    ['out-of-bounds ties', [{ field: 'a', order: 9 }, { field: 'b', order: 9 }, { field: 'c' }]],
+  ])('is idempotent with %s, so re-placing a placed list is a no-op (PR #639)', (_, input) => {
+    const once: any = applyInitialOrder(input.map((c) => ({ ...c })) as any).map((c: any) => c.field);
+    const twice: any = applyInitialOrder(applyInitialOrder(input.map((c) => ({ ...c })) as any)).map(
+      (c: any) => c.field,
+    );
+    expect(twice).toEqual(once);
   });
 });
 

@@ -1,3 +1,4 @@
+import { isBlankCell } from '../../core/internal/aggregators';
 import { createValueKeys } from './pivot-model';
 import type { PivotConfig, PivotResult, PivotRow, PivotSortConfig, PivotSortDir, PivotValueField } from './types';
 
@@ -33,8 +34,8 @@ export function buildPivot(rows: PivotDataRow[], config: PivotConfig): PivotResu
   }
 
   // Calculate grand totals
-  const totals = calculateTotals(pivotRows, columnKeys, valueFields);
-  const grandTotal = Object.values(totals).reduce((a, b) => a + b, 0);
+  const totals = calculateTotals(pivotRows, columnKeys, valueFields, rows, columnGroupFields);
+  const grandTotal = calculateGrandTotal(rows, valueFields);
 
   return {
     rows: pivotRows,
@@ -109,17 +110,19 @@ function aggregateValueField(rows: PivotDataRow[], valueField: PivotValueField):
     const numbers: number[] = [];
     for (let i = 0; i < rows.length; i++) {
       const raw = rows[i][field];
-      if (raw == null || raw === '') continue;
+      if (isBlankCell(raw)) continue;
       const value = Number(raw);
       if (!isNaN(value)) numbers.push(value);
     }
     return numbers.length > 0 ? aggFunc(numbers) : null;
   }
 
+  if (aggFunc === 'count') return rows.length;
+
   if (aggFunc === 'first') {
     for (let i = 0; i < rows.length; i++) {
       const raw = rows[i][field];
-      if (raw == null || raw === '') continue;
+      if (isBlankCell(raw)) continue;
       const value = Number(raw);
       if (!isNaN(value)) return value;
     }
@@ -129,7 +132,7 @@ function aggregateValueField(rows: PivotDataRow[], valueField: PivotValueField):
   if (aggFunc === 'last') {
     for (let i = rows.length - 1; i >= 0; i--) {
       const raw = rows[i][field];
-      if (raw == null || raw === '') continue;
+      if (isBlankCell(raw)) continue;
       const value = Number(raw);
       if (!isNaN(value)) return value;
     }
@@ -140,7 +143,7 @@ function aggregateValueField(rows: PivotDataRow[], valueField: PivotValueField):
   let count = 0;
   for (let i = 0; i < rows.length; i++) {
     const raw = rows[i][field];
-    if (raw == null || raw === '') continue;
+    if (isBlankCell(raw)) continue;
     const value = Number(raw);
     if (isNaN(value)) continue;
 
@@ -149,14 +152,13 @@ function aggregateValueField(rows: PivotDataRow[], valueField: PivotValueField):
       if (value < result) result = value;
     } else if (aggFunc === 'max') {
       if (value > result) result = value;
-    } else if (aggFunc !== 'count') {
+    } else {
       result += value;
     }
   }
 
   if (count === 0) return null;
   if (aggFunc === 'avg') return result / count;
-  if (aggFunc === 'count') return count;
   return result;
 }
 
@@ -168,7 +170,8 @@ function aggregateSharedBuiltIns(
   values: Record<string, number | null>,
 ): void {
   let sum = 0;
-  let count = 0;
+  let numericCount = 0;
+  const rowCount = rows.length;
   let min = Infinity;
   let max = -Infinity;
   let first: number | null = null;
@@ -176,14 +179,14 @@ function aggregateSharedBuiltIns(
 
   for (let i = 0; i < rows.length; i++) {
     const raw = rows[i][field];
-    if (raw == null || raw === '') continue;
+    if (isBlankCell(raw)) continue;
     const value = Number(raw);
     if (isNaN(value)) continue;
 
-    if (count === 0) first = value;
+    if (numericCount === 0) first = value;
     last = value;
     sum += value;
-    count++;
+    numericCount++;
     if (value < min) min = value;
     if (value > max) max = value;
   }
@@ -193,12 +196,12 @@ function aggregateSharedBuiltIns(
     if (valueField.field !== field || typeof valueField.aggFunc === 'function') continue;
 
     let result: number | null;
-    if (count === 0) {
+    if (valueField.aggFunc === 'count') {
+      result = rowCount;
+    } else if (numericCount === 0) {
       result = null;
     } else if (valueField.aggFunc === 'avg') {
-      result = sum / count;
-    } else if (valueField.aggFunc === 'count') {
-      result = count;
+      result = sum / numericCount;
     } else if (valueField.aggFunc === 'min') {
       result = min;
     } else if (valueField.aggFunc === 'max') {
@@ -263,7 +266,7 @@ export function buildHierarchicalPivotRows(
     // This shouldn't normally happen as we need at least one grouping field
     // But handle it by creating a single aggregated row
     const values = aggregateValues(rows, columnFields, columnKeys, valueFields);
-    const total = calculateRowTotal(values);
+    const total = calculateRowTotal(rows, valueFields);
     result.push({
       rowKey: parentKey || 'all',
       rowLabel: parentKey || 'All',
@@ -289,7 +292,7 @@ export function buildHierarchicalPivotRows(
 
     // Aggregate values for this group (sum of all child rows)
     const values = aggregateValues(groupRows, columnFields, columnKeys, valueFields);
-    const total = calculateRowTotal(values);
+    const total = calculateRowTotal(groupRows, valueFields);
 
     // Build children if there are more grouping levels
     let children: PivotRow[] | undefined;
@@ -375,12 +378,30 @@ export function aggregateValues(
 /**
  * Calculate the total for a row's values.
  */
-export function calculateRowTotal(values: Record<string, number | null>): number {
-  let sum = 0;
-  for (const val of Object.values(values)) {
-    sum += val ?? 0;
+export function calculateRowTotal(rows: PivotDataRow[], valueFields: PivotValueField[]): number {
+  return calculateSourceTotal(rows, valueFields);
+}
+
+function calculateGrandTotal(rows: PivotDataRow[], valueFields: PivotValueField[]): number {
+  return calculateSourceTotal(rows, valueFields);
+}
+
+function calculateSourceTotal(rows: PivotDataRow[], valueFields: PivotValueField[]): number {
+  if (valueFields.length === 1) {
+    const valueField = valueFields[0];
+    const valueKey = createValueKeys(['value'], [valueField])[0];
+    const values = aggregateValues(rows, [], ['value'], [valueField]);
+    return values[valueKey] ?? 0;
   }
-  return sum;
+
+  let total = 0;
+  for (const valueField of valueFields) {
+    if (valueField.aggFunc !== 'sum' && valueField.aggFunc !== 'count') continue;
+    const valueKey = createValueKeys(['value'], [valueField])[0];
+    const values = aggregateValues(rows, [], ['value'], [valueField]);
+    total += values[valueKey] ?? 0;
+  }
+  return total;
 }
 
 /**
@@ -390,8 +411,21 @@ export function calculateTotals(
   pivotRows: PivotRow[],
   columnKeys: string[],
   valueFields: PivotValueField[],
+  sourceRows?: PivotDataRow[],
+  columnFields?: string[],
 ): Record<string, number> {
   const totals: Record<string, number> = {};
+
+  if (sourceRows && columnFields) {
+    const values = aggregateValues(sourceRows, columnFields, columnKeys, valueFields);
+    for (const colKey of columnKeys) {
+      for (const valueKey of createValueKeys([colKey], valueFields)) {
+        totals[valueKey] = values[valueKey] ?? 0;
+      }
+    }
+    return totals;
+  }
+
   const allValueKeys = columnKeys.flatMap((colKey) => createValueKeys([colKey], valueFields));
 
   // Recursively sum all rows (including nested children)
@@ -413,30 +447,85 @@ export function calculateTotals(
 }
 
 /**
+ * The fields a pivot row shows in the grid (label, value and total columns), keyed by column field.
+ */
+export function pivotRowFields(row: PivotRow): PivotDataRow {
+  return { __pivotLabel: row.rowLabel, __pivotTotal: row.total, ...row.values };
+}
+
+/**
+ * Keep the pivot rows that match `keep`, plus the ancestors of every match so the hierarchy
+ * stays readable. Returns `rows` itself when nothing is removed; a row whose children were
+ * pruned is shallow-copied, so the built pivot tree is never mutated.
+ */
+export function filterPivotRows(rows: PivotRow[], keep: (row: PivotRow) => boolean): PivotRow[] {
+  const result: PivotRow[] = [];
+  let changed = false;
+  for (const row of rows) {
+    const children = row.children && filterPivotRows(row.children, keep);
+    if (!children?.length && !keep(row)) {
+      changed = true;
+      continue;
+    }
+    if (children === row.children) {
+      result.push(row);
+    } else {
+      changed = true;
+      result.push({ ...row, children });
+    }
+  }
+  return changed ? result : rows;
+}
+
+/**
  * Flatten hierarchical pivot rows for rendering.
  * Respects expanded state - only includes children of expanded groups.
  */
 export function flattenPivotRows(rows: PivotRow[], expandedKeys?: Set<string>, defaultExpanded = true): PivotRow[] {
   const result: PivotRow[] = [];
 
-  function flatten(row: PivotRow) {
+  visitFlattenedPivotRows(rows, expandedKeys, defaultExpanded, (row) => {
     result.push(row);
+    return null;
+  });
 
-    // Check if this group is expanded
+  return result;
+}
+
+function visitFlattenedPivotRows(
+  rows: PivotRow[],
+  expandedKeys: Set<string> | undefined,
+  defaultExpanded: boolean,
+  visit: (row: PivotRow, parentCacheKey: string | null) => string | null,
+): void {
+  function flatten(row: PivotRow, parentCacheKey: string | null): void {
+    const cacheKey = visit(row, parentCacheKey);
     const isExpanded = expandedKeys ? expandedKeys.has(row.rowKey) : defaultExpanded;
 
-    // Only include children if expanded
     if (row.children && isExpanded) {
       for (const child of row.children) {
-        flatten(child);
+        flatten(child, cacheKey);
       }
     }
   }
 
   for (const row of rows) {
-    flatten(row);
+    flatten(row, null);
   }
+}
 
+export function flattenPivotRowsWithCacheKeys(
+  rows: PivotRow[],
+  expandedKeys?: Set<string>,
+  defaultExpanded = true,
+): Array<{ row: PivotRow; cacheKey: string }> {
+  const result: Array<{ row: PivotRow; cacheKey: string }> = [];
+  visitFlattenedPivotRows(rows, expandedKeys, defaultExpanded, (row, parentCacheKey) => {
+    // Length-prefix the parent path so delimiter-containing group values cannot alias another path.
+    const cacheKey = `${parentCacheKey?.length ?? 0}:${parentCacheKey ?? ''}${row.rowKey}`;
+    result.push({ row, cacheKey });
+    return cacheKey;
+  });
   return result;
 }
 
@@ -537,7 +626,7 @@ export function sortPivotMulti(rows: PivotRow[], configs: PivotSortConfig[], val
     for (let i = 0; i < configs.length; i++) {
       const cfg = configs[i];
       const dir = cfg.direction === 'desc' ? -1 : 1;
-      let cmp = 0;
+      let cmp: number;
 
       if (cfg.by === 'value') {
         const accessor = accessors[i] as (row: PivotRow) => number;

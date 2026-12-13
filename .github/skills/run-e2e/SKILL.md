@@ -24,6 +24,12 @@ PLAYWRIGHT_HTML_OPEN=never bun nx e2e docs-e2e -- tests/<file>.spec.ts > tmp/e2e
 
 On a local failure Playwright serves the HTML report on :9323 and waits for Ctrl+C. The command never returns, and an interrupted run can leave the port busy for the next one, which then exits 1 with no tests run. `PLAYWRIGHT_HTML_OPEN=never` prevents both.
 
+**`browserType.launch: Executable doesn't exist at …ms-playwright\chromium_headless_shell-NNNN`** — every test fails in ~3 ms. A Playwright bump needs a new browser build; run `bunx playwright install chromium` once, then re-run. Environment issue, not a test bug.
+
+**Quick visual check of a demo** (e.g. new CSS): drop a throwaway `apps/docs-e2e/tests/tmp-*.spec.ts` with `test.use({ deviceScaleFactor: 3 })` and `locator.screenshot({ path: '<ABSOLUTE path>/tmp/x.png' })`, run it with the command above, view the PNG, then delete the spec. Relative screenshot paths do not resolve against the spec or the repo root — use an absolute path.
+
+**Asserting a pseudo-element's geometry** (e.g. a `[data-icon]::before` glyph's alignment): `::before` has no DOM rect, and its host span's rect can be centred while the glyph isn't. Read the box via CDP: `newCDPSession(page)` → `DOM.getDocument({ depth: -1, pierce: true })` → `DOM.querySelector` → `DOM.describeNode({ nodeId, depth: 1 })` → `pseudoElements.find(p => p.pseudoType === 'before')` → `DOM.getBoxModel({ backendNodeId })`. Example: `context-menu.spec.ts` (#935).
+
 ## Promo recording (`@promo`)
 
 The `@promo` tests in `apps/docs-e2e/tests/promo/` are **normal CI tests** that also double as
@@ -144,6 +150,8 @@ bun run e2e:full
 
 If a run fails with connection-refused / timeout on ports 4000/4100/4200/4300, the demo servers aren't up — start them (Option 1) or use `e2e:full` (Option 2).
 
+**Cold dev servers flake on the first run.** Right after `bun run demo`, the first parallel run can fail on the React demo with `Element is not attached to the DOM` or a header drag that never lands. The header is replaced under the test. Re-run (or `--repeat-each=3 --workers=1` for the affected tests) before treating it as a real failure. A failure that reproduces on warm servers is genuine.
+
 ## Update visual baselines
 
 Only after intentionally changing rendered output. Review the regenerated PNGs before committing.
@@ -176,7 +184,7 @@ comparisons are skipped, not failed. Details: [e2e/README.md](../../../e2e/READM
 
 ## Performance-regression tests
 
-Part of the regular `e2e` suite. Compares the **current build** against the **latest published release** (loaded from CDN) in the same browser session, so runner variance cancels out. Flags a regression if the current build is **>10% slower**; auto-retries up to 2× to absorb CI noise.
+Part of the regular `e2e` suite. Compares the **current build** against the **latest published release** (loaded from CDN) in the same browser session. A regression requires both **>10% slower** and an increase of at least **20 ms** for operation latency or **4 ms per frame** for scroll. Scroll uses the median ratio of three interleaved pairs after a warm-up pair; its delta is median released time × (median pair ratio − 1), not the difference between measured medians. Up to two retries absorb transient noise.
 
 ```bash
 # Requires a build first (for the local UMD bundle)
@@ -190,6 +198,14 @@ bunx playwright test --config=e2e/playwright.config.ts performance-regression
 | ------------------ | ----------------------------------------------------------- |
 | `PERF_CDN_VERSION` | Override CDN version to compare against (default: `latest`) |
 | `PERF_RUN_ID`      | Unique ID for the output file (`perf-metrics-{runId}.json`) |
+
+**A self-comparison fails in CI but passes locally?** CI runs 4 workers on 4 vCPUs, so the comparison shares the CPU. Before touching the gate, prove which it is:
+
+1. **Same-code spread.** In a throwaway script, load the local UMD and the CDN UMD on two pages and record single samples interleaved, unthrottled and with CDP `Emulation.setCPUThrottlingRate` 4–6. Similar medians plus a wide per-sample spread mean noise, not a regression.
+2. **False-positive rate.** Repeat the gate's exact statistic about 12 times under 4× throttling with every core busy (spawn one `bun -e "for(;;){}"` per logical core; stop them by PID afterwards). Count how often it flags.
+3. **Sensitivity.** Inject a known slowdown on the local page only, by wrapping `requestAnimationFrame` with a 10–30 ms busy-wait. A candidate statistic must flag it in every run, unloaded and loaded.
+
+Change the statistic only if it passes both 2 and 3. The precedent is #665, where `min` failed 6/12 and the paired-ratio median 0/14, and both caught the injected slowdown.
 
 ## Grid-stability tests
 

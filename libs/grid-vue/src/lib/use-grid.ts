@@ -1,12 +1,162 @@
 import type { ColumnConfig, DataGridElement, GridConfig } from '@toolbox-web/grid';
-import { inject, onMounted, ref, type InjectionKey, type Ref } from 'vue';
-import { useGridIsReady } from './use-grid-is-ready';
+import {
+  computed,
+  getCurrentInstance,
+  inject,
+  provide,
+  ref,
+  toValue,
+  unref,
+  type ComponentInternalInstance,
+  type InjectionKey,
+  type MaybeRef,
+  type MaybeRefOrGetter,
+  type Ref,
+} from 'vue';
+import { useGridIsReady, watchGrid } from './use-grid-is-ready';
 
 /**
  * Injection key for the grid element.
  * @since 0.1.0
  */
 export const GRID_ELEMENT_KEY: InjectionKey<Ref<DataGridElement | null>> = Symbol('tbw-grid');
+
+/**
+ * The grids a component rendered, registered so its composables can resolve
+ * them (#834). `inject` only reads ancestor provides, so `GRID_ELEMENT_KEY` is
+ * invisible to the component that renders `<TbwGrid>`.
+ *
+ * @internal
+ */
+export interface GridOwner {
+  /** First registered grid that is still mounted and active. */
+  element: Ref<DataGridElement | null>;
+  grids: DataGridElement[];
+}
+
+/**
+ * Internal key through which `<TbwGrid>` registers with the nearest component
+ * that called a composable. `TbwGrid` re-provides it as `null` so grids placed
+ * directly in its slots never register with the outer owner.
+ *
+ * @internal
+ */
+export const GRID_OWNER_KEY: InjectionKey<GridOwner | null> = Symbol('tbw-grid-owner');
+
+const resolvedRefs = new WeakMap<ComponentInternalInstance, Ref<DataGridElement | null>>();
+
+/**
+ * Register `grid` with `owner`; returns the release function.
+ *
+ * @internal
+ */
+export function registerOwnedGrid(owner: GridOwner, grid: DataGridElement): () => void {
+  owner.grids.push(grid);
+  owner.element.value = owner.grids[0];
+  return () => {
+    const index = owner.grids.indexOf(grid);
+    if (index >= 0) owner.grids.splice(index, 1);
+    owner.element.value = owner.grids[0] ?? null;
+  };
+}
+
+/**
+ * Resolve the grid element ref for a composable (#834).
+ *
+ * Prefers the first `<TbwGrid>` the calling component renders. Otherwise falls
+ * back to the grid the caller is nested in (`GRID_ELEMENT_KEY`). All composables
+ * of one component share the same ref. Outside a component instance an inert
+ * ref is returned.
+ *
+ * @internal
+ */
+export function injectGridElement<TRow = unknown>(): Ref<DataGridElement<TRow> | null> {
+  const instance = getCurrentInstance();
+  if (!instance) return ref(null) as Ref<DataGridElement<TRow> | null>;
+  let resolved = resolvedRefs.get(instance);
+  if (!resolved) {
+    const injected = inject(GRID_ELEMENT_KEY, null);
+    const owner: GridOwner = { element: ref(null), grids: [] };
+    provide(GRID_OWNER_KEY, owner);
+    resolved = computed(() => owner.element.value ?? injected?.value ?? null) as Ref<DataGridElement | null>;
+    resolvedRefs.set(instance, resolved);
+  }
+  return resolved as Ref<DataGridElement<TRow> | null>;
+}
+
+/**
+ * A grid the feature composables can act on: the `<tbw-grid>` element, a
+ * `<TbwGrid>` component instance (its exposed `gridElement`), or the return
+ * value of {@link useGrid} (its `element`).
+ *
+ * @since 2.7.0
+ */
+export type GridTargetSource =
+  | Element
+  | { readonly element: MaybeRef<Element | null | undefined> }
+  | { readonly gridElement: MaybeRef<Element | null | undefined> };
+
+/**
+ * Accepted ways to identify the grid a feature composable acts on.
+ *
+ * - A CSS selector, looked up in the document.
+ * - A {@link GridTargetSource}, or a ref or getter of one, such as the template
+ *   ref of a `<TbwGrid>` (`useTemplateRef('grid')`).
+ *
+ * Refs and getters are read on every call, so a grid that mounts later is
+ * picked up.
+ *
+ * @since 2.7.0
+ */
+export type GridTarget = string | MaybeRefOrGetter<GridTargetSource | null | undefined>;
+
+/**
+ * Resolve `target` to a grid element.
+ *
+ * @internal
+ */
+export function resolveGridTarget<TRow = unknown>(target: GridTarget): DataGridElement<TRow> | null {
+  if (typeof target === 'string') {
+    return typeof document === 'undefined' ? null : (document.querySelector(target) as DataGridElement<TRow> | null);
+  }
+  const source = toValue(target);
+  if (!source) return null;
+  let element: Element | null | undefined;
+  if ('element' in source) element = unref(source.element);
+  else if ('gridElement' in source) element = unref(source.gridElement);
+  else element = source;
+  return (element ?? null) as DataGridElement<TRow> | null;
+}
+
+/**
+ * Grid getter for a feature composable. Without a target it resolves the grid
+ * the calling component renders or is nested in ({@link injectGridElement}).
+ * Reads of refs and template refs are reactive, so `watchGrid` rebinds when the
+ * target changes; selector lookups are not.
+ *
+ * @internal
+ */
+export function useGridTarget<TRow = unknown>(target?: GridTarget): () => DataGridElement<TRow> | null {
+  if (target === undefined || target === '') {
+    const element = injectGridElement<TRow>();
+    return () => element.value;
+  }
+  return () => resolveGridTarget<TRow>(target);
+}
+
+/**
+ * Warn that a composable found no grid at all — distinct from "plugin not
+ * found", which would wrongly suggest enabling an already-enabled feature.
+ *
+ * @internal
+ */
+export function warnNoGrid(feature: string, composable: string): void {
+  console.warn(
+    `[tbw-grid:${feature}] No grid resolved for ${composable}().\n\n` +
+      `  → Call it in the component that renders <TbwGrid> or in a descendant of it,\n` +
+      `    or pass the grid's template ref or a CSS selector: ${composable}(gridRef)`,
+  );
+}
 
 /**
  * Return type for useGrid composable.
@@ -52,6 +202,9 @@ export interface UseGridReturn<TRow = unknown> {
 /**
  * Composable for programmatic access to the grid.
  *
+ * Call it in the component that renders `<TbwGrid>` or in any descendant of
+ * it. In the rendering component it resolves the first `<TbwGrid>` it renders.
+ *
  * @example
  * ```vue
  * <script setup>
@@ -70,12 +223,7 @@ export interface UseGridReturn<TRow = unknown> {
  * @since 0.1.0
  */
 export function useGrid<TRow = unknown>(selector?: string): UseGridReturn<TRow> {
-  const element = selector
-    ? (ref(null) as Ref<DataGridElement<TRow> | null>)
-    : // Outside a component instance Vue's `inject` returns `undefined` rather
-      // than the default, so fall back explicitly.
-      ((inject(GRID_ELEMENT_KEY, ref(null)) ?? ref(null)) as Ref<DataGridElement<TRow> | null>);
-  const isReady = useGridIsReady(() => getGrid() as DataGridElement | null);
+  const element = selector ? (ref(null) as Ref<DataGridElement<TRow> | null>) : injectGridElement<TRow>();
   const config = ref<GridConfig<TRow> | null>(null) as Ref<GridConfig<TRow> | null>;
 
   /**
@@ -90,20 +238,25 @@ export function useGrid<TRow = unknown>(selector?: string): UseGridReturn<TRow> 
     }
     return element.value;
   };
+  const isReady = useGridIsReady(() => getGrid() as DataGridElement | null);
 
   // `isReady` is owned by `useGridIsReady`; this only resolves the effective config.
-  onMounted(async () => {
-    try {
-      const grid = getGrid();
-      if (!grid) return;
-      await grid.ready?.();
-      const effectiveConfig = await grid.getConfig?.();
-      if (effectiveConfig) {
-        config.value = effectiveConfig as GridConfig<TRow>;
+  watchGrid(getGrid, (grid) => {
+    config.value = null;
+    if (!grid) return;
+    let live = true;
+    void (async () => {
+      try {
+        await grid.ready?.();
+        const effectiveConfig = await grid.getConfig?.();
+        if (live && effectiveConfig) config.value = effectiveConfig as GridConfig<TRow>;
+      } catch {
+        // Grid may not be available yet
       }
-    } catch {
-      // Grid may not be available yet
-    }
+    })();
+    return () => {
+      live = false;
+    };
   });
 
   return {

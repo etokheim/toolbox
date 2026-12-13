@@ -11,16 +11,39 @@
  *
  * @vitest-environment happy-dom
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createApp, defineComponent, h, inject, nextTick, ref, type App } from 'vue';
+import { BaseGridPlugin, DataGridElement } from '@toolbox-web/grid';
+import { registerFeature } from '@toolbox-web/grid/features/registry';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp, defineComponent, h, inject, KeepAlive, nextTick, reactive, ref, type App } from 'vue';
+import '../features/editing';
+import '../features/filtering';
+import '../features/selection';
+import { useGridSelection } from '../features/selection';
+import '../features/server-side';
 import TbwGrid from './TbwGrid.vue';
+import { clearFeaturePropKeys, getFeaturePropKeys, registerFeaturePropKey } from './feature-prop-keys';
+import type { FeatureName } from './feature-registry';
+import { GridTypeProvider } from './grid-type-registry';
 import { getTeleportManager, renderToContainer } from './teleport-bridge';
+import { resolveGridTarget, useGrid, type GridTargetSource } from './use-grid';
+
+declare module '@toolbox-web/grid' {
+  interface FeatureConfig<TRow> {
+    auditFeature?: { prefix: string; options?: { label: string }; row?: TRow } | false;
+  }
+}
+
+class AuditPlugin extends BaseGridPlugin<{ prefix: string; options?: { label: string } }> {
+  readonly name = 'auditFeature';
+}
 
 describe('TbwGrid integration', () => {
   let mountEl: HTMLElement;
   let app: App;
+  let featureKeys: readonly FeatureName[];
 
   beforeEach(() => {
+    featureKeys = getFeaturePropKeys();
     mountEl = document.createElement('div');
     document.body.appendChild(mountEl);
   });
@@ -31,7 +54,35 @@ describe('TbwGrid integration', () => {
     } catch {
       /* ignore */
     }
+    clearFeaturePropKeys();
+    featureKeys.forEach(registerFeaturePropKey);
     document.body.innerHTML = '';
+  });
+
+  it('shares one module-level adapter across grid instances and never re-registers it (#835)', async () => {
+    const mountGrids = async () => {
+      app = createApp({
+        setup() {
+          return () => [h(TbwGrid, { rows: [] }), h(TbwGrid, { rows: [] })];
+        },
+      });
+      app.mount(mountEl);
+      await nextTick();
+      await nextTick();
+      return Array.from(mountEl.querySelectorAll('tbw-grid')) as Array<HTMLElement & { __frameworkAdapter?: unknown }>;
+    };
+
+    const [first, second] = await mountGrids();
+    const adapterCount = DataGridElement.getAdapters().length;
+    expect(first.__frameworkAdapter).toBeDefined();
+    expect(second.__frameworkAdapter).toBe(first.__frameworkAdapter);
+    expect(DataGridElement.getAdapters()).toContain(first.__frameworkAdapter);
+
+    app.unmount();
+    const [remounted] = await mountGrids();
+
+    expect(remounted.__frameworkAdapter).toBe(first.__frameworkAdapter);
+    expect(DataGridElement.getAdapters().length).toBe(adapterCount);
   });
 
   it('should mount a TeleportManager and register it on the grid element', async () => {
@@ -52,6 +103,198 @@ describe('TbwGrid integration', () => {
     const tm = getTeleportManager(gridEl!);
     expect(tm).not.toBeNull();
     expect(typeof tm!.renderTeleport).toBe('function');
+  });
+
+  it('keeps each grid on its own GridTypeProvider when sibling grids use different providers (#957)', async () => {
+    const rows = [{ id: 1, price: 5 }];
+    const columns = [{ field: 'price', type: 'money' }];
+    const grid = () => h(TbwGrid, { rows, columns });
+    const provided = (prefix: string) =>
+      h(GridTypeProvider, { defaults: { money: { format: (v: unknown) => `${prefix} ${v}` } } }, { default: grid });
+    app = createApp({
+      setup: () => () => [
+        h('div', { class: 'a' }, [provided('AAA')]),
+        h('div', { class: 'b' }, [provided('BBB')]),
+        h('div', { class: 'c' }, [grid()]),
+      ],
+    });
+    app.mount(mountEl);
+
+    const text = (cls: string) => mountEl.querySelector(`.${cls} tbw-grid`)?.textContent ?? '';
+    await vi.waitFor(() => {
+      expect(text('a')).toContain('AAA 5');
+      expect(text('b')).toContain('BBB 5');
+    });
+    // Re-render every grid after all three have synced their (shared) adapter.
+    mountEl.querySelectorAll<DataGridElement>('tbw-grid').forEach((el) => (el.rows = [{ id: 1, price: 6 }]));
+    await vi.waitFor(() => {
+      expect(text('a')).toContain('AAA 6');
+      expect(text('b')).toContain('BBB 6');
+      expect(text('c')).toContain('6');
+    });
+    expect(text('a')).not.toContain('BBB');
+    expect(text('c')).not.toMatch(/AAA|BBB/);
+  });
+
+  it.each([false, undefined])('removes the last feature when filtering becomes %s', async (disabled) => {
+    const filtering = ref<boolean | undefined>(true);
+    app = createApp({
+      setup: () => () => h(TbwGrid, { rows: [{ name: 'Alice' }], filtering: filtering.value }),
+    });
+
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(grid.getPluginByName('filtering')).toBeDefined());
+
+    filtering.value = disabled;
+    await nextTick();
+    await vi.waitFor(() => expect(grid.getPluginByName('filtering')).toBeUndefined());
+  });
+
+  it('preserves feature plugin and filtering state across unrelated parent re-renders', async () => {
+    const rows = ref([
+      { id: 1, name: 'Alice' },
+      { id: 2, name: 'Bob' },
+    ]);
+    const extra = ref('first');
+    const filteringConfig = ref({ debounceMs: 50 });
+    app = createApp({
+      setup: () => () =>
+        h(TbwGrid, {
+          rows: rows.value,
+          gridConfig: {
+            getRowId: (row: { id: number }) => String(row.id),
+          },
+          selection: 'row',
+          filtering: { debounceMs: filteringConfig.value.debounceMs },
+          'data-extra': extra.value,
+        }),
+    });
+
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(grid.getPluginByName('selection')).toBeDefined());
+    await vi.waitFor(() => expect(grid.getPluginByName('filtering')).toBeDefined());
+
+    const selectionBefore = grid.getPluginByName('selection');
+    const filteringBefore = grid.getPluginByName('filtering');
+
+    extra.value = 'second';
+    await nextTick();
+    await nextTick();
+
+    expect(grid.getPluginByName('selection')).toBe(selectionBefore);
+    expect(grid.getPluginByName('filtering')).toBe(filteringBefore);
+
+    rows.value = [
+      { id: 1, name: 'Alice updated' },
+      { id: 2, name: 'Bob updated' },
+    ];
+    await nextTick();
+    await nextTick();
+
+    expect(grid.getPluginByName('selection')).toBe(selectionBefore);
+    expect(grid.getPluginByName('filtering')).toBe(filteringBefore);
+  });
+
+  it('recreates a server-side feature plugin when its class-based data source instance changes', async () => {
+    class DataSourceA {
+      kind = 'a';
+    }
+    class DataSourceB {
+      kind = 'b';
+    }
+    const dataSource = ref(new DataSourceA());
+    app = createApp({
+      setup: () => () =>
+        h(TbwGrid, {
+          rows: [],
+          serverSide: { dataSource: dataSource.value },
+        }),
+    });
+
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(grid.getPluginByName('serverSide')).toBeDefined());
+    const first = grid.getPluginByName('serverSide');
+
+    dataSource.value = new DataSourceB() as DataSourceA;
+    await nextTick();
+    await vi.waitFor(() => expect(grid.getPluginByName('serverSide')).not.toBe(first));
+  });
+
+  it('uses registered third-party feature attributes without forwarding them to the DOM', async () => {
+    const factory = vi.fn(
+      (config: { prefix: string; options?: { label: string } } | false | undefined) => new AuditPlugin(config || {}),
+    );
+    registerFeature('auditFeature', factory, { override: true });
+    registerFeaturePropKey('auditFeature');
+    const original = reactive({ prefix: 'first' });
+    const config = ref<{ prefix: string; options?: { label: string } } | false>(original);
+    const extra = ref('kept');
+    app = createApp({
+      components: { TbwGrid },
+      setup: () => ({ config, extra }),
+      template: '<TbwGrid :audit-feature="config" :data-extra="extra" />',
+    });
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(factory).toHaveBeenCalledWith({ prefix: 'first' }));
+    expect(grid.getAttribute('audit-feature')).toBeNull();
+    expect(grid.getAttribute('data-extra')).toBe('kept');
+    expect(grid.getPluginByName('auditFeature')).toBeDefined();
+
+    config.value = { prefix: 'second', options: { label: 'initial' } };
+    await vi.waitFor(() =>
+      expect((grid.getPluginByName('auditFeature') as AuditPlugin | undefined)?.resolvedConfig.prefix).toBe('second'),
+    );
+    const callsAfterReplacement = factory.mock.calls.length;
+    original.prefix = 'obsolete';
+    await nextTick();
+    expect(factory).toHaveBeenCalledTimes(callsAfterReplacement);
+
+    const callsBeforeMutation = factory.mock.calls.length;
+    config.value.prefix = 'third';
+    await vi.waitFor(() => expect(factory.mock.calls.length).toBeGreaterThan(callsBeforeMutation));
+    await vi.waitFor(() =>
+      expect((grid.getPluginByName('auditFeature') as AuditPlugin | undefined)?.resolvedConfig.prefix).toBe('third'),
+    );
+
+    const callsBeforeNestedMutation = factory.mock.calls.length;
+    config.value.options!.label = 'updated';
+    await vi.waitFor(() => expect(factory.mock.calls.length).toBeGreaterThan(callsBeforeNestedMutation));
+    await vi.waitFor(() =>
+      expect((grid.getPluginByName('auditFeature') as AuditPlugin | undefined)?.resolvedConfig.options?.label).toBe(
+        'updated',
+      ),
+    );
+
+    const calls = factory.mock.calls.length;
+    extra.value = 'changed';
+    await nextTick();
+    expect(grid.getAttribute('data-extra')).toBe('changed');
+    expect(factory).toHaveBeenCalledTimes(calls);
+
+    config.value = false;
+    await vi.waitFor(() => expect(grid.getPluginByName('auditFeature')).toBeUndefined());
+  });
+
+  it('accepts camel-case feature attributes and removes a feature when its attribute is removed', async () => {
+    const factory = vi.fn(() => new AuditPlugin());
+    registerFeature('auditFeature', factory, { override: true });
+    registerFeaturePropKey('auditFeature');
+    const enabled = ref(true);
+    app = createApp({
+      setup: () => () => h(TbwGrid, enabled.value ? { auditFeature: { prefix: 'camel' } } : {}),
+    });
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(grid.getPluginByName('auditFeature')).toBeDefined());
+    expect(factory).toHaveBeenCalledWith({ prefix: 'camel' });
+    expect(grid.hasAttribute('auditfeature')).toBe(false);
+
+    enabled.value = false;
+    await vi.waitFor(() => expect(grid.getPluginByName('auditFeature')).toBeUndefined());
   });
 
   it('should let teleport-bridge.renderToContainer preserve provide()d values', async () => {
@@ -95,6 +338,76 @@ describe('TbwGrid integration', () => {
     await nextTick();
 
     expect(target.querySelector('.child')?.textContent).toBe('context-preserved');
+  });
+
+  // #832: with two grids the old "exactly one manager" heuristic failed and the
+  // detached container fell back to an isolated createApp() tree.
+  it('should preserve provide()d values for a detached container when two grids are mounted', async () => {
+    const Child = defineComponent({
+      setup() {
+        const v = inject<string>('test-key', 'MISSING');
+        return () => h('span', { class: 'child' }, v);
+      },
+    });
+
+    app = createApp({
+      setup: () => () => [h(TbwGrid, { rows: [] }), h(TbwGrid, { rows: [] })],
+    });
+    app.provide('test-key', 'FROM-HOST-APP');
+    app.mount(mountEl);
+    await nextTick();
+    await nextTick();
+
+    const grids = mountEl.querySelectorAll('tbw-grid');
+    expect(grids).toHaveLength(2);
+
+    // Renderers build the container before the grid attaches it to a cell.
+    const target = document.createElement('div');
+    renderToContainer(target, h(Child) as never);
+    grids[1].appendChild(target);
+
+    await vi.waitFor(() => expect(target.querySelector('.child')?.textContent).toBe('FROM-HOST-APP'));
+  });
+
+  // #950: the teleport renders after core's post-mount microtask looked for the control.
+  it('names and focuses a config editor that mounts through the teleport', async () => {
+    app = createApp({
+      setup: () => () =>
+        h(TbwGrid, {
+          rows: [{ name: 'A' }],
+          gridConfig: { columns: [{ field: 'name', header: 'Name', editable: true, editor: () => h('input') }] },
+          editing: 'click',
+        }),
+    });
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(grid.querySelector('.cell[data-col="0"]')).not.toBeNull());
+
+    grid.getPluginByName('editing')!.beginCellEdit(0, 'name');
+
+    await vi.waitFor(() => {
+      const input = grid.querySelector<HTMLInputElement>('.tbw-editor-host input');
+      expect(input?.getAttribute('aria-label')).toBe('Name');
+      expect(document.activeElement).toBe(input);
+    });
+  });
+
+  it('accepts the documented EditingConfig object form for the editing prop (#868)', async () => {
+    const warnings: string[] = [];
+    app = createApp({
+      setup: () => () =>
+        h(TbwGrid, {
+          rows: [{ name: 'A' }],
+          gridConfig: { columns: [{ field: 'name', editable: true }] },
+          editing: { mode: 'row', editOn: 'dblclick' },
+        }),
+    });
+    app.config.warnHandler = (msg) => warnings.push(msg);
+    app.mount(mountEl);
+    const grid = mountEl.querySelector('tbw-grid') as DataGridElement;
+    await vi.waitFor(() => expect(grid.getPluginByName('editing')).toBeDefined());
+
+    expect(warnings.filter((msg) => msg.includes('"editing"'))).toEqual([]);
   });
 
   it('should unregister the TeleportManager when TbwGrid is unmounted', async () => {
@@ -175,6 +488,242 @@ describe('TbwGrid integration', () => {
 
     const gridEl = mountEl.querySelector('tbw-grid') as HTMLElement & { gridConfig?: { sortMode?: string } };
     expect(gridEl.gridConfig?.sortMode).toBe('external');
+  });
+
+  describe('composables called in the component that renders TbwGrid (#834)', () => {
+    it('resolves the grid for useGrid() and feature composables in the owner component', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      let grid!: ReturnType<typeof useGrid>;
+      let selection!: ReturnType<typeof useGridSelection>;
+      app = createApp({
+        setup() {
+          grid = useGrid();
+          selection = useGridSelection();
+          return () => h(TbwGrid, { rows: [{ id: 1 }], selection: 'row' });
+        },
+      });
+      app.mount(mountEl);
+
+      const gridEl = mountEl.querySelector('tbw-grid');
+      expect(grid.element.value).toBe(gridEl);
+      await vi.waitFor(() => expect(grid.isReady.value).toBe(true));
+      await vi.waitFor(() => expect(grid.config.value).not.toBeNull());
+      await vi.waitFor(() => expect(selection.isReady.value).toBe(true));
+
+      selection.selectAll();
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('does not let a grid nested in the slot claim the owner', async () => {
+      let grid!: ReturnType<typeof useGrid>;
+      app = createApp({
+        setup() {
+          grid = useGrid();
+          return () =>
+            h(TbwGrid, { rows: [], class: 'outer' }, { default: () => h(TbwGrid, { rows: [], class: 'inner' }) });
+        },
+      });
+      app.mount(mountEl);
+
+      expect(grid.element.value).toBe(mountEl.querySelector('tbw-grid.outer'));
+    });
+
+    it('clears and re-resolves the element when the grid is toggled with v-if', async () => {
+      const show = ref(true);
+      let grid!: ReturnType<typeof useGrid>;
+      app = createApp({
+        setup() {
+          grid = useGrid();
+          return () => (show.value ? h(TbwGrid, { rows: [] }) : null);
+        },
+      });
+      app.mount(mountEl);
+      const first = grid.element.value;
+      expect(first).not.toBeNull();
+
+      show.value = false;
+      await nextTick();
+      expect(grid.element.value).toBeNull();
+
+      show.value = true;
+      await nextTick();
+      expect(grid.element.value).toBe(mountEl.querySelector('tbw-grid'));
+      expect(grid.element.value).not.toBe(first);
+    });
+
+    it('tracks readiness, config and selection for a grid rendered after the owner mounted', async () => {
+      const show = ref(false);
+      let grid!: ReturnType<typeof useGrid>;
+      let selection!: ReturnType<typeof useGridSelection>;
+      app = createApp({
+        setup() {
+          grid = useGrid();
+          selection = useGridSelection();
+          return () => (show.value ? h(TbwGrid, { rows: [{ id: 1 }], selection: 'row' }) : null);
+        },
+      });
+      app.mount(mountEl);
+      expect(grid.isReady.value).toBe(false);
+
+      show.value = true;
+      await vi.waitFor(() => expect(grid.isReady.value).toBe(true));
+      await vi.waitFor(() => expect(grid.config.value).not.toBeNull());
+      await vi.waitFor(() => expect(selection.isReady.value).toBe(true));
+
+      const gridEl = mountEl.querySelector('tbw-grid') as DataGridElement;
+      gridEl.getPluginByName('selection')!.selectAll();
+      await vi.waitFor(() => expect(selection.selectedRows.value).toHaveLength(1));
+
+      show.value = false;
+      await nextTick();
+      expect(grid.isReady.value).toBe(false);
+    });
+
+    it('falls back to a still-mounted grid when the claimed grid unmounts', async () => {
+      const showFirst = ref(true);
+      let grid!: ReturnType<typeof useGrid>;
+      app = createApp({
+        setup() {
+          grid = useGrid();
+          return () => [
+            showFirst.value ? h(TbwGrid, { rows: [], class: 'first' }) : null,
+            h(TbwGrid, { rows: [], class: 'second' }),
+          ];
+        },
+      });
+      app.mount(mountEl);
+      expect(grid.element.value).toBe(mountEl.querySelector('tbw-grid.first'));
+
+      showFirst.value = false;
+      await nextTick();
+      expect(grid.element.value).toBe(mountEl.querySelector('tbw-grid.second'));
+    });
+
+    it('releases a grid deactivated by KeepAlive', async () => {
+      const tab = ref<'a' | 'b'>('a');
+      let grid!: ReturnType<typeof useGrid>;
+      const GridA = defineComponent({ setup: () => () => h(TbwGrid, { rows: [], class: 'a' }) });
+      const GridB = defineComponent({ setup: () => () => h(TbwGrid, { rows: [], class: 'b' }) });
+      app = createApp({
+        setup() {
+          grid = useGrid();
+          return () => h(KeepAlive, null, [tab.value === 'a' ? h(GridA) : h(GridB)]);
+        },
+      });
+      app.mount(mountEl);
+      expect(grid.element.value?.classList.contains('a')).toBe(true);
+
+      tab.value = 'b';
+      await nextTick();
+      await nextTick();
+      expect(grid.element.value?.classList.contains('b')).toBe(true);
+    });
+
+    it('prefers the grid a component renders over an ancestor grid it is nested in', () => {
+      let inner!: ReturnType<typeof useGrid>;
+      const Inner = defineComponent({
+        setup() {
+          inner = useGrid();
+          return () => h(TbwGrid, { rows: [], class: 'inner' });
+        },
+      });
+      app = createApp({
+        setup: () => () => h(TbwGrid, { rows: [], class: 'outer' }, { default: () => h(Inner) }),
+      });
+      app.mount(mountEl);
+
+      expect(inner.element.value).toBe(mountEl.querySelector('tbw-grid.inner'));
+    });
+
+    it('shares one owner ref between composables in the same component', () => {
+      let a!: ReturnType<typeof useGrid>;
+      let b!: ReturnType<typeof useGrid>;
+      app = createApp({
+        setup() {
+          a = useGrid();
+          b = useGrid();
+          return () => h(TbwGrid, { rows: [] });
+        },
+      });
+      app.mount(mountEl);
+
+      expect(a.element).toBe(b.element);
+      expect(a.element.value).toBe(mountEl.querySelector('tbw-grid'));
+    });
+  });
+
+  describe('feature composables with an explicit grid target (#891)', () => {
+    it('acts on the grid a template ref points to, not the first grid the component renders', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const secondRef = ref<GridTargetSource | null>(null);
+      let selection!: ReturnType<typeof useGridSelection>;
+      let firstSelection!: ReturnType<typeof useGridSelection>;
+      app = createApp({
+        setup() {
+          selection = useGridSelection(secondRef);
+          firstSelection = useGridSelection('tbw-grid.first');
+          return () => [
+            h(TbwGrid, { rows: [{ id: 1 }], selection: 'row', class: 'first' }),
+            h(TbwGrid, { rows: [{ id: 2 }, { id: 3 }], selection: 'row', class: 'second', ref: secondRef }),
+          ];
+        },
+      });
+      app.mount(mountEl);
+
+      await vi.waitFor(() => expect(selection.isReady.value).toBe(true));
+      await vi.waitFor(() => expect(firstSelection.isReady.value).toBe(true));
+      selection.selectAll();
+      await vi.waitFor(() => expect(selection.selectedRows.value).toEqual([{ id: 2 }, { id: 3 }]));
+      expect(firstSelection.getSelectedRows()).toEqual([]);
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('rebinds readiness and selection state when the target ref changes', async () => {
+      const aRef = ref<GridTargetSource | null>(null);
+      const bRef = ref<GridTargetSource | null>(null);
+      const useB = ref(false);
+      let selection!: ReturnType<typeof useGridSelection>;
+      app = createApp({
+        setup() {
+          selection = useGridSelection(() => (useB.value ? bRef.value : aRef.value));
+          return () => [
+            h(TbwGrid, { rows: [{ id: 1 }], selection: 'row', ref: aRef }),
+            h(TbwGrid, { rows: [{ id: 2 }], selection: 'row', ref: bRef }),
+          ];
+        },
+      });
+      app.mount(mountEl);
+      await vi.waitFor(() => expect(selection.isReady.value).toBe(true));
+      selection.selectAll();
+      await vi.waitFor(() => expect(selection.selectedRows.value).toEqual([{ id: 1 }]));
+
+      useB.value = true;
+      await nextTick();
+      expect(selection.selectedRows.value).toEqual([]);
+      await vi.waitFor(() => expect(selection.isReady.value).toBe(true));
+      selection.selectAll();
+      await vi.waitFor(() => expect(selection.selectedRows.value).toEqual([{ id: 2 }]));
+    });
+
+    it('accepts the useGrid() return value, the element, a getter and a selector', () => {
+      let owner!: ReturnType<typeof useGrid>;
+      app = createApp({
+        setup() {
+          owner = useGrid();
+          return () => h(TbwGrid, { rows: [], id: 'target-grid' });
+        },
+      });
+      app.mount(mountEl);
+      const gridEl = mountEl.querySelector('tbw-grid')!;
+
+      expect(resolveGridTarget(owner)).toBe(gridEl);
+      expect(resolveGridTarget(gridEl)).toBe(gridEl);
+      expect(resolveGridTarget(() => gridEl)).toBe(gridEl);
+      expect(resolveGridTarget('#target-grid')).toBe(gridEl);
+      expect(resolveGridTarget(ref(null))).toBeNull();
+    });
   });
 });
 

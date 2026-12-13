@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applySort, builtInSort, defaultComparator, reapplyCoreSort, toggleSort } from './sorting';
+import { applySort, builtInSort, clearSort, defaultComparator, reapplyCoreSort, toggleSort } from './sorting';
 
 // Mock renderHeader to avoid import resolution issues in tests
 vi.mock('./header', () => ({
@@ -31,9 +31,9 @@ function makeGrid(opts: Partial<any> = {}) {
     _bodyEl: host.querySelector('.rows') as HTMLElement,
     _rowPool: [],
     _sortState: opts._sortState || null,
-    __originalOrder: opts.__originalOrder || null,
     __rowRenderEpoch: 0,
     _pluginManager: opts._pluginManager || undefined,
+    query: () => [],
     findHeaderRow: function () {
       return this._headerRowEl;
     },
@@ -43,12 +43,21 @@ function makeGrid(opts: Partial<any> = {}) {
       },
     },
     dispatchEvent: (ev: any) => events.push(ev),
+    sort(field: string | null) {
+      if (field === null && this._sortState) {
+        const col = this._columns.find((c: any) => c.field === this._sortState.field);
+        if (col) clearSort(this, col);
+      }
+    },
     _dispatchHeaderClick: () => false as boolean,
     refreshVirtualWindow: () => {
       /* empty */
     },
     _schedulerRenderHeader: () => {
       /* header render is mocked via vi.mock('./header') above */
+    },
+    _schedulerRequestHeader: () => {
+      /* scheduled header phase; nothing to render in this mock */
     },
     requestStateChange: () => {
       /* empty */
@@ -58,10 +67,28 @@ function makeGrid(opts: Partial<any> = {}) {
       (() => {
         /* noop */
       }),
+    // Stand-in for #rebuildRowModel with no plugins: the source passes through the core sort.
+    _schedulerProcessRows: vi.fn(function (this: any) {
+      this._rows = this._sortState ? reapplyCoreSort(this, [...this.sourceRows]) : this.sourceRows;
+    }),
     __events: events,
   };
+  grid.sourceRows = grid._rows;
   return grid;
 }
+
+describe('clearSort', () => {
+  it('rebuilds the unsorted row model and emits direction 0 for the given column', () => {
+    const g = makeGrid();
+    applySort(g, g._columns[1], 1);
+    clearSort(g, { field: 'name' });
+
+    expect(g._sortState).toBeNull();
+    expect(g._schedulerProcessRows).toHaveBeenCalledOnce();
+    expect(g._rows.map((r: any) => r.id)).toEqual([3, 1, 2]);
+    expect(g.__events.at(-1).detail).toEqual({ field: 'name', direction: 0 });
+  });
+});
 
 describe('toggleSort', () => {
   it('sets ascending sort on first toggle', () => {
@@ -86,14 +113,6 @@ describe('toggleSort', () => {
     toggleSort(g, col);
     toggleSort(g, col);
     expect(g._sortState).toBeNull();
-  });
-
-  it('saves original order before first sort', () => {
-    const g = makeGrid();
-    const originalIds = g._rows.map((r: any) => r.id);
-    const col = g._columns[0];
-    toggleSort(g, col);
-    expect(g.__originalOrder.map((r: any) => r.id)).toEqual(originalIds);
   });
 
   it('restores original order when sort cleared', () => {
@@ -136,6 +155,39 @@ describe('toggleSort', () => {
 });
 
 describe('applySort', () => {
+  it('preserves sparse view entries when reconstructing source order', () => {
+    const first = { value: 1 };
+    const second = { value: 1 };
+    const source = new Array<typeof first | undefined>(3);
+    source[0] = first;
+    source[2] = second;
+    const g = makeGrid({
+      rows: source.slice(),
+      columns: [{ field: 'value' }],
+      _sortState: { field: 'other', direction: 1 },
+    });
+    g.sourceRows = source;
+
+    applySort(g, g._columns[0], 1);
+    expect(g._rows).toEqual([first, second, undefined]);
+  });
+
+  it('preserves repeated and non-source rows without restoring excluded rows on a field switch', () => {
+    const repeated = { id: 'repeated', value: 1 };
+    const included = { id: 'included', value: 1 };
+    const excluded = { id: 'excluded', value: 1 };
+    const extra = { id: 'extra', value: 1 };
+    const g = makeGrid({
+      rows: [included, extra, repeated, repeated],
+      columns: [{ field: 'value' }],
+      _sortState: { field: 'id', direction: 1 },
+    });
+    g.sourceRows = [repeated, excluded, included, repeated];
+
+    applySort(g, g._columns[0], 1);
+    expect(g._rows).toEqual([repeated, included, repeated, extra]);
+  });
+
   it('sorts rows ascending by field', () => {
     const g = makeGrid();
     applySort(g, g._columns[0], 1);
@@ -185,6 +237,124 @@ describe('applySort', () => {
     // nulls should sort to top
     const values = g._rows.map((r: any) => r.value);
     expect(values[0]).toBeNull();
+  });
+
+  it('sorts NaN and Invalid Date values as blank values', () => {
+    const numeric = makeGrid({
+      rows: [
+        { id: 1, value: 5 },
+        { id: 2, value: Number.NaN },
+        { id: 3, value: 0 },
+        { id: 4, value: 2 },
+      ],
+      columns: [{ field: 'value', sortable: true }],
+    });
+    applySort(numeric, numeric._columns[0], 1);
+    expect(Number.isNaN(numeric._rows[0].value)).toBe(true);
+    expect(numeric._rows.map((r: any) => r.value).slice(1)).toEqual([0, 2, 5]);
+
+    const dates = makeGrid({
+      rows: [
+        { id: 1, value: new Date('2024-03-01') },
+        { id: 2, value: new Date('invalid') },
+        { id: 3, value: new Date('2023-12-01') },
+      ],
+      columns: [{ field: 'value', sortable: true }],
+    });
+    applySort(dates, dates._columns[0], 1);
+    expect(dates._rows.map((r: any) => r.value.getTime())).toEqual([
+      Number.NaN,
+      1701388800000,
+      1709251200000,
+    ]);
+  });
+
+  it('fully sorts mixed number and string values', () => {
+    const g = makeGrid({
+      rows: [
+        { id: 1, value: 10 },
+        { id: 2, value: 'n/a' },
+        { id: 3, value: 2 },
+        { id: 4, value: 7 },
+        { id: 5, value: 'n/a' },
+        { id: 6, value: 1 },
+        { id: 7, value: 5 },
+      ],
+      columns: [{ field: 'value', sortable: true }],
+    });
+    applySort(g, g._columns[0], 1);
+    expect(g._rows.map((r: any) => r.value)).toEqual([1, 2, 5, 7, 10, 'n/a', 'n/a']);
+
+    applySort(g, g._columns[0], -1);
+    expect(g._rows.map((r: any) => r.value)).toEqual(['n/a', 'n/a', 10, 7, 5, 2, 1]);
+  });
+
+  it('orders booleans and bigints consistently in plain and accessor paths', () => {
+    const plain = makeGrid({
+      rows: [
+        { id: 1, value: false },
+        { id: 2, value: 2n },
+        { id: 3, value: 10 },
+        { id: 4, value: true },
+        { id: 5, value: 1 },
+      ],
+      columns: [{ field: 'value', sortable: true }],
+    });
+    applySort(plain, plain._columns[0], 1);
+    expect(plain._rows.map((r: any) => r.value)).toEqual([false, true, 1, 2n, 10]);
+    applySort(plain, plain._columns[0], -1);
+    expect(plain._rows.map((r: any) => r.value)).toEqual([10, 2n, true, 1, false]);
+
+    const accessorCols = [
+      {
+        field: 'computed',
+        valueAccessor: ({ row }: { row: { value: unknown } }) => row.value,
+      },
+    ];
+    const accessor = builtInSort(
+      [{ value: false }, { value: 2n }, { value: 10 }, { value: true }, { value: 1 }],
+      { field: 'computed', direction: 1 },
+      accessorCols as any,
+    );
+    expect(accessor.map((r) => r.value)).toEqual([false, true, 1, 2n, 10]);
+  });
+
+  it('sorts blank and mixed values consistently through dotted fields', () => {
+    const rows = [
+      { id: 1, nested: { value: Number.NaN } },
+      { id: 2, nested: { value: null } },
+      { id: 3, nested: { value: 5 } },
+      { id: 4, nested: { value: 'n/a' } },
+      { id: 5, nested: { value: 0 } },
+    ];
+    const cols = [{ field: 'nested.value' }] as any;
+
+    const ascending = builtInSort(rows, { field: 'nested.value', direction: 1 }, cols);
+    expect(ascending.map((r) => r.id)).toEqual([1, 2, 5, 3, 4]);
+
+    const descending = builtInSort(rows, { field: 'nested.value', direction: -1 }, cols);
+    expect(descending.map((r) => r.id)).toEqual([4, 3, 5, 1, 2]);
+  });
+
+  it('sorts invalid and valid dates consistently through accessors', () => {
+    const rows = [
+      { id: 1, value: new Date('2024-03-01') },
+      { id: 2, value: new Date('invalid') },
+      { id: 3, value: new Date('2023-12-01') },
+      { id: 4, value: null },
+    ];
+    const cols = [
+      {
+        field: 'computed',
+        valueAccessor: ({ row }: { row: { value: unknown } }) => row.value,
+      },
+    ] as any;
+
+    const ascending = builtInSort(rows, { field: 'computed', direction: 1 }, cols);
+    expect(ascending.map((r) => r.id)).toEqual([2, 4, 3, 1]);
+
+    const descending = builtInSort(rows, { field: 'computed', direction: -1 }, cols);
+    expect(descending.map((r) => r.id)).toEqual([1, 3, 2, 4]);
   });
 
   it('emits sort-change event', () => {
@@ -292,6 +462,22 @@ describe('defaultComparator', () => {
   it('returns 1 when second is null/undefined', () => {
     expect(defaultComparator(5, null)).toBe(1);
     expect(defaultComparator('a', undefined)).toBe(1);
+  });
+
+  it('treats NaN and invalid dates as blank values', () => {
+    expect(defaultComparator(Number.NaN, 5)).toBe(-1);
+    expect(defaultComparator(new Date('invalid'), 'value')).toBe(-1);
+    expect(defaultComparator(Number.NaN, Number.NaN)).toBe(0);
+    expect(defaultComparator(Number.NaN, null)).toBe(0);
+    expect(defaultComparator(undefined, new Date('invalid'))).toBe(0);
+  });
+
+  it('orders numbers before strings', () => {
+    expect(defaultComparator(10, 'n/a')).toBe(-1);
+    expect(defaultComparator('n/a', 10)).toBe(1);
+    expect(defaultComparator(false, 1)).toBe(-1);
+    expect(defaultComparator(2n, 10)).toBe(-1);
+    expect(defaultComparator(false, 'n/a')).toBe(-1);
   });
 
   it('compares numbers correctly', () => {
@@ -481,19 +667,6 @@ describe('reapplyCoreSort', () => {
     const result = reapplyCoreSort(g, input);
     expect(result.map((r: any) => r.id)).toEqual([1, 2, 3]);
   });
-
-  it('updates __originalOrder to the current (unsorted) input', () => {
-    const g = makeGrid({
-      _sortState: { field: 'id', direction: 1 },
-      __originalOrder: [{ id: 99 }], // stale
-    });
-    const input = [
-      { id: 3, name: 'C', value: 30 },
-      { id: 1, name: 'A', value: 10 },
-    ];
-    reapplyCoreSort(g, input);
-    expect(g.__originalOrder.map((r: any) => r.id)).toEqual([3, 1]);
-  });
 });
 
 describe('sorting with row-structure plugins (grouping/tree/pivot)', () => {
@@ -510,7 +683,7 @@ describe('sorting with row-structure plugins (grouping/tree/pivot)', () => {
       const g = makeGridWithRowStructurePlugins();
       applySort(g, g._columns[0], 1);
 
-      expect(g._requestSchedulerPhase).toHaveBeenCalledWith(4, 'sort-apply');
+      expect(g._requestSchedulerPhase).toHaveBeenCalledWith(4);
     });
 
     it('sets _sortState before delegating to scheduler', () => {
@@ -565,7 +738,7 @@ describe('sorting with row-structure plugins (grouping/tree/pivot)', () => {
       toggleSort(g, col); // clear
 
       expect(g._sortState).toBeNull();
-      expect(g._requestSchedulerPhase).toHaveBeenCalledWith(4, 'sort-clear');
+      expect(g._requestSchedulerPhase).toHaveBeenCalledWith(4);
     });
 
     it('emits sort-change with direction 0 on scheduler-delegated clear', () => {
@@ -580,16 +753,16 @@ describe('sorting with row-structure plugins (grouping/tree/pivot)', () => {
       expect(lastEvent.detail).toEqual({ field: 'id', direction: 0 });
     });
 
-    it('does NOT restore __originalOrder directly when clearing with row-structure plugins', () => {
+    it('delegates the clear to the scheduler with row-structure plugins', () => {
       const g = makeGridWithRowStructurePlugins();
       const col = g._columns[0];
-      toggleSort(g, col); // asc — saves __originalOrder
+      toggleSort(g, col); // asc
       toggleSort(g, col); // desc
-      toggleSort(g, col); // clear — should NOT directly set _rows
+      toggleSort(g, col); // clear — should NOT rebuild synchronously
 
-      // _rows should not have been directly manipulated to __originalOrder.
       // The scheduler handles it via #rebuildRowModel.
-      expect(g._requestSchedulerPhase).toHaveBeenCalledWith(4, 'sort-clear');
+      expect(g._schedulerProcessRows).not.toHaveBeenCalled();
+      expect(g._requestSchedulerPhase).toHaveBeenCalledWith(4);
     });
   });
 

@@ -142,6 +142,10 @@ const columnRegistries = new WeakMap<HTMLElement, ColumnRegistry>();
 // Secondary registry by field name to handle React element re-creation
 // React may create new DOM elements on re-render, so we also store by field
 const fieldRegistries = new Map<string, ColumnRegistry>();
+const registeredFields = new Set<string>();
+const columnRegistryGrids = new WeakMap<HTMLElement, HTMLElement>();
+const fieldRegistriesByGrid = new WeakMap<HTMLElement, Map<string, ColumnRegistry>>();
+const typeRegistryGrids = new WeakMap<HTMLElement, HTMLElement>();
 const typeRegistriesByGrid = new WeakMap<HTMLElement, Map<string, TypeRegistry>>();
 const fallbackTypeRegistries = new Map<string, TypeRegistry>();
 const registeredTypeNames = new Set<string>();
@@ -150,11 +154,34 @@ function resolveOwningGrid(element: HTMLElement): HTMLElement | undefined {
   return (element.closest('tbw-grid, [data-tbw-grid]') as HTMLElement | null) ?? undefined;
 }
 
+function getFieldRegistryMap(element: HTMLElement, create: true): Map<string, ColumnRegistry>;
+function getFieldRegistryMap(element: HTMLElement, create: false): Map<string, ColumnRegistry> | undefined;
+function getFieldRegistryMap(element: HTMLElement, create: boolean): Map<string, ColumnRegistry> | undefined {
+  const grid = resolveOwningGrid(element) ?? columnRegistryGrids.get(element);
+  if (!grid) return fieldRegistries;
+  columnRegistryGrids.set(element, grid);
+  let registries = fieldRegistriesByGrid.get(grid);
+  if (!registries && create) {
+    registries = new Map();
+    fieldRegistriesByGrid.set(grid, registries);
+  }
+  return registries;
+}
+
+function registerField(element: HTMLElement, field: string): ColumnRegistry {
+  registeredFields.add(field);
+  const registries = getFieldRegistryMap(element, true);
+  const registry = registries.get(field) ?? {};
+  registries.set(field, registry);
+  return registry;
+}
+
 function getTypeRegistryMap(element: HTMLElement, create: boolean): Map<string, TypeRegistry> | undefined {
-  const gridEl = resolveOwningGrid(element);
+  const gridEl = resolveOwningGrid(element) ?? typeRegistryGrids.get(element);
   if (!gridEl) {
     return fallbackTypeRegistries;
   }
+  typeRegistryGrids.set(element, gridEl);
   const existing = typeRegistriesByGrid.get(gridEl);
   if (existing || !create) {
     return existing;
@@ -190,9 +217,7 @@ export function registerColumnRenderer(
 
   // Also register by field name for fallback lookup
   if (field) {
-    const fieldRegistry = fieldRegistries.get(field) ?? {};
-    fieldRegistry.renderer = renderer;
-    fieldRegistries.set(field, fieldRegistry);
+    registerField(element, field).renderer = renderer;
   }
   // Callback replacement does not mutate light DOM, so its cached column needs an explicit reparse.
   if (replacing) element.closest<DataGridElement>('tbw-grid, [data-tbw-grid]')?.refreshColumns?.();
@@ -213,9 +238,7 @@ export function registerColumnEditor(
 
   // Also register by field name for fallback lookup
   if (field) {
-    const fieldRegistry = fieldRegistries.get(field) ?? {};
-    fieldRegistry.editor = editor;
-    fieldRegistries.set(field, fieldRegistry);
+    registerField(element, field).editor = editor;
   }
 }
 
@@ -233,9 +256,7 @@ export function registerColumnHeaderRenderer(
   columnRegistries.set(element, registry);
 
   if (field) {
-    const fieldRegistry = fieldRegistries.get(field) ?? {};
-    fieldRegistry.headerRenderer = renderer;
-    fieldRegistries.set(field, fieldRegistry);
+    registerField(element, field).headerRenderer = renderer;
   }
 }
 
@@ -253,9 +274,7 @@ export function registerColumnHeaderLabelRenderer(
   columnRegistries.set(element, registry);
 
   if (field) {
-    const fieldRegistry = fieldRegistries.get(field) ?? {};
-    fieldRegistry.headerLabelRenderer = renderer;
-    fieldRegistries.set(field, fieldRegistry);
+    registerField(element, field).headerLabelRenderer = renderer;
   }
 }
 
@@ -266,14 +285,12 @@ export function registerColumnHeaderLabelRenderer(
 export function getColumnHeaderRenderer(
   element: HTMLElement,
 ): ((ctx: HeaderCellContext<unknown>) => ReactNode) | undefined {
-  let renderer = columnRegistries.get(element)?.headerRenderer;
-  if (!renderer) {
-    const field = element.getAttribute('field');
-    if (field) {
-      renderer = fieldRegistries.get(field)?.headerRenderer;
-    }
+  const field = element.getAttribute('field');
+  if (field) {
+    const renderer = getFieldRegistryMap(element, false)?.get(field)?.headerRenderer;
+    if (renderer) return renderer;
   }
-  return renderer;
+  return columnRegistries.get(element)?.headerRenderer;
 }
 
 /**
@@ -283,34 +300,27 @@ export function getColumnHeaderRenderer(
 export function getColumnHeaderLabelRenderer(
   element: HTMLElement,
 ): ((ctx: HeaderLabelContext<unknown>) => ReactNode) | undefined {
-  let renderer = columnRegistries.get(element)?.headerLabelRenderer;
-  if (!renderer) {
-    const field = element.getAttribute('field');
-    if (field) {
-      renderer = fieldRegistries.get(field)?.headerLabelRenderer;
-    }
+  const field = element.getAttribute('field');
+  if (field) {
+    const renderer = getFieldRegistryMap(element, false)?.get(field)?.headerLabelRenderer;
+    if (renderer) return renderer;
   }
-  return renderer;
+  return columnRegistries.get(element)?.headerLabelRenderer;
 }
 
 /**
  * Get the renderer registered for a column element.
- * Falls back to field-based lookup if WeakMap lookup fails.
+ * Resolves the latest renderer for the field within the element's grid.
  */
 export function getColumnRenderer(
   element: HTMLElement,
 ): ((ctx: CellRenderContext<unknown, unknown>) => ReactNode) | undefined {
-  let renderer = columnRegistries.get(element)?.renderer;
-
-  // Fallback to field-based lookup for React element re-creation scenarios
-  if (!renderer) {
-    const field = element.getAttribute('field');
-    if (field) {
-      renderer = fieldRegistries.get(field)?.renderer;
-    }
+  const field = element.getAttribute('field');
+  if (field) {
+    const renderer = getFieldRegistryMap(element, false)?.get(field)?.renderer;
+    if (renderer) return renderer;
   }
-
-  return renderer;
+  return columnRegistries.get(element)?.renderer;
 }
 
 /**
@@ -320,17 +330,12 @@ export function getColumnRenderer(
 export function getColumnEditor(
   element: HTMLElement,
 ): ((ctx: ColumnEditorContext<unknown, unknown>) => ReactNode) | undefined {
-  let editor = columnRegistries.get(element)?.editor;
-
-  // Fallback to field-based lookup for React element re-creation scenarios
-  if (!editor) {
-    const field = element.getAttribute('field');
-    if (field) {
-      editor = fieldRegistries.get(field)?.editor;
-    }
+  const field = element.getAttribute('field');
+  if (field) {
+    const editor = getFieldRegistryMap(element, false)?.get(field)?.editor;
+    if (editor) return editor;
   }
-
-  return editor;
+  return columnRegistries.get(element)?.editor;
 }
 
 export function registerTypeRenderer(
@@ -384,7 +389,7 @@ export function getTypeEditor(
  * @internal
  */
 export function getRegisteredFields(): string[] {
-  return Array.from(fieldRegistries.keys());
+  return Array.from(registeredFields);
 }
 
 /** @internal */
@@ -480,6 +485,9 @@ export class GridAdapter implements FrameworkAdapter {
    */
   private editorBeforeCloseUnsubs = new Map<string, () => void>();
   private typeDefaults: TypeDefaultsMap | null = null;
+  // One shared adapter serves every DataGrid, so each grid's provider map is kept
+  // separately; sibling grids under different providers must not overwrite each other (#957).
+  private typeDefaultsByGrid = new WeakMap<HTMLElement, TypeDefaultsMap | null>();
 
   /** @since 2.6.1 */
   canRetainCellView(cell: HTMLElement): boolean {
@@ -491,12 +499,17 @@ export class GridAdapter implements FrameworkAdapter {
 
   /**
    * Sets the type defaults map for this adapter.
-   * Called by DataGrid when it receives type defaults from context.
+   * Called by DataGrid with its nearest `GridTypeProvider` map and its grid element.
+   * Without `gridEl`, sets the fallback map used by grids that never registered one.
    *
    * @internal
    */
-  setTypeDefaults(defaults: TypeDefaultsMap | null): void {
-    this.typeDefaults = defaults;
+  setTypeDefaults(defaults: TypeDefaultsMap | null, gridEl?: HTMLElement): void {
+    if (gridEl) {
+      this.typeDefaultsByGrid.set(gridEl, defaults);
+    } else {
+      this.typeDefaults = defaults;
+    }
   }
 
   /**
@@ -519,7 +532,7 @@ export class GridAdapter implements FrameworkAdapter {
     // If not found in WeakMap, try field-based lookup
     // This handles the case where React re-renders and creates new elements
     if (!registry && field) {
-      const fieldRegistry = fieldRegistries.get(field);
+      const fieldRegistry = getFieldRegistryMap(element, false)?.get(field);
       if (
         fieldRegistry &&
         (fieldRegistry.renderer ||
@@ -575,6 +588,9 @@ export class GridAdapter implements FrameworkAdapter {
     // Cell cache for this field - maps cell element to its portal key + container
     const cellCache = new WeakMap<HTMLElement, CellPortalCache>();
     const renderer: ColumnViewRenderer<TRow, TValue> = (ctx) => {
+      const currentRenderFn = getColumnRenderer(element) ?? getTypeRenderer(element);
+      if (!currentRenderFn) return undefined;
+
       // Get the cell element from context (if available)
       const cellEl = (ctx as any).cellEl as HTMLElement | undefined;
 
@@ -586,7 +602,7 @@ export class GridAdapter implements FrameworkAdapter {
             // Reuse existing portal - update element synchronously
             renderToContainer(
               cached.container,
-              renderFn(ctx as CellRenderContext<unknown, unknown>),
+              currentRenderFn(ctx as CellRenderContext<unknown, unknown>),
               cached.portalKey,
               gridEl ?? undefined,
             );
@@ -608,7 +624,7 @@ export class GridAdapter implements FrameworkAdapter {
 
         const portalKey = renderToContainer(
           container,
-          renderFn(ctx as CellRenderContext<unknown, unknown>),
+          currentRenderFn(ctx as CellRenderContext<unknown, unknown>),
           undefined,
           gridEl ?? undefined,
         );
@@ -627,7 +643,7 @@ export class GridAdapter implements FrameworkAdapter {
 
       const portalKey = renderToContainer(
         container,
-        renderFn(ctx as CellRenderContext<unknown, unknown>),
+        currentRenderFn(ctx as CellRenderContext<unknown, unknown>),
         undefined,
         gridEl ?? undefined,
       );
@@ -648,9 +664,7 @@ export class GridAdapter implements FrameworkAdapter {
    * with commit/cancel callbacks passed as props.
    */
   createEditor<TRow = unknown, TValue = unknown>(element: HTMLElement): ColumnEditorSpec<TRow, TValue> | undefined {
-    const editorFn = getColumnEditor(element) ?? getTypeEditor(element);
-
-    if (!editorFn) {
+    if (!getColumnEditor(element) && !getTypeEditor(element)) {
       return undefined;
     }
 
@@ -658,6 +672,9 @@ export class GridAdapter implements FrameworkAdapter {
     const gridEl = (element.closest('tbw-grid, [data-tbw-grid]') as HTMLElement | null) ?? undefined;
 
     return (ctx: ColumnEditorContext<TRow, TValue>) => {
+      const latestEditorFn = getColumnEditor(element) ?? getTypeEditor(element);
+      if (!latestEditorFn) return document.createElement('div');
+
       // Create container for React
       const container = document.createElement('div');
       container.className = 'react-cell-editor';
@@ -665,7 +682,7 @@ export class GridAdapter implements FrameworkAdapter {
 
       const portalKey = renderToContainer(
         container,
-        editorFn(ctx as ColumnEditorContext<unknown, unknown>),
+        latestEditorFn(ctx as ColumnEditorContext<unknown, unknown>),
         undefined,
         gridEl,
       );
@@ -696,9 +713,17 @@ export class GridAdapter implements FrameworkAdapter {
   createHeaderRenderer<TRow = unknown>(
     element: HTMLElement,
   ): ((ctx: HeaderCellContext<TRow>) => HTMLElement) | undefined {
-    const renderFn = getColumnHeaderRenderer(element);
-    if (!renderFn) return undefined;
-    return wrapReactHeaderRenderer(renderFn as (ctx: HeaderCellContext<TRow>) => ReactNode);
+    if (!getColumnHeaderRenderer(element)) return undefined;
+    return (ctx: HeaderCellContext<TRow>) => {
+      const latest = getColumnHeaderRenderer(element);
+      if (!latest) return document.createElement('span');
+      const container = document.createElement('span');
+      container.style.display = 'contents';
+      const gridEl = (element.closest('tbw-grid, [data-tbw-grid]') as HTMLElement | null) ?? undefined;
+      const portalKey = renderToContainer(container, latest(ctx as HeaderCellContext<unknown>), undefined, gridEl);
+      this.trackPortal(portalKey, container, false);
+      return container;
+    };
   }
 
   /**
@@ -710,9 +735,17 @@ export class GridAdapter implements FrameworkAdapter {
   createHeaderLabelRenderer<TRow = unknown>(
     element: HTMLElement,
   ): ((ctx: HeaderLabelContext<TRow>) => HTMLElement) | undefined {
-    const renderFn = getColumnHeaderLabelRenderer(element);
-    if (!renderFn) return undefined;
-    return wrapReactHeaderLabelRenderer(renderFn as (ctx: HeaderLabelContext<TRow>) => ReactNode);
+    if (!getColumnHeaderLabelRenderer(element)) return undefined;
+    return (ctx: HeaderLabelContext<TRow>) => {
+      const latest = getColumnHeaderLabelRenderer(element);
+      if (!latest) return document.createElement('span');
+      const container = document.createElement('span');
+      container.style.display = 'contents';
+      const gridEl = (element.closest('tbw-grid, [data-tbw-grid]') as HTMLElement | null) ?? undefined;
+      const portalKey = renderToContainer(container, latest(ctx as HeaderLabelContext<unknown>), undefined, gridEl);
+      this.trackPortal(portalKey, container, false);
+      return container;
+    };
   }
 
   /**
@@ -776,15 +809,13 @@ export class GridAdapter implements FrameworkAdapter {
    * Renders React components into tool panel containers.
    */
   createToolPanelRenderer(element: HTMLElement): ((container: HTMLElement) => void | (() => void)) | undefined {
-    const renderFn = getToolPanelRenderer(element);
-
-    if (!renderFn) {
-      return undefined;
-    }
+    if (!getToolPanelRenderer(element)) return undefined;
 
     const gridElement = element.closest('tbw-grid, [data-tbw-grid]') as DataGridElement | null;
 
     return (container: HTMLElement) => {
+      const renderFn = getToolPanelRenderer(element);
+      if (!renderFn) return undefined;
       const ctx: ToolPanelContext = {
         grid: gridElement ?? (container as DataGridElement),
       };
@@ -826,30 +857,33 @@ export class GridAdapter implements FrameworkAdapter {
    * ```
    */
   getTypeDefault<TRow = unknown>(type: string, gridEl?: HTMLElement): TypeDefault<TRow> | undefined {
-    if (!this.typeDefaults) {
+    const defaults =
+      gridEl && this.typeDefaultsByGrid.has(gridEl) ? this.typeDefaultsByGrid.get(gridEl) : this.typeDefaults;
+    if (!defaults) {
       return undefined;
     }
 
     // TypeDefault stored in registry uses unknown since it's framework-agnostic storage.
     // We cast to TRow for type-safe usage at consumption time.
-    const reactDefault = this.typeDefaults[type] as ReactTypeDefault<TRow> | undefined;
+    const reactDefault = defaults[type] as ReactTypeDefault<TRow> | undefined;
     if (!reactDefault) {
       return undefined;
     }
 
-    const typeDefault: TypeDefault<TRow> = {
-      editorParams: reactDefault.editorParams,
-    };
+    // Carry every other BaseTypeDefault property (format, width, cellClass, …)
+    // through unchanged; only the framework-specific renderers need bridging.
+    const { renderer, editor, filterPanelRenderer, ...rest } = reactDefault;
+    const typeDefault: TypeDefault<TRow> = { ...rest };
 
     // Create renderer function that renders React component
-    if (reactDefault.renderer) {
-      typeDefault.renderer = this.createTypeRenderer<TRow>(reactDefault.renderer, gridEl);
+    if (renderer) {
+      typeDefault.renderer = this.createTypeRenderer<TRow>(renderer, gridEl);
     }
 
     // Create editor function that renders React component
-    if (reactDefault.editor) {
+    if (editor) {
       // Type assertion needed: adapter bridges TRow to core's unknown
-      typeDefault.editor = this.createTypeEditor<TRow>(reactDefault.editor, gridEl) as TypeDefault<TRow>['editor'];
+      typeDefault.editor = this.createTypeEditor<TRow>(editor, gridEl) as TypeDefault<TRow>['editor'];
     }
 
     // Create filterPanelRenderer function that renders React component into filter panel.
@@ -857,12 +891,8 @@ export class GridAdapter implements FrameworkAdapter {
     // via {@link registerFilterPanelTypeDefaultBridge}. Without that import,
     // type-default filter panels are dropped silently (filtering itself also
     // requires the feature import, so this is not a new precondition).
-    if (reactDefault.filterPanelRenderer && filterPanelTypeDefaultBridge) {
-      typeDefault.filterPanelRenderer = filterPanelTypeDefaultBridge(
-        reactDefault.filterPanelRenderer,
-        gridEl,
-        this.bridgeContext,
-      );
+    if (filterPanelRenderer && filterPanelTypeDefaultBridge) {
+      typeDefault.filterPanelRenderer = filterPanelTypeDefaultBridge(filterPanelRenderer, gridEl, this.bridgeContext);
     }
 
     return typeDefault;
@@ -963,6 +993,7 @@ export class GridAdapter implements FrameworkAdapter {
     for (const unsub of this.editorBeforeCloseUnsubs.values()) unsub();
     this.editorBeforeCloseUnsubs.clear();
     fieldRegistries.clear();
+    registeredFields.clear();
     // Type registries are scoped by grid element via WeakMap. Avoid global
     // clears here so other mounted grids keep their type registrations.
   }

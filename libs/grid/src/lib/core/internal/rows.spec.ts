@@ -1,19 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-
-// Mock the columns module to provide addPart
-vi.mock('./columns', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./columns')>();
-  return {
-    ...actual,
-    addPart: (el: Element, part: string) => {
-      const current = el.getAttribute('part') || '';
-      el.setAttribute('part', current ? `${current} ${part}` : part);
-    },
-  };
-});
-
 import { setCellLoadingState, setRowLoadingState } from './loading';
-import { handleRowClick, renderVisibleRows } from './rows';
+import { handleRowClick, renderVisibleRows, syncHeaderRowCount } from './rows';
 
 /**
  * Creates a minimal InternalGrid mock for row rendering tests.
@@ -93,6 +80,14 @@ describe('renderVisibleRows', () => {
     const row = g._bodyEl.querySelector('.data-grid-row')!;
     const cells = row.querySelectorAll('.cell');
     expect(cells.length).toBe(4);
+  });
+
+  it('keeps editable and boolean cells out of the tab order', () => {
+    const g = makeGrid();
+    renderVisibleRows(g, 0, 1, 1);
+    const row = g._bodyEl.querySelector('.data-grid-row')!;
+    const activeCell = row.querySelector('.cell[data-col="2"]') as HTMLElement;
+    expect(activeCell.tabIndex).toBe(-1);
   });
 
   it('formats boolean cells with checkbox glyphs', () => {
@@ -322,6 +317,156 @@ describe('renderVisibleRows', () => {
     renderVisibleRows(g, 0, 1, 1);
     expect(capturedGridRefs.length).toBe(1);
     expect(capturedGridRefs[0]).toBe(g);
+  });
+});
+
+describe('syncHeaderRowCount (#583)', () => {
+  /** Attach a `.header > .header-row` to the mock so the probe is scoped to this grid. */
+  function withHeader(g: any) {
+    const header = document.createElement('div');
+    header.className = 'header';
+    const headerRow = document.createElement('div');
+    headerRow.className = 'header-row';
+    headerRow.setAttribute('role', 'row');
+    headerRow.setAttribute('aria-rowindex', '1');
+    header.appendChild(headerRow);
+    g.appendChild(header);
+    g.appendChild(g._bodyEl);
+    g._headerRowEl = headerRow;
+    return header;
+  }
+
+  function addGroupRow(header: HTMLElement) {
+    const groupRow = document.createElement('div');
+    groupRow.className = 'header-group-row';
+    groupRow.setAttribute('role', 'row');
+    header.insertBefore(groupRow, header.firstChild);
+    return groupRow;
+  }
+
+  it('shifts aria-rowindex on pooled rows when a group header row appears after the ROWS pass', () => {
+    const g = makeGrid();
+    const header = withHeader(g);
+    renderVisibleRows(g, 0, 2, 1);
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(g.__cachedHeaderRowCount).toBe(1);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('2');
+
+    // GroupingColumnsPlugin.afterRender inserts the row AFTER renderVisibleRows ran.
+    const groupRow = addGroupRow(header);
+    expect(syncHeaderRowCount(g)).toBe(true);
+    expect(g.__cachedHeaderRowCount).toBe(2);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
+    expect(rows[1].getAttribute('aria-rowindex')).toBe('4');
+    // Header rows are renumbered 1..n in DOM order too.
+    expect(groupRow.getAttribute('aria-rowindex')).toBe('1');
+    expect(g._headerRowEl.getAttribute('aria-rowindex')).toBe('2');
+  });
+
+  it('shifts back when the group header row is removed at runtime', () => {
+    const g = makeGrid();
+    const header = withHeader(g);
+    const groupRow = addGroupRow(header);
+    renderVisibleRows(g, 0, 2, 1);
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
+
+    groupRow.remove();
+    expect(syncHeaderRowCount(g)).toBe(true);
+    expect(g.__cachedHeaderRowCount).toBe(1);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('2');
+    expect(g._headerRowEl.getAttribute('aria-rowindex')).toBe('1');
+  });
+
+  it('renumbers the header rows even when the count is unchanged (renderHeader resets .header-row to 1)', () => {
+    const g = makeGrid();
+    const header = withHeader(g);
+    const groupRow = addGroupRow(header);
+    renderVisibleRows(g, 0, 2, 1);
+    syncHeaderRowCount(g);
+    expect(g._headerRowEl.getAttribute('aria-rowindex')).toBe('2');
+
+    // A HEADER-phase render re-stamps .header-row as 1 while the group row persists.
+    g._headerRowEl.setAttribute('aria-rowindex', '1');
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(syncHeaderRowCount(g)).toBe(false);
+    expect(groupRow.getAttribute('aria-rowindex')).toBe('1');
+    expect(g._headerRowEl.getAttribute('aria-rowindex')).toBe('2');
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
+  });
+
+  it('is a no-op when the header structure is unchanged', () => {
+    const g = makeGrid();
+    const header = withHeader(g);
+    addGroupRow(header);
+    renderVisibleRows(g, 0, 2, 1);
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(syncHeaderRowCount(g)).toBe(false);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
+  });
+
+  it('keeps the next render consistent with the re-stamped rows', () => {
+    const g = makeGrid();
+    const header = withHeader(g);
+    renderVisibleRows(g, 0, 2, 1);
+    addGroupRow(header);
+    syncHeaderRowCount(g);
+    // A subsequent ROWS pass reads the updated cache and leaves the rows alone.
+    renderVisibleRows(g, 0, 2, 1);
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
+    expect(rows[1].getAttribute('aria-rowindex')).toBe('4');
+  });
+
+  it("ignores a nested grid's group header row (probe is scoped to this grid's header)", () => {
+    const g = makeGrid();
+    withHeader(g);
+    renderVisibleRows(g, 0, 2, 1);
+    // A nested grid rendered inside a cell carries its own .header-group-row.
+    const nested = document.createElement('div');
+    nested.innerHTML =
+      '<div class="header"><div class="header-group-row" role="row"></div><div class="header-row" role="row"></div></div>';
+    g._bodyEl.querySelector('.cell').appendChild(nested);
+    expect(syncHeaderRowCount(g)).toBe(false);
+    expect(g.__cachedHeaderRowCount).toBe(1);
+  });
+
+  it('counts zero header rows when the header has no role="row" (no columns, #586)', () => {
+    const g = makeGrid();
+    withHeader(g);
+    // renderHeader strips role="row" from a header without columnheader children.
+    g._headerRowEl.removeAttribute('role');
+    renderVisibleRows(g, 0, 2, 1);
+    expect(g.__cachedHeaderRowCount).toBe(0);
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('1');
+
+    // Columns arrive: the header becomes a row again and the data rows shift down.
+    g._headerRowEl.setAttribute('role', 'row');
+    expect(syncHeaderRowCount(g)).toBe(true);
+    expect(g.__cachedHeaderRowCount).toBe(1);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('2');
+  });
+
+  it('excludes a header the Responsive plugin hid from the accessibility tree (card mode)', () => {
+    const g = makeGrid();
+    const header = withHeader(g);
+    addGroupRow(header);
+    renderVisibleRows(g, 0, 2, 1);
+    const rows = g._bodyEl.querySelectorAll('.data-grid-row');
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
+
+    // Card mode: `.header` is display:none, declared via aria-hidden on the container.
+    header.setAttribute('aria-hidden', 'true');
+    expect(syncHeaderRowCount(g)).toBe(true);
+    expect(g.__cachedHeaderRowCount).toBe(0);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('1');
+    expect(rows[1].getAttribute('aria-rowindex')).toBe('2');
+
+    header.removeAttribute('aria-hidden');
+    expect(syncHeaderRowCount(g)).toBe(true);
+    expect(g.__cachedHeaderRowCount).toBe(2);
+    expect(rows[0].getAttribute('aria-rowindex')).toBe('3');
   });
 });
 
@@ -605,14 +750,24 @@ describe('cellClass callback', () => {
   });
 });
 
+/** The grid's plugin-manager stub, created on first use (render hooks dispatch through it). */
+function hooks(g: any) {
+  return (g._pluginManager ??= {
+    hasAfterCellRenderHook: () => false,
+    hasAfterRowRenderHook: () => false,
+    afterCellRender: () => undefined,
+    afterRowRender: () => undefined,
+  });
+}
+
 describe('afterCellRender hook', () => {
   it('calls hook for each cell when plugin has hook registered', () => {
     const g = makeGrid();
     const hookCalls: { rowIndex: number; colIndex: number; value: any }[] = [];
 
     // Mock the hook detection and call methods
-    g._hasAfterCellRenderHook = () => true;
-    g._afterCellRender = (ctx: any) => {
+    hooks(g).hasAfterCellRenderHook = () => true;
+    hooks(g).afterCellRender = (ctx: any) => {
       hookCalls.push({
         rowIndex: ctx.rowIndex,
         colIndex: ctx.colIndex,
@@ -635,8 +790,8 @@ describe('afterCellRender hook', () => {
     const g = makeGrid();
     const hookCalls: any[] = [];
 
-    g._hasAfterCellRenderHook = () => false;
-    g._afterCellRender = (ctx: any) => {
+    hooks(g).hasAfterCellRenderHook = () => false;
+    hooks(g).afterCellRender = (ctx: any) => {
       hookCalls.push(ctx);
     };
 
@@ -650,8 +805,8 @@ describe('afterCellRender hook', () => {
     const g = makeGrid();
     let capturedContext: any = null;
 
-    g._hasAfterCellRenderHook = () => true;
-    g._afterCellRender = (ctx: any) => {
+    hooks(g).hasAfterCellRenderHook = () => true;
+    hooks(g).afterCellRender = (ctx: any) => {
       if (ctx.colIndex === 1) capturedContext = ctx;
     };
 
@@ -668,8 +823,8 @@ describe('afterCellRender hook', () => {
   it('allows plugin to modify cell element during hook', () => {
     const g = makeGrid();
 
-    g._hasAfterCellRenderHook = () => true;
-    g._afterCellRender = (ctx: any) => {
+    hooks(g).hasAfterCellRenderHook = () => true;
+    hooks(g).afterCellRender = (ctx: any) => {
       if (ctx.colIndex === 0) {
         ctx.cellElement.classList.add('plugin-modified');
         ctx.cellElement.setAttribute('data-plugin-test', 'true');
@@ -690,8 +845,8 @@ describe('afterRowRender hook', () => {
     const hookCalls: { rowIndex: number; row: any }[] = [];
 
     // Mock the hook detection and call methods
-    g._hasAfterRowRenderHook = () => true;
-    g._afterRowRender = (ctx: any) => {
+    hooks(g).hasAfterRowRenderHook = () => true;
+    hooks(g).afterRowRender = (ctx: any) => {
       hookCalls.push({
         rowIndex: ctx.rowIndex,
         row: ctx.row,
@@ -712,8 +867,8 @@ describe('afterRowRender hook', () => {
     const g = makeGrid();
     const hookCalls: any[] = [];
 
-    g._hasAfterRowRenderHook = () => false;
-    g._afterRowRender = (ctx: any) => {
+    hooks(g).hasAfterRowRenderHook = () => false;
+    hooks(g).afterRowRender = (ctx: any) => {
       hookCalls.push(ctx);
     };
 
@@ -727,8 +882,8 @@ describe('afterRowRender hook', () => {
     const g = makeGrid();
     let capturedContext: any = null;
 
-    g._hasAfterRowRenderHook = () => true;
-    g._afterRowRender = (ctx: any) => {
+    hooks(g).hasAfterRowRenderHook = () => true;
+    hooks(g).afterRowRender = (ctx: any) => {
       if (ctx.rowIndex === 1) capturedContext = ctx;
     };
 
@@ -744,8 +899,8 @@ describe('afterRowRender hook', () => {
   it('allows plugin to modify row element during hook', () => {
     const g = makeGrid();
 
-    g._hasAfterRowRenderHook = () => true;
-    g._afterRowRender = (ctx: any) => {
+    hooks(g).hasAfterRowRenderHook = () => true;
+    hooks(g).afterRowRender = (ctx: any) => {
       if (ctx.rowIndex === 0) {
         ctx.rowElement.classList.add('plugin-modified-row');
         ctx.rowElement.setAttribute('data-plugin-row-test', 'true');
@@ -763,13 +918,13 @@ describe('afterRowRender hook', () => {
     const g = makeGrid();
     let cellsRenderedBeforeRowHook = 0;
 
-    g._hasAfterCellRenderHook = () => true;
-    g._afterCellRender = () => {
+    hooks(g).hasAfterCellRenderHook = () => true;
+    hooks(g).afterCellRender = () => {
       cellsRenderedBeforeRowHook++;
     };
 
-    g._hasAfterRowRenderHook = () => true;
-    g._afterRowRender = (ctx: any) => {
+    hooks(g).hasAfterRowRenderHook = () => true;
+    hooks(g).afterRowRender = (ctx: any) => {
       // At the point afterRowRender is called, all cells for this row should be rendered
       const rowEl = ctx.rowElement;
       const cellCount = rowEl.querySelectorAll('.cell').length;
@@ -1311,9 +1466,62 @@ describe('releaseCell lifecycle', () => {
     expect(calls[0]).toBe('begin');
     expect(calls[calls.length - 1]).toBe('end');
     expect(calls.filter((c) => c === 'release').length).toBeGreaterThan(0);
-    // Exactly one batch around the shrink (no nested re-entry).
-    expect(calls.filter((c) => c === 'begin').length).toBe(1);
-    expect(calls.filter((c) => c === 'end').length).toBe(1);
+    // Both the visible-row pass and pool shrink contribute balanced nested batches.
+    expect(calls.filter((c) => c === 'begin').length).toBeGreaterThan(0);
+    expect(calls.filter((c) => c === 'end').length).toBe(calls.filter((c) => c === 'begin').length);
+  });
+
+  it('keeps pool-shrink releases and the re-mount pass in one outer batch (#813, shift + shrink)', () => {
+    const events: string[] = [];
+    const released: HTMLElement[] = [];
+    let depth = 0;
+    const g = makeGrid();
+    g._rows = [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }];
+    g.__frameworkAdapter = {
+      canHandle: () => false,
+      createRenderer: () => () => null,
+      createEditor: () => () => document.createElement('input'),
+      releaseCell: (cell: HTMLElement) => {
+        events.push('release');
+        released.push(cell);
+      },
+      beginBatch: () => depth++,
+      endBatch: () => {
+        if (--depth === 0) events.push('flush');
+      },
+    };
+    // Card-style hook: each row holds a cached per-row host, like ResponsivePlugin's cardRenderer.
+    // The hosts hold no element: text-only and inactive `@if` (comment anchor) cards, and an
+    // empty-template component host with no child nodes at all.
+    const fill: Array<(host: HTMLElement) => void> = [
+      (h) => h.append('card text'),
+      (h) => h.append(document.createComment('@if')),
+      (h) => h.append(document.createComment('@if')),
+      () => undefined,
+    ];
+    const hosts = new Map<unknown, HTMLElement>();
+    const hook = (row: unknown, rowEl: HTMLElement) => {
+      let host = hosts.get(row);
+      if (!host) {
+        host = document.createElement('div');
+        fill[hosts.size](host);
+        hosts.set(row, host);
+      }
+      events.push('mount');
+      rowEl.replaceChildren(host);
+      return true;
+    };
+
+    renderVisibleRows(g, 0, 4, 1, hook);
+    events.length = 0;
+
+    // Window [A, B, C, D] → [C, D]: pool rows 2–3 are released, then C and D re-mount into rows 0–1.
+    renderVisibleRows(g, 2, 4, 1, hook);
+
+    expect(released).toEqual(expect.arrayContaining([hosts.get(g._rows[2]), hosts.get(g._rows[3])]));
+    expect(events.filter((e) => e === 'flush')).toEqual(['flush']);
+    expect(events[events.length - 1]).toBe('flush');
+    expect(events.indexOf('release')).toBeLessThan(events.indexOf('mount'));
   });
 
   it('still calls endBatch in finally when releaseCell throws during pool shrink (#330)', () => {
@@ -1809,6 +2017,50 @@ describe('renderVisibleRows — variable row height CSS property', () => {
     expect((rows[2] as HTMLElement).style.getPropertyValue('--tbw-row-height')).toBe('');
   });
 
+  it('does not pass synthetic rows to the consumer rowHeight callback', () => {
+    const g = makeGrid();
+    g._rows = [
+      { id: 1 },
+      { __isGroupRow: true },
+      { __loading: true },
+      { __pivotIsGrandTotal: true },
+      { __pivotRowKey: 'pivot' },
+    ];
+    g._columns = [];
+    g._virtualization = { variableHeights: true, rowHeight: 35 };
+    const rowHeight = vi.fn((row: { id?: number }) => (row.id === undefined ? 60 : undefined));
+    g.effectiveConfig = { rowHeight };
+
+    renderVisibleRows(g, 0, g._rows.length, 1);
+
+    expect(rowHeight).toHaveBeenCalledOnce();
+    expect(rowHeight).toHaveBeenCalledWith(g._rows[0], 0);
+    g._bodyEl.querySelectorAll('.data-grid-row').forEach((row: HTMLElement) => {
+      expect(row.style.getPropertyValue('--tbw-row-height')).toBe('');
+    });
+  });
+
+  it('clears a consumer height override when a plugin renders a recycled synthetic row', () => {
+    const g = makeGrid();
+    g._rows = [{ id: 1 }];
+    g._columns = [];
+    g._virtualization = { variableHeights: true, rowHeight: 35 };
+    g.effectiveConfig = { rowHeight: () => 60 };
+
+    renderVisibleRows(g, 0, 1, 1);
+    const rowEl = g._rowPool[0] as HTMLElement;
+    expect(rowEl.style.getPropertyValue('--tbw-row-height')).toBe('60px');
+
+    g._rows = [{ __pivotRowKey: 'pivot' }];
+    renderVisibleRows(g, 0, 1, 1, (_row, recycledRow) => {
+      recycledRow.replaceChildren();
+      recycledRow.className = 'data-grid-row pivot-row';
+      return true;
+    });
+
+    expect(rowEl.style.getPropertyValue('--tbw-row-height')).toBe('');
+  });
+
   it('clears --tbw-row-height when row pool recycling assigns a normal row to a previously tall element', () => {
     const g = makeGrid();
     g._rows = [{ id: 1, name: 'Tall', aliases: ['a', 'b', 'c', 'd', 'e', 'f'] }];
@@ -1832,5 +2084,57 @@ describe('renderVisibleRows — variable row height CSS property', () => {
     g._rows = [{ id: 2, name: 'Short', aliases: [] }];
     renderVisibleRows(g, 0, 1, 2);
     expect(row.style.getPropertyValue('--tbw-row-height')).toBe('');
+  });
+
+  it('clears a core-owned override when rowHeight becomes unavailable', () => {
+    const g = makeGrid();
+    g._rows = [{ id: 1 }];
+    g._columns = [{ field: 'name' }];
+    g._virtualization = { variableHeights: true, rowHeight: 35 };
+    g.effectiveConfig = { rowHeight: () => 70 };
+
+    renderVisibleRows(g, 0, 1, 1);
+    const row = g._bodyEl.querySelector('.data-grid-row') as HTMLElement;
+    expect(row.style.getPropertyValue('--tbw-row-height')).toBe('70px');
+
+    g.effectiveConfig = {};
+    renderVisibleRows(g, 0, 1, 2);
+    expect(row.style.getPropertyValue('--tbw-row-height')).toBe('');
+  });
+
+  it('preserves a consumer-set row height when rowHeight becomes unavailable', () => {
+    const g = makeGrid();
+    g._rows = [{ id: 1 }];
+    g._columns = [{ field: 'name' }];
+    g._virtualization = { variableHeights: true, rowHeight: 35 };
+    g.effectiveConfig = {};
+    renderVisibleRows(g, 0, 1, 1);
+
+    const row = g._bodyEl.querySelector('.data-grid-row') as HTMLElement;
+    row.style.setProperty('--tbw-row-height', '44px');
+    renderVisibleRows(g, 0, 1, 2);
+
+    expect(row.style.getPropertyValue('--tbw-row-height')).toBe('44px');
+  });
+
+  it('preserves a consumer overwrite of a core-owned row height', () => {
+    const g = makeGrid();
+    g._rows = [{ id: 1 }];
+    g._columns = [{ field: 'name' }];
+    g._virtualization = { variableHeights: true, rowHeight: 35 };
+    g.effectiveConfig = { rowHeight: () => 70 };
+
+    renderVisibleRows(g, 0, 1, 1);
+    const row = g._bodyEl.querySelector('.data-grid-row') as HTMLElement;
+    row.style.setProperty('--tbw-row-height', '44px');
+
+    g._rows = [{ __pivotRowKey: 'pivot' }];
+    renderVisibleRows(g, 0, 1, 2, (_row, recycledRow) => {
+      recycledRow.replaceChildren();
+      recycledRow.className = 'data-grid-row pivot-row';
+      return true;
+    });
+
+    expect(row.style.getPropertyValue('--tbw-row-height')).toBe('44px');
   });
 });

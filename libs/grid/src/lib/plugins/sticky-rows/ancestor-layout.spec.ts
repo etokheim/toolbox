@@ -31,6 +31,12 @@ function fixture(levels: number[], heights: number[], extents = heights) {
 }
 
 describe('active ancestor layout', () => {
+  it('never releases outer frames on viewport capacity (nested sticky)', () => {
+    const layout = fixture([1, 2, 3, 4, 5, 5, 5, 5], [30, 30, 30, 30, 30, 30, 30, 30]);
+    // 4 stacked ancestors (120px) + next row exceed a 140px viewport; all stay stuck.
+    expect(layout(125, 140).map((f) => f.index)).toEqual([0, 1, 2, 3]);
+  });
+
   it('uses mixed natural heights and latches a heading at its parent stack edge', () => {
     const layout = fixture([1, 2, 3, 3, 2, 3, 1], [56, 24, 40, 40, 24, 40, 56]);
     expect(layout(0)).toEqual([]);
@@ -53,11 +59,11 @@ describe('active ancestor layout', () => {
     expect(layout(224)).toEqual([]);
   });
 
-  it('releases outermost context first while reserving actual data-row space', () => {
+  it('keeps every stuck ancestor regardless of viewport capacity', () => {
     const layout = fixture([1, 2, 3, 4, 4, 4, 1], [56, 24, 40, 40, 40, 40, 56]);
-    expect(layout(81, 100).map((frame) => frame.index)).toEqual([2]);
-    expect(layout(81, 150).map((frame) => frame.index)).toEqual([1, 2]);
-    expect(layout(81, 40)).toEqual([]);
+    expect(layout(81, 100).map((frame) => frame.index)).toEqual([0, 1, 2]);
+    expect(layout(81, 150).map((frame) => frame.index)).toEqual([0, 1, 2]);
+    expect(layout(81, 40).map((frame) => frame.index)).toEqual([0, 1, 2]);
     expect(layout(81, 0)).toEqual([]);
   });
 
@@ -78,25 +84,6 @@ describe('active ancestor layout', () => {
       { index: 0, top: 0, height: 56 },
       { index: 1, top: 56, height: 24 },
     ]);
-  });
-
-  it('bounds geometry reads by retained context, not a deep off-screen ancestry chain', () => {
-    const depth = 5000;
-    const rows = Array.from({ length: depth + 100 }, (_, i) => ({ level: Math.min(i + 1, depth + 1) }));
-    const metadata = new Map<unknown, { level: number }>(rows.map((row) => [row, row]));
-    const eligible = rows.map(() => true);
-    const index = indexEligibleAncestors(
-      buildAncestorIndex(rows, (row) => metadata.get(row)),
-      eligible,
-    );
-    const heightAt = vi.fn(() => 24);
-    const rowAt = vi.fn((offset: number) => Math.min(rows.length - 1, Math.floor(offset / 24)));
-    const offsetAt = vi.fn((i: number) => i * 24);
-    const frames = layoutAncestors(index, eligible, offsetAt, heightAt, rowAt, depth * 24 + 6, 100);
-    expect(frames.map((frame) => frame.index)).toEqual([depth - 3, depth - 2, depth - 1]);
-    expect(heightAt.mock.calls.length).toBeLessThan(20);
-    expect(offsetAt.mock.calls.length).toBeLessThan(20);
-    expect(rowAt.mock.calls.length).toBeLessThan(20);
   });
 
   it('stops when a pushed descendant is retired by its scope end', () => {
@@ -130,7 +117,7 @@ describe('active ancestor layout', () => {
     expect(frames).toEqual([{ index: 0, top: 0, height: 20 }]);
   });
 
-  it('indexes excluded parents before scroll and does not pull unscrolled deep rows into view', () => {
+  it('indexes excluded parents before scroll', () => {
     const rows = Array.from({ length: 500 }, (_, i) => ({ level: i + 1 }));
     const metadata = new Map<unknown, { level: number }>(rows.map((row) => [row, row]));
     const source = buildAncestorIndex(rows, (row) => metadata.get(row));
@@ -139,10 +126,5 @@ describe('active ancestor layout', () => {
     expect(index.parents[499]).toBe(400);
     expect(index.parents[400]).toBe(300);
     expect(index.subtreeEnds).toBe(source.subtreeEnds);
-    const frames = fixture(
-      rows.map((row) => row.level),
-      rows.map(() => 24),
-    )(1, 100);
-    expect(frames).toEqual([]);
   });
 });

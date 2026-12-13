@@ -129,3 +129,11 @@ Read order for reproducing this integration: identities → decisions → checks
   The receiving owner compares the frozen baseline and integrated pair with
   unchanged rows, projection, viewport, density, instrumentation and input.
   No later geometry/feature work is included in this integration stage.
+
+## 2026-11 reconciliation (upstream/main into fork main 745d3290)
+
+- DECIDED: upstream structure taken where equivalent. `diagnostics.ts` keeps upstream `TBW065` (sort handler); fork `CONTROL_RENDER_ERROR` renumbered `TBW066`. Dropped fork `cross-window.ts` and tree `canMoveRow` query in favour of upstream `cross-window-channel`/`rows:resolve-move`.
+- DECIDED: fork keeps sticky-rows nesting without capacity release: `layoutAncestors` never drops outer frames for viewport capacity; frames leave only when their own subtree ends.
+- DECIDED: Pivot `processColumns: 50` (runs last, drops utility columns); Selection has no processColumns priority (fork utility-column order is registration-based).
+- Bundle budgets raised: core gzip 52.5 -> 54.5 KiB (55617 B measured, Bun gzip), editing 64 -> 68 KiB, row-drag-drop 55 -> 62 KiB.
+- TENSION: eslint `max-lines` exemptions for grouping-rows, row-drag-drop, tree plugins are merge debt.

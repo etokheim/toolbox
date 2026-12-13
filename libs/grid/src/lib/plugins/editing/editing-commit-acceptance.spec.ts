@@ -198,10 +198,13 @@ describe('final Editing acceptance', () => {
     expect(grid.querySelector('.cell.editing')).toBeNull();
     expect(row.value).toBe('before');
     expect(changes).toHaveLength(1);
+    // Cancelling the edit session rolls its edits out of history, so nothing is left to replay.
+    expect(undo.getUndoStack()).toHaveLength(0);
+    expect(undo.getRedoStack()).toHaveLength(0);
     undo.undo();
     undo.redo();
-    expect(row.value).toBe('first');
-    expect(changes.at(-1)?.source).toBe('history');
+    expect(row.value).toBe('before');
+    expect(changes).toHaveLength(1);
   });
 
   it.each(['distinct source copies', 'original owner also in source', 'unregistered view copy', 'source also in view'])(

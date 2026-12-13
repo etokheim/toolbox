@@ -27,6 +27,13 @@ function createMockGrid(overrides: Partial<InternalGrid> = {}): InternalGrid {
   return grid as InternalGrid;
 }
 
+/** Plugin manager stub whose `onCellMouseDown` claims (or ignores) the press. */
+function mockPluginManager(claims: boolean): InternalGrid['_pluginManager'] {
+  return { onCellMouseDown: vi.fn(() => claims), onCellMouseMove: vi.fn(), onCellMouseUp: vi.fn() } as Partial<
+    NonNullable<InternalGrid['_pluginManager']>
+  > as InternalGrid['_pluginManager'];
+}
+
 /**
  * Create a cell element for testing.
  */
@@ -210,6 +217,75 @@ describe('event-delegation', () => {
  * two halves of that contract, because a regression here is invisible until
  * someone tests on a real phone.
  */
+describe('pointer release delegation (#851)', () => {
+  let renderRoot: HTMLElement;
+  let bodyEl: HTMLElement;
+  let cell: HTMLElement;
+  let abortController: AbortController;
+
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    renderRoot = document.createElement('div');
+    renderRoot.className = 'tbw-grid-root';
+    bodyEl = document.createElement('div');
+    bodyEl.className = 'rows';
+    renderRoot.appendChild(bodyEl);
+    bodyEl.appendChild(createRow(0, 3));
+    document.body.appendChild(renderRoot);
+
+    cell = bodyEl.querySelector('.cell[data-row="0"][data-col="0"]') as HTMLElement;
+    renderRoot.setPointerCapture = vi.fn();
+    renderRoot.releasePointerCapture = vi.fn();
+    renderRoot.hasPointerCapture = vi.fn().mockReturnValue(true);
+    abortController = new AbortController();
+  });
+
+  afterEach(() => {
+    abortController.abort();
+    document.body.innerHTML = '';
+  });
+
+  it('dispatches mouse-up to a plugin that claimed an unpromoted fine-pointer press', () => {
+    const onCellMouseUp = vi.fn();
+    const grid = createMockGrid({
+      _bodyEl: bodyEl,
+      _pluginManager: {
+        onCellMouseDown: vi.fn(() => true),
+        onCellMouseMove: vi.fn(),
+        onCellMouseUp,
+      } as Partial<NonNullable<InternalGrid['_pluginManager']>> as InternalGrid['_pluginManager'],
+    } as Partial<InternalGrid>);
+    setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
+
+    cell.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        pointerId: 1,
+        pointerType: 'mouse',
+        bubbles: true,
+        cancelable: true,
+        clientX: 10,
+        clientY: 10,
+        button: 0,
+        buttons: 1,
+      }),
+    );
+    renderRoot.dispatchEvent(
+      new PointerEvent('pointerup', {
+        pointerId: 1,
+        pointerType: 'mouse',
+        bubbles: true,
+        cancelable: true,
+        clientX: 10,
+        clientY: 10,
+        button: 0,
+        buttons: 0,
+      }),
+    );
+
+    expect(onCellMouseUp).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('long-press → contextmenu priority (#306)', () => {
   let renderRoot: HTMLElement;
   let bodyEl: HTMLElement;
@@ -267,7 +343,7 @@ describe('long-press → contextmenu priority (#306)', () => {
   it('lets the native contextmenu through when no plugin claims the long-press', () => {
     const grid = createMockGrid({
       _bodyEl: bodyEl,
-      _dispatchCellMouseDown: vi.fn().mockReturnValue(false),
+      _pluginManager: mockPluginManager(false),
     } as Partial<InternalGrid>);
     setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
 
@@ -280,7 +356,7 @@ describe('long-press → contextmenu priority (#306)', () => {
   it('suppresses the native contextmenu when a plugin claims the long-press', () => {
     const grid = createMockGrid({
       _bodyEl: bodyEl,
-      _dispatchCellMouseDown: vi.fn().mockReturnValue(true),
+      _pluginManager: mockPluginManager(true),
     } as Partial<InternalGrid>);
     setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
 
@@ -293,7 +369,7 @@ describe('long-press → contextmenu priority (#306)', () => {
   it('leaves a contextmenu raised outside this grid alone', () => {
     const grid = createMockGrid({
       _bodyEl: bodyEl,
-      _dispatchCellMouseDown: vi.fn().mockReturnValue(true),
+      _pluginManager: mockPluginManager(true),
     } as Partial<InternalGrid>);
     setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
 
@@ -313,7 +389,7 @@ describe('long-press → contextmenu priority (#306)', () => {
   it('only suppresses one contextmenu — a later right-click still opens the menu', () => {
     const grid = createMockGrid({
       _bodyEl: bodyEl,
-      _dispatchCellMouseDown: vi.fn().mockReturnValue(true),
+      _pluginManager: mockPluginManager(true),
     } as Partial<InternalGrid>);
     setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
 
@@ -326,7 +402,7 @@ describe('long-press → contextmenu priority (#306)', () => {
   it('stops suppressing once the window expires', () => {
     const grid = createMockGrid({
       _bodyEl: bodyEl,
-      _dispatchCellMouseDown: vi.fn().mockReturnValue(true),
+      _pluginManager: mockPluginManager(true),
     } as Partial<InternalGrid>);
     setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
 
@@ -340,7 +416,7 @@ describe('long-press → contextmenu priority (#306)', () => {
   it('never suppresses for a fine pointer — right-click is untouched', () => {
     const grid = createMockGrid({
       _bodyEl: bodyEl,
-      _dispatchCellMouseDown: vi.fn().mockReturnValue(true),
+      _pluginManager: mockPluginManager(true),
     } as Partial<InternalGrid>);
     setupRootEventDelegation(grid, renderRoot, renderRoot, abortController.signal);
 

@@ -1,3 +1,31 @@
+@import '../shared/drag-handle-icon.css';
+
+/* Visibility icons (#938): the Columns tool-panel icon (inside tbw-grid) and the
+   "Hide Column" context-menu item (on document.body — values arrive via the
+   context menu's copied CSS vars; the defaults are declared there too). */
+@layer tbw-plugins {
+  tbw-grid {
+    --tbw-icon-columns-panel: '☰';
+    --tbw-icon-columns-panel-mask: none;
+
+    [data-icon='columns-panel']:empty::before {
+      content: var(--tbw-icon-columns-panel);
+      mask-image: var(--tbw-icon-columns-panel-mask);
+    }
+  }
+
+  tbw-grid,
+  .tbw-context-menu:not(.tbw-context-submenu) {
+    --tbw-icon-hide-column: '👁';
+    --tbw-icon-hide-column-mask: none;
+  }
+
+  .tbw-context-menu [data-icon='hide-column']:empty::before {
+    content: var(--tbw-icon-hide-column);
+    mask-image: var(--tbw-icon-hide-column-mask);
+  }
+}
+
 @layer tbw-plugins {
   .tbw-visibility-content {
     display: flex;
@@ -9,6 +37,32 @@
     flex: 1;
     overflow-y: auto;
     padding: var(--tbw-panel-padding, var(--tbw-spacing-md, 0.5rem));
+  }
+
+  .tbw-visibility-search {
+    box-sizing: border-box;
+    min-width: 0;
+    flex-shrink: 0;
+    margin: var(--tbw-panel-padding, var(--tbw-spacing-md, 0.5rem));
+    padding: var(--tbw-button-padding, 0.5rem 0.75rem);
+    border: 1px solid var(--tbw-color-border);
+    border-radius: var(--tbw-border-radius, 0.25rem);
+    background: var(--tbw-color-bg);
+    color: var(--tbw-color-fg);
+    font: inherit;
+    font-size: var(--tbw-font-size-sm, 0.8125rem);
+  }
+
+  .tbw-visibility-search:focus-visible {
+    outline: 2px solid var(--tbw-color-accent);
+    outline-offset: 1px;
+  }
+
+  .tbw-visibility-search-status {
+    color: var(--tbw-color-fg-muted);
+    font-size: var(--tbw-font-size-sm, 0.8125rem);
+    padding-inline: var(--tbw-panel-padding, var(--tbw-spacing-md, 0.5rem));
+    overflow-wrap: anywhere;
   }
 
   .tbw-visibility-row {

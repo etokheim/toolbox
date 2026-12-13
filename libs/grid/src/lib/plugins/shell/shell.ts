@@ -210,7 +210,7 @@ export function renderShellHeader(
   const hasPanels = state.toolPanels.size > 0;
   // Allow consumers to suppress the built-in toggle (and the separator that
   // only exists to space it from custom toolbar contents) so they can render
-  // their own design-system button and wire it to `grid.toggleToolPanel()`.
+  // their own design-system button and wire it to `getPluginByName('shell').toggleToolPanel()`.
   // Also suppress when the tool panel is locked open — toggling is disabled.
   // Default true preserves existing behavior.
   const isLocked = config?.toolPanel?.locked === true;
@@ -1267,60 +1267,6 @@ export function prepareForRerender(state: ShellState): void {
   // Allow light DOM content to be re-moved into new DOM
   state.lightDomContentMoved = false;
 }
-
-/**
- * Cleanup all shell state when grid disconnects.
- */
-export function cleanupShellState(state: ShellState): void {
-  // Clean up header content
-  for (const cleanup of state.headerContentCleanups.values()) {
-    cleanup();
-  }
-  state.headerContentCleanups.clear();
-
-  // Clean up panel content
-  for (const cleanup of state.panelCleanups.values()) {
-    cleanup();
-  }
-  state.panelCleanups.clear();
-
-  // Clean up toolbar contents
-  for (const cleanup of state.toolbarContentCleanups.values()) {
-    cleanup();
-  }
-  state.toolbarContentCleanups.clear();
-
-  // Call onDestroy for all toolbar contents
-  for (const content of state.toolbarContents.values()) {
-    content.onDestroy?.();
-  }
-
-  // Invoke onClose for all open panels
-  if (state.isPanelOpen) {
-    for (const sectionId of state.expandedSections) {
-      const panel = state.toolPanels.get(sectionId);
-      panel?.onClose?.();
-    }
-  }
-
-  // Reset panel state
-  state.isPanelOpen = false;
-  state.expandedSections.clear();
-
-  // Clear registrations
-  state.toolPanels.clear();
-  state.headerContents.clear();
-  state.toolbarContents.clear();
-  state.lightDomHeaderContent = [];
-
-  // Clear light DOM tracking sets (allow re-parsing)
-  state.lightDomToolPanelIds.clear();
-  state.adapterBoundToolPanelIds.clear();
-  state.lightDomToolbarContentIds.clear();
-
-  // Reset move tracking flag (allow re-initialization)
-  state.lightDomContentMoved = false;
-}
 // #endregion
 
 // #region DOM Construction
@@ -1340,11 +1286,12 @@ import {
 function buildShellOptions(
   shellConfig: ShellConfig,
   runtimeState: { isPanelOpen: boolean; expandedSections: Set<string> },
-  icons?: { toolPanel?: IconValue; expand?: IconValue; collapse?: IconValue },
+  icons?: { toolPanel?: IconValue; expand?: IconValue; collapse?: IconValue; close?: IconValue },
 ): { headerOptions: ShellHeaderOptions; bodyOptions: ShellBodyOptions } {
   const toolPanelIcon = icons?.toolPanel !== undefined ? iconToString(icons.toolPanel) : undefined;
   const expandIcon = icons?.expand !== undefined ? iconToString(icons.expand) : undefined;
   const collapseIcon = icons?.collapse !== undefined ? iconToString(icons.collapse) : undefined;
+  const closeIcon = icons?.close !== undefined ? iconToString(icons.close) : undefined;
 
   const allContents = shellConfig.header?.toolbarContents ?? [];
   const sortedContents = [...allContents].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -1372,6 +1319,7 @@ function buildShellOptions(
       isPanelOpen: runtimeState.isPanelOpen,
       expandIcon,
       collapseIcon,
+      closeIcon,
       // Render an in-panel close (✕) button when the header bar is hidden, so
       // the panel can be dismissed without the (absent) built-in toggle. A
       // locked panel cannot be closed, so no button in that case. Dropdown mode
@@ -1405,7 +1353,7 @@ export function buildGridDOMIntoElement(
   renderRoot: Element,
   shellConfig: ShellConfig | undefined,
   runtimeState: { isPanelOpen: boolean; expandedSections: Set<string> },
-  icons?: { toolPanel?: IconValue; expand?: IconValue; collapse?: IconValue },
+  icons?: { toolPanel?: IconValue; expand?: IconValue; collapse?: IconValue; close?: IconValue },
 ): boolean {
   const hasShell = shouldRenderShellHeader(shellConfig);
 
@@ -1466,7 +1414,7 @@ export function rebuildShellDOM(
   renderRoot: Element,
   shellConfig: ShellConfig | undefined,
   runtimeState: { isPanelOpen: boolean; expandedSections: Set<string> },
-  icons?: { toolPanel?: IconValue; expand?: IconValue; collapse?: IconValue },
+  icons?: { toolPanel?: IconValue; expand?: IconValue; collapse?: IconValue; close?: IconValue },
 ): boolean {
   // Find the existing grid root and content to preserve
   const existingRoot = renderRoot.querySelector(`.${GridClasses.ROOT}`) as HTMLElement | null;

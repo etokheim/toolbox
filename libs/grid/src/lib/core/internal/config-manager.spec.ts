@@ -256,6 +256,113 @@ describe('ConfigManager', () => {
       expect(get('price').width).toBeUndefined();
       expect(get('name').width).toBeUndefined();
     });
+
+    describe('framework adapter defaults (#942)', () => {
+      const cellClass = () => 'td-neg';
+      const adapterDefault = {
+        width: 222,
+        cellClass,
+        sortable: false,
+        renderer: () => document.createElement('b'),
+        format: (v: unknown) => `USD ${v}`,
+        editor: () => document.createElement('input'),
+        editorParams: { min: 0 },
+      };
+      const withAdapter = (defaults: Record<string, object> = { money: adapterDefault }) => {
+        const getTypeDefault = vi.fn((type: string) => defaults[type]);
+        (mockGrid as { __frameworkAdapter?: unknown }).__frameworkAdapter = { getTypeDefault };
+        return getTypeDefault;
+      };
+
+      it('inherits non-lazy keys and leaves lazily resolved ones to the per-lookup resolvers', () => {
+        withAdapter();
+        const col = merge({ columns: [{ field: 'price', type: 'money' }] })('price');
+
+        expect(col.width).toBe(222);
+        expect(col.cellClass).toBe(cellClass);
+        expect(col.sortable).toBe(false);
+        expect(col.renderer).toBeUndefined();
+        expect(col.format).toBeUndefined();
+        expect(col.editor).toBeUndefined();
+        expect(col.editorParams).toBeUndefined();
+      });
+
+      it('ranks column > gridConfig.typeDefaults > adapter default', () => {
+        withAdapter();
+        const get = merge({
+          columns: [
+            { field: 'price', type: 'money', width: 50 },
+            { field: 'cost', type: 'money' },
+          ],
+          typeDefaults: { money: { width: 120 } } as any,
+        });
+
+        expect(get('price').width).toBe(50);
+        expect(get('cost').width).toBe(120);
+        expect(get('cost').cellClass).toBe(cellClass);
+      });
+
+      it('looks each type up once per merge', () => {
+        const getTypeDefault = withAdapter();
+        merge({
+          columns: [
+            { field: 'price', type: 'money' },
+            { field: 'cost', type: 'money' },
+          ],
+        });
+
+        expect(getTypeDefault).toHaveBeenCalledTimes(1);
+      });
+
+      it('re-merges when the adapter is attached after the first merge', () => {
+        const get = merge({ columns: [{ field: 'price', type: 'money' }] });
+        expect(get('price').width).toBeUndefined();
+
+        withAdapter();
+        configManager.merge();
+
+        expect(get('price').width).toBe(222);
+      });
+    });
+  });
+
+  describe('Source immutability (#736)', () => {
+    it('re-merges a `columns` prop with `order` without crashing or reordering the caller array', () => {
+      const cols = [{ field: 'id' as const }, { field: 'name' as const, order: 0 }];
+      configManager.setColumns(cols);
+      configManager.merge();
+      configManager.markSourcesChanged();
+      expect(() => configManager.merge()).not.toThrow();
+
+      expect(configManager.columns.map((c) => c.field)).toEqual(['name', 'id']);
+      expect(cols.map((c) => c.field)).toEqual(['id', 'name']);
+      expect(Object.isFrozen(cols)).toBe(false);
+    });
+
+    it('merges a deeply frozen gridConfig without throwing', () => {
+      const config: GridConfig<{ id: number; name: string }> = {
+        columns: [Object.freeze({ field: 'id' as const, type: 'number' as const })],
+        typeDefaults: { number: Object.freeze({ width: 90 }) },
+      };
+      Object.freeze(config.columns);
+      Object.freeze(config.typeDefaults);
+      configManager.setGridConfig(Object.freeze(config));
+      expect(() => configManager.merge()).not.toThrow();
+      expect(configManager.columns[0]).toMatchObject({ field: 'id', width: 90, sortable: true });
+    });
+
+    it('never writes defaults onto source columns, so a changed typeDefaults applies on re-merge', () => {
+      const format = (v: unknown) => `USD ${v}`;
+      const cols = [{ field: 'id' as const, type: 'number' as const, width: 50 }];
+      configManager.setGridConfig({ columns: cols, typeDefaults: { number: { format } } } as GridConfig<any>);
+      configManager.merge();
+      expect(configManager.columns[0].format).toBe(format);
+      expect(cols[0]).toEqual({ field: 'id', type: 'number', width: 50 });
+
+      configManager.setGridConfig({ columns: cols });
+      configManager.merge();
+      expect(configManager.columns[0].format).toBeUndefined();
+    });
   });
 
   describe('Column Visibility', () => {
@@ -405,6 +512,64 @@ describe('ConfigManager', () => {
       // Check width was applied
       const idCol = configManager.columns.find((c) => c.field === 'id') as ColumnInternal<unknown>;
       expect(idCol.__renderedWidth).toBe(150);
+    });
+
+    it('should not serialize CSS track widths as pixels', () => {
+      configManager.setGridConfig({
+        columns: [
+          { field: 'percent', header: 'Percent', width: '30%' },
+          { field: 'fraction', header: 'Fraction', width: '2fr' },
+          { field: 'minmax', header: 'Minmax', width: 'minmax(120px, 1fr)' },
+          { field: 'pixels', header: 'Pixels', width: 150 },
+        ],
+      });
+      configManager.merge();
+
+      const state = configManager.collectState([]);
+
+      expect(state.columns.find((column) => column.field === 'percent')?.width).toBeUndefined();
+      expect(state.columns.find((column) => column.field === 'fraction')?.width).toBeUndefined();
+      expect(state.columns.find((column) => column.field === 'minmax')?.width).toBeUndefined();
+      expect(state.columns.find((column) => column.field === 'pixels')?.width).toBe(150);
+    });
+
+    it('should ignore non-finite widths when applying column state', () => {
+      const invalidWidths = [Number.NaN, Number.POSITIVE_INFINITY, null];
+
+      for (const width of invalidWidths) {
+        configManager.applyState(
+          {
+            columns: [{ field: 'id', order: 0, visible: true, width: width as number }],
+          },
+          [],
+        );
+
+        const idCol = configManager.columns.find((column) => column.field === 'id');
+        expect(idCol?.width).toBe(100);
+        expect((idCol as ColumnInternal<unknown> | undefined)?.__renderedWidth).toBeUndefined();
+      }
+    });
+
+    it('should not serialize non-finite rendered widths', () => {
+      configManager.setGridConfig({
+        columns: [
+          { field: 'nan', header: 'NaN', width: 100 },
+          { field: 'infinity', header: 'Infinity', width: 100 },
+        ],
+      });
+      configManager.merge();
+
+      const nanColumn = configManager.columns.find((column) => column.field === 'nan') as ColumnInternal<unknown>;
+      const infinityColumn = configManager.columns.find(
+        (column) => column.field === 'infinity',
+      ) as ColumnInternal<unknown>;
+      nanColumn.__renderedWidth = Number.NaN;
+      infinityColumn.__renderedWidth = Number.POSITIVE_INFINITY;
+
+      const state = configManager.collectState([]);
+
+      expect(state.columns.find((column) => column.field === 'nan')?.width).toBeUndefined();
+      expect(state.columns.find((column) => column.field === 'infinity')?.width).toBeUndefined();
     });
 
     it('should reset state to original', () => {

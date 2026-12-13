@@ -47,6 +47,9 @@ describe('touch-scroll', () => {
       expect(state.lastX).toBeNull();
       expect(state.lastTime).toBeNull();
       expect(state.locked).toBe(false);
+      state.activePointerId = 7;
+      resetTouchState(state);
+      expect(state.activePointerId).toBeNull();
     });
 
     it('should not reset velocity or momentumRaf', () => {
@@ -297,9 +300,96 @@ describe('touch-scroll', () => {
       elements.scrollArea = scrollArea;
 
       const result = handleTouchMove(30, 200, state, elements);
-
       expect(result).toBe(true);
       expect(scrollArea.scrollLeft).toBe(70); // 50 + 20
+    });
+
+    it('should scroll toward inline-end in RTL instead of propagating to the page (#850)', () => {
+      const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(vi.fn());
+      const scrollArea = document.createElement('div');
+      scrollArea.setAttribute('dir', 'rtl');
+      scrollArea.style.direction = 'rtl';
+      scrollArea.style.direction = 'rtl';
+      Object.defineProperties(scrollArea, {
+        scrollLeft: { value: -100, writable: true },
+        scrollWidth: { value: 800 },
+        clientWidth: { value: 400 },
+      });
+      elements.scrollArea = scrollArea;
+      state.locked = true;
+
+      handleTouchMove(70, 200, state, elements);
+
+      expect(scrollBySpy).not.toHaveBeenCalled();
+      expect(scrollArea.scrollLeft).toBe(-120);
+      scrollBySpy.mockRestore();
+    });
+
+    it('should scroll toward inline-start in RTL instead of propagating at the inner boundary (#850)', () => {
+      const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(vi.fn());
+      const scrollArea = document.createElement('div');
+      scrollArea.setAttribute('dir', 'rtl');
+      Object.defineProperties(scrollArea, {
+        scrollLeft: { value: -100, writable: true },
+        scrollWidth: { value: 800 },
+        clientWidth: { value: 400 },
+      });
+      elements.scrollArea = scrollArea;
+      state.locked = true;
+
+      handleTouchMove(30, 200, state, elements);
+
+      expect(scrollBySpy).not.toHaveBeenCalled();
+      expect(scrollArea.scrollLeft).toBe(-80);
+      scrollBySpy.mockRestore();
+    });
+
+    it('should honor a computed LTR override under RTL ancestry (#850)', () => {
+      const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(vi.fn());
+      const scrollArea = document.createElement('div');
+      const ancestry = document.createElement('div');
+      ancestry.setAttribute('dir', 'rtl');
+      const host = document.createElement('div');
+      host.style.direction = 'ltr';
+      ancestry.appendChild(host);
+      host.appendChild(scrollArea);
+      Object.defineProperties(scrollArea, {
+        scrollLeft: { value: 100, writable: true },
+        scrollWidth: { value: 800 },
+        clientWidth: { value: 400 },
+      });
+      elements.scrollArea = scrollArea;
+      state.locked = true;
+      const styleSpy = vi.spyOn(globalThis, 'getComputedStyle').mockReturnValue({
+        direction: 'ltr',
+      } as CSSStyleDeclaration);
+
+      handleTouchMove(30, 200, state, elements);
+
+      expect(scrollBySpy).not.toHaveBeenCalled();
+      expect(scrollArea.scrollLeft).toBe(120);
+      styleSpy.mockRestore();
+      scrollBySpy.mockRestore();
+    });
+
+    it('should propagate a positive delta to the page at the RTL inline-start boundary (#850)', () => {
+      const scrollBySpy = vi.spyOn(window, 'scrollBy').mockImplementation(vi.fn());
+      const scrollArea = document.createElement('div');
+      scrollArea.setAttribute('dir', 'rtl');
+      scrollArea.style.direction = 'rtl';
+      Object.defineProperties(scrollArea, {
+        scrollLeft: { value: 0, writable: true },
+        scrollWidth: { value: 800 },
+        clientWidth: { value: 400 },
+      });
+      elements.scrollArea = scrollArea;
+      state.locked = true;
+
+      handleTouchMove(30, 200, state, elements);
+
+      expect(scrollBySpy).toHaveBeenCalledWith(20, 0);
+      expect(scrollArea.scrollLeft).toBe(0);
+      scrollBySpy.mockRestore();
     });
   });
 
@@ -384,6 +474,97 @@ describe('touch-scroll', () => {
       expect(rafSpy).toHaveBeenCalled();
       expect(state.momentumRaf).toBe(999);
       rafSpy.mockRestore();
+    });
+
+    it('should scale momentum displacement with elapsed frame time', () => {
+      let now = 1000;
+      let frame: FrameRequestCallback | undefined;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+        frame = callback;
+        return 999;
+      });
+      state.velocityY = 2;
+      state.lastTime = now;
+
+      handleTouchEnd(state, elements);
+
+      now = 1008;
+      frame?.(now);
+
+      const decayRate = -Math.log(0.95) / 16;
+      const integratedDistance = 2 * ((1 - Math.pow(0.95, 8 / 16)) / decayRate);
+      expect(elements.fauxScrollbar.scrollTop).toBeCloseTo(
+        120 + integratedDistance,
+        5,
+      );
+      vi.restoreAllMocks();
+    });
+
+    it('should integrate momentum displacement across a delayed frame', () => {
+      let now = 1000;
+      let frame: FrameRequestCallback | undefined;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+        frame = callback;
+        return 999;
+      });
+      state.velocityY = 2;
+      state.lastTime = now;
+
+      handleTouchEnd(state, elements);
+
+      now = 1033;
+      frame?.(now);
+
+      const decayRate = -Math.log(0.95) / 16;
+      const integratedDistance = 2 * ((1 - Math.pow(0.95, 33 / 16)) / decayRate);
+      expect(elements.fauxScrollbar.scrollTop).toBeCloseTo(120 + integratedDistance, 5);
+      vi.restoreAllMocks();
+    });
+
+    it('should cap momentum displacement and decay after a delayed frame', () => {
+      let now = 1000;
+      let frame: FrameRequestCallback | undefined;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+        frame = callback;
+        return 999;
+      });
+      state.velocityY = 2;
+      state.lastTime = now;
+
+      handleTouchEnd(state, elements);
+
+      now = 1400;
+      frame?.(now);
+
+      const decay = Math.pow(0.95, 50 / 16);
+      const decayRate = -Math.log(0.95) / 16;
+      const integratedDistance = 2 * ((1 - decay) / decayRate);
+      expect(elements.fauxScrollbar.scrollTop).toBeCloseTo(120 + integratedDistance, 5);
+      expect(state.velocityY).toBeCloseTo(2 * decay, 5);
+      vi.restoreAllMocks();
+    });
+
+    it('should continue low-velocity momentum at 120 Hz', () => {
+      let now = 1000;
+      let frame: FrameRequestCallback | undefined;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+        frame = callback;
+        return 999;
+      });
+      state.velocityY = 0.11;
+      state.lastTime = now;
+
+      handleTouchEnd(state, elements);
+
+      now = 1008;
+      frame?.(now);
+
+      expect(rafSpy).toHaveBeenCalledTimes(2);
+      vi.restoreAllMocks();
     });
   });
 
@@ -491,16 +672,15 @@ describe('touch-scroll', () => {
       );
       expect(state.startY).toBe(200);
 
-      // Abort and reset state
       controller.abort();
-      state.startY = null;
-      state.activePointerId = null;
 
-      // Dispatch again - should not update state
+      setupTouchScrollListeners(gridContentEl, state, elements, new AbortController().signal);
+
       gridContentEl.dispatchEvent(
         createPointerEvent('pointerdown', { clientX: 50, clientY: 300, pointerId: 2, pointerType: 'touch' }),
       );
-      expect(state.startY).toBeNull();
+      expect(state.activePointerId).toBe(2);
+      expect(state.startY).toBe(300);
     });
 
     it('should clean up state on pointercancel', () => {

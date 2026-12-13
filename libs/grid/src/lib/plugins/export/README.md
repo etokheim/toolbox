@@ -29,12 +29,12 @@ exporter.exportCsv({ fileName: 'data' });
 
 ## Configuration
 
-| Option           | Type      | Default    | Description                   |
-| ---------------- | --------- | ---------- | ----------------------------- |
-| `fileName`       | `string`  | `'export'` | Default file name for exports |
-| `includeHeaders` | `boolean` | `true`     | Include column headers        |
-| `onlyVisible`    | `boolean` | `true`     | Export only visible columns   |
-| `onlySelected`   | `boolean` | `false`    | Export only selected rows     |
+| Option           | Type      | Default    | Description                                                                                                                |
+| ---------------- | --------- | ---------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `fileName`       | `string`  | `'export'` | Default file name for exports                                                                                              |
+| `includeHeaders` | `boolean` | `true`     | Include column headers                                                                                                     |
+| `onlyVisible`    | `boolean` | `true`     | Export only visible columns                                                                                                |
+| `onlySelected`   | `boolean` | `false`    | Export only the rows touched by the SelectionPlugin selection (row, cell or range mode); all rows when nothing is selected |
 
 ## API Methods
 
@@ -136,7 +136,9 @@ The plugin exposes data accessors so you can drive the export pipeline from JS w
 | `formatExcel(data, params?)`         | `string`                    | Format already-resolved rows as Excel XML (no download)          |
 | `getResolvedColumns(params?)`        | `ColumnConfig[]`            | The columns (in order) that an export would include              |
 
-All accessors honour `onlyVisible`, `onlySelected`, `columns`, and `rowIndices` (which columns/rows are included), and `processCell` (per-cell transformation — applied once on the values that get written).
+All accessors honour `onlyVisible`, `onlySelected`, `columns`, and `rowIndices` (which columns/rows are included), and `processCell` (per-cell transformation — applied once on the values that get written). Columns that `ColumnVirtualizationPlugin` has scrolled out of the rendered window are still included.
+
+Synthetic grouping headers and loading placeholders are excluded. Unrestricted exports flatten collapsed groups and preserve visible row order; `rowIndices` and selected-row exports never expand a group header beyond its explicit selection.
 
 `export()` additionally honours `mode` (it owns value resolution). `formatCsv()` / `formatExcel()` are pure formatters: they write whatever you pass in, after running `processCell`. They don't apply `mode` because the data is already resolved — use `export({ mode: 'formatted' })` upstream if you need displayed values.
 

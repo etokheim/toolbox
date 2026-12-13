@@ -1,6 +1,6 @@
 ---
 domain: grid-features
-related: [grid-plugins, grid-plugins-catalog-data, grid-plugins-catalog-ui, grid-core]
+related: [grid-plugins, grid-plugins-catalog-data, grid-plugins-catalog-ui, grid-plugin-pinned-columns, grid-core]
 ---
 
 # Grid Features — Mental Model
@@ -49,7 +49,7 @@ export type _Augmentation = true; // type anchor
 
 1. IMPORT-TIME — feature registered only if the module is imported (`import '@toolbox-web/grid/features/selection'`).
 2. CONFIG-TIME — enabled via `gridConfig.features`.
-3. RUNTIME — plugins cannot be disabled after grid creation (limitation).
+3. RUNTIME — changing `gridConfig.features` or `plugins` reinitializes the plugin set; removed plugins detach.
 
 - TENSION: users must remember the side-effect import; there are no IDE hints for which imports are needed.
 
@@ -82,10 +82,11 @@ export type _Augmentation = true; // type anchor
 | `tooltip`              | `TooltipConfig`                     | —         |
 | `shell`                | `boolean \| ShellConfig`            | —         |
 
-> Full plugin list (incl. `rowDragDrop`, `stickyRows`) → grid-plugins-catalog-data.md / grid-plugins-catalog-ui.md. Shell specifics → grid-plugins-shell.md.
+> Full plugin list → grid-plugins-catalog-data.md / grid-plugins-catalog-ui.md / grid-plugin-pinned-columns.md. Shell specifics → grid-plugins-shell.md.
 
 ## explicit feature opt-out (validator)
 
 - DECIDED: when `gridConfig.features[name] === false` (**explicit**, not merely absent), `validatePluginProperties` skips all "missing plugin" diagnostics for that plugin's owned properties (`editor`/`editable`/`editorParams` for `editing`, `group` for `groupingColumns`, `pinned` for `pinnedColumns`, …). Lets users keep plugin-owned column properties while toggling the feature off (e.g. read-only mode). An ABSENT feature still throws — only explicit `false` is an informed opt-out.
 - INVARIANT: feature name matches plugin `name` 1:1 (the validator relies on it). When adding a plugin-owned property to `KNOWN_COLUMN_PROPERTIES` / `KNOWN_CONFIG_PROPERTIES`, its `pluginName` MUST equal the registered feature key.
+- DECIDED (#626): `validatePluginProperties` skips `utility: true` columns. WHY: it runs on every COLUMNS merge, and a no-op `merge()` leaves `effectiveConfig.columns` = processed `_columns`, which include plugin-generated columns (Selection checkbox's `pinned: 'left'`). `grid.gridConfig` round-trips also feed them back in as sources. Trade-off (accepted): a user-authored utility column's plugin-owned props go unvalidated. Tests: `validate-config.spec.ts › utility columns`, `integration/selection-checkbox-validation.spec.ts`.
 - LOCATION: `core/internal/validate-config.ts` → `validatePluginProperties` → `isExplicitlyDisabled()`.
