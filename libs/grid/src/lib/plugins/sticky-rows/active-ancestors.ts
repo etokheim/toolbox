@@ -262,11 +262,7 @@ export class ActiveAncestors implements RowWindow {
     let top = this.#frames.reduce((height, frame) => Math.max(height, frame.top + frame.height), 0);
     const focused = this.#frames.find((frame) => frame.index === focusedRowIndex);
     if (!focused && focusedRowIndex !== undefined && this.#index.rows[focusedRowIndex]) {
-      top = this.#contextHeight(
-        focusedRowIndex,
-        (this.viewport()?.height ?? readViewportHeight(this.#grid._virtualization)) -
-          (getRowFlow(this.#grid)?.bottom() ?? 0),
-      );
+      top = this.#contextHeight(focusedRowIndex);
     }
     return { top, bottom: 0, skipScroll: focused !== undefined && focused.top >= 0 };
   }
@@ -403,14 +399,12 @@ export class ActiveAncestors implements RowWindow {
     return cached || this.elements.get(index)?.offsetHeight || state.rowHeight;
   }
 
-  #contextHeight(index: number, available: number): number {
+  /** Full stuck-ancestor stack above `index`: nested sticky never releases frames on capacity. */
+  #contextHeight(index: number): number {
     if (getRowFlow(this.#grid)?.exhausted?.()) return 0;
-    const height = this.#heightAt(index);
     let context = 0;
     for (let parent = this.#index.parents[index]; parent !== -1; parent = this.#index.parents[parent]) {
-      const parentHeight = this.#heightAt(parent);
-      if (context + parentHeight + height > available) break;
-      context += parentHeight;
+      context += this.#heightAt(parent);
     }
     return context;
   }
@@ -549,7 +543,7 @@ export class ActiveAncestors implements RowWindow {
       return;
     }
     const height = this.#heightAt(index);
-    const context = this.#contextHeight(index, available);
+    const context = this.#contextHeight(index);
     // Physical row origin remains meaningful before and after grid intersection;
     // a clamped logical offset cannot bring an off-screen grid back into view.
     const top = rowsViewport.getBoundingClientRect().top + this.#offsetAt(index);

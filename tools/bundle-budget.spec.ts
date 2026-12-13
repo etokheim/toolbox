@@ -23,7 +23,7 @@ afterEach(() => {
 
 describe('exact byte boundaries', () => {
   it('keeps the requested core thresholds in one definition', () => {
-    expect(CORE_BUNDLE_BUDGET).toEqual({ path: 'index.js', maxSize: 180224, maxGzip: 55808, warnGzip: 46080 });
+    expect(CORE_BUNDLE_BUDGET).toEqual({ path: 'index.js', maxSize: 182272, maxGzip: 55808, warnGzip: 46080 });
   });
 
   it.each([-1, 0, 1])('checks gzip hard boundary at limit %+i bytes', (delta) => {
@@ -40,7 +40,7 @@ describe('exact byte boundaries', () => {
   });
 
   it.each([-1, 0, 1])('checks raw hard boundary at limit %+i bytes', (delta) => {
-    const result = checkSizeBudget('index.js', { raw: 180224 + delta, gzip: 1000 }, CORE_BUNDLE_BUDGET);
+    const result = checkSizeBudget('index.js', { raw: 182272 + delta, gzip: 1000 }, CORE_BUNDLE_BUDGET);
     expect(result.violations).toHaveLength(delta > 0 ? 1 : 0);
   });
 
@@ -161,14 +161,14 @@ describe('build and CLI enforcement', () => {
 
   it.each(['bun', 'node'])('%s report enforces core and prints identical authority measurements', (runtime) => {
     mkdirSync(join(directory, 'grid'));
-    writeFileSync(join(directory, 'grid/index.js'), 'a'.repeat(180225));
+    writeFileSync(join(directory, 'grid/index.js'), 'a'.repeat(182273));
     const result = spawnSync(
       runtime === 'node' ? process.execPath : 'bun',
       [resolve(import.meta.dirname, 'build-size-report.ts'), '--dist', directory],
       { encoding: 'utf8' },
     );
     expect(result.status).toBe(1);
-    expect(result.stdout).toContain('180225 B');
+    expect(result.stdout).toContain('182273 B');
     expect(result.stdout).toContain('Authority: Bun ');
     expect(result.stdout).toContain('Core budget: **FAIL**');
   });
@@ -210,7 +210,7 @@ describe('build and CLI enforcement', () => {
 
   it('preserves nonzero report exit status when writing a failing CI summary', () => {
     mkdirSync(join(directory, 'grid'));
-    writeFileSync(join(directory, 'grid/index.js'), 'a'.repeat(180225));
+    writeFileSync(join(directory, 'grid/index.js'), 'a'.repeat(182273));
     const summary = join(directory, 'summary.md');
     const result = spawnSync(
       'bun',

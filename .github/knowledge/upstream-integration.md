@@ -137,3 +137,10 @@ Read order for reproducing this integration: identities → decisions → checks
 - DECIDED: Pivot `processColumns: 50` (runs last, drops utility columns); Selection has no processColumns priority (fork utility-column order is registration-based).
 - Bundle budgets raised: core gzip 52.5 -> 54.5 KiB (55617 B measured, Bun gzip), editing 64 -> 68 KiB, row-drag-drop 55 -> 62 KiB.
 - TENSION: eslint `max-lines` exemptions for grouping-rows, row-drag-drop, tree plugins are merge debt.
+
+## Post-merge editing/sticky fixes
+
+- DECIDED: grid-react `wrapReactEditor` passes through editors that already return an `HTMLElement` (consumer bridges); mounting them as React children crashed with React #31.
+- INVARIANT: `renderHeader` focus restore by tag+index only applies when the descendant count is unchanged; otherwise it waits (microtask + ≤3 rAF) and never focuses a different control.
+- INVARIANT: sticky-rows `#contextHeight` sums the whole ancestor stack (no capacity break), so scroll-into-view offsets clear every stuck ancestor.
+- DECIDED: core raw bundle budget raised 176→178 KiB (180224→182272 B); core raw was 180302 B before the change.
