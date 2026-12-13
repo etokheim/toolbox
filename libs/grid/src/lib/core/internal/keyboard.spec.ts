@@ -845,6 +845,16 @@ describe('keyboard navigation', () => {
       expect(scrollEl.scrollTop).toBe(150);
     });
 
+    it('lands a row just below the top overlay when the bottom overlay leaves no room', () => {
+      const { grid, scrollEl } = makeVirtualGrid(9, { top: 200, bottom: 120 });
+      scrollEl.scrollTop = 0;
+
+      key(grid, 'ArrowDown'); // → row 10, y = 300
+
+      expect(grid._focusRow).toBe(10);
+      expect(scrollEl.scrollTop).toBe(100); // 300 - 200
+    });
+
     it('never writes a negative scrollTop for rows near the top', () => {
       const { grid, scrollEl } = makeVirtualGrid(1, { top: 60, bottom: 0 });
       scrollEl.scrollTop = 30;
