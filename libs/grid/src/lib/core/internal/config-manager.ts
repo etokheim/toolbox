@@ -961,6 +961,8 @@ export class ConfigManager<T = unknown> {
    * Clear the light DOM columns cache.
    */
   clearLightDomCache(): void {
+    // Light-DOM columns are a merge source: dropping parsed ones must rebuild the effective columns.
+    if (this.#lightDomColumnsCache?.length) this.#sourcesChanged = true;
     this.#lightDomColumnsCache = undefined;
     this.#lightDomTypeDefaultsCache = undefined;
   }

@@ -543,7 +543,8 @@ export class ActiveAncestors implements RowWindow {
       return;
     }
     const height = this.#heightAt(index);
-    const context = this.#contextHeight(index);
+    // A stack taller than the viewport must still leave room for the row itself.
+    const context = Math.min(this.#contextHeight(index), Math.max(0, available - height));
     // Physical row origin remains meaningful before and after grid intersection;
     // a clamped logical offset cannot bring an off-screen grid back into view.
     const top = rowsViewport.getBoundingClientRect().top + this.#offsetAt(index);

@@ -117,12 +117,12 @@ describe('FocusManager.scrollToRow — vertical offsets (#449)', () => {
     expect(scrollEl.scrollTop).toBe(999);
   });
 
-  it('ignores offsets that would leave no usable viewport', () => {
+  it('caps an overlay taller than the viewport instead of ignoring it', () => {
     const { manager, scrollEl } = createManager({ top: 400, bottom: 0 }, 111);
 
     manager.scrollToRow(20, { align: 'start' });
 
-    expect(scrollEl.scrollTop).toBe(111);
+    expect(scrollEl.scrollTop).toBe(330); // overlay capped at viewport - row: 600 - 270
   });
 
   it('never writes a negative scrollTop near the top of the dataset', () => {

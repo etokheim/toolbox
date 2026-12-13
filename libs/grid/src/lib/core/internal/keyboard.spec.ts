@@ -835,14 +835,14 @@ describe('keyboard navigation', () => {
       expect(scrollEl.scrollTop).toBe(120);
     });
 
-    it('ignores offsets that would leave no usable viewport', () => {
-      const { grid, scrollEl } = makeVirtualGrid(5, { top: 400, bottom: 0 });
-      scrollEl.scrollTop = 150;
+    it('caps a top overlay taller than the viewport so the row still lands at the bottom edge', () => {
+      const { grid, scrollEl } = makeVirtualGrid(9, { top: 400, bottom: 0 });
+      scrollEl.scrollTop = 0;
 
-      key(grid, 'ArrowUp');
+      key(grid, 'ArrowDown'); // → row 10, y = 300
 
-      expect(grid._focusRow).toBe(4);
-      expect(scrollEl.scrollTop).toBe(150);
+      expect(grid._focusRow).toBe(10);
+      expect(scrollEl.scrollTop).toBe(30); // 300 - (300 - 30)
     });
 
     it('lands a row just below the top overlay when the bottom overlay leaves no room', () => {
