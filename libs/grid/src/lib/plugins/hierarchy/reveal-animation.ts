@@ -1,12 +1,6 @@
 const REVEAL_CLASSES = ['tbw-tree-slide-in', 'tbw-tree-fade-in', 'tbw-group-slide-in', 'tbw-group-fade-in'];
 /** Keyframes owned by reveal / settle classes (see toggle-motion.css); legacy class names kept for overrides. */
-const OWNED_ANIMATIONS = new Set([
-  ...REVEAL_CLASSES,
-  'tbw-reveal-move',
-  'tbw-reveal-fade',
-  'tbw-reveal-highlight',
-  'tbw-row-settle',
-]);
+const OWNED_ANIMATIONS = new Set([...REVEAL_CLASSES, 'tbw-reveal-move', 'tbw-reveal-fade', 'tbw-row-settle']);
 
 type Vars = Readonly<Record<string, string>>;
 
@@ -45,7 +39,7 @@ export class RevealAnimation {
     this.#release(element);
     const finish = (event: Event) => {
       if (event.target !== element || !OWNED_ANIMATIONS.has((event as AnimationEvent).animationName)) return;
-      // A class runs several keyframes (move, fade, tint); release after the last one.
+      // A class runs several keyframes (move, fade); release after the last one.
       const running = element
         .getAnimations?.()
         .some((a) => OWNED_ANIMATIONS.has((a as CSSAnimation).animationName) && a.playState !== 'finished');

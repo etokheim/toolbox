@@ -66,7 +66,7 @@ describe('resolveToggleMotion', () => {
   it('maps plugin animation + grid setting + user preference to a mode', () => {
     expect(resolveToggleMotion('slide', true, 'on')).toBe('full');
     expect(resolveToggleMotion(false, true, 'on')).toBe(false);
-    // Reduced motion keeps fade + tint, not travel.
+    // Reduced motion keeps fade, not travel.
     expect(resolveToggleMotion('slide', false, 'reduced-motion')).toBe('fade');
     expect(resolveToggleMotion('slide', false, undefined)).toBe('fade');
     // Explicitly disabled animation stays off.
@@ -293,7 +293,7 @@ describe('ToggleMotion: hover refresh after motion', () => {
     return { ...f, sync, frame, flush, run: (a: Animation[]) => (running = a) };
   }
 
-  it('expand: refreshes once after every move/settle animation ends, ignoring the tint and unrelated ones', async () => {
+  it('expand: refreshes once after every move/settle animation ends, ignoring unrelated ones', async () => {
     const { host, body, setRows, sync, frame, flush, run } = setup([1, 1]);
     const motion = new ToggleMotion();
     motion.capture(host, keyOf, 'r0', false);
@@ -304,7 +304,7 @@ describe('ToggleMotion: hover refresh after motion', () => {
     ]);
     const move = animation('tbw-reveal-move');
     const settle = animation('tbw-row-settle');
-    run([move, settle, animation('tbw-reveal-highlight'), animation('spinner')]);
+    run([move, settle, animation('spinner')]);
     motion.layout(host, keyOf, [rowsOf(body)[1]], full);
     frame();
     move.settle();

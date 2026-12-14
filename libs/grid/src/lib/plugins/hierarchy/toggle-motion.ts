@@ -4,7 +4,7 @@ import type { RowElementInternal } from '../../core/types';
 import { RevealAnimation, stripRevealAnimation } from './reveal-animation';
 import { clipKeyframes, parseEasing, parseTime, tail, type Easing, type Mover } from './reveal-clip';
 
-/** Resolved motion for one render: travel + settle + ghosts, fade + tint only, or nothing. */
+/** Resolved motion for one render: travel + settle + ghosts, fade only, or nothing. */
 export type ToggleMotionMode = 'full' | 'fade' | false;
 
 /** Default exponent of the ease-in stagger curve (`--tbw-toggle-stagger-curve`). */
@@ -16,7 +16,7 @@ const DEFAULT_DISTANCE = 32;
 const PINNED = '.tbw-ancestor-live, [data-stuck], .tbw-sticky-row';
 /** PinnedRows scoped footers: absolutely placed in `.rows`; `data-level` is the owner row's `aria-level`. */
 const FOOTERS = ':scope > .tbw-scoped-footer';
-/** Keyframes that move or uncover content; the new-row tint is excluded (nothing moves). */
+/** Keyframes that move or uncover content. */
 const MOVING = new Set(['tbw-reveal-move', 'tbw-reveal-fade', 'tbw-row-settle', 'tbw-ghost-move', 'tbw-ghost-band']);
 
 /**
@@ -45,7 +45,7 @@ export function revealOrder(offset: number, height: number, curve = DEFAULT_STAG
 /**
  * Resolve the motion a hierarchy plugin may run for one toggle render.
  * `enabled` is the plugin's `isAnimationEnabled`; when it is false because the
- * user prefers reduced motion, the reveal tint and fade still run (no travel).
+ * user prefers reduced motion, the reveal fade still runs (no travel).
  */
 export function resolveToggleMotion(
   animation: 'slide' | 'fade' | false | undefined,
