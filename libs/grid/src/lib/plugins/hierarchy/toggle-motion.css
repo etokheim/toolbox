@@ -12,8 +12,6 @@
  *   --tbw-toggle-stagger-curve     stagger exponent: delay = stagger × (y / revealHeight)^curve (3)
  *   --tbw-toggle-enter-opacity     entering rows' start opacity (0.6)
  *   --tbw-toggle-collapse-window   max visible ghost band on collapse (2 × distance)
- *   --tbw-reveal-highlight-color   new-row tint              (accent at 16%)
- *   --tbw-reveal-highlight-duration tint fade-out            (600ms)
  *
  * PinnedRows scoped footers created by a reveal (or moved by it) share these classes.
  *
@@ -27,14 +25,11 @@
       animation:
         tbw-reveal-move var(--tbw-toggle-motion-duration, 240ms)
           var(--tbw-toggle-motion-easing, cubic-bezier(0.16, 1, 0.3, 1)) var(--_tbw-reveal-delay) backwards,
-        tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
-        tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
+        tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards;
     }
 
     :is(.data-grid-row, .tbw-scoped-footer):is(.tbw-tree-fade-in, .tbw-group-fade-in) {
-      animation:
-        tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
-        tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
+      animation: tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards;
     }
 
     :is(.data-grid-row, .tbw-scoped-footer):is(
@@ -74,13 +69,11 @@
     }
   }
 
-  /* Reduced motion (default grid mode): no travel — fade + highlight only. */
+  /* Reduced motion (default grid mode): no travel — fade only. */
   @media (prefers-reduced-motion: reduce) {
     tbw-grid[data-animation-mode='reduced-motion'] {
       :is(.data-grid-row, .tbw-scoped-footer):is(.tbw-tree-slide-in, .tbw-group-slide-in) {
-        animation:
-          tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards,
-          tbw-reveal-highlight var(--tbw-reveal-highlight-duration, 600ms) ease-out var(--_tbw-reveal-delay) backwards;
+        animation: tbw-reveal-fade var(--tbw-toggle-fade-duration, 180ms) linear var(--_tbw-reveal-delay) backwards;
       }
       :is(.data-grid-row, .tbw-scoped-footer).tbw-row-settle {
         animation: none;
@@ -104,16 +97,6 @@
   @keyframes tbw-reveal-fade {
     from {
       opacity: var(--tbw-toggle-enter-opacity, 0.6);
-    }
-  }
-
-  @keyframes tbw-reveal-highlight {
-    from {
-      box-shadow: inset 0 0 0 100vmax
-        var(--tbw-reveal-highlight-color, color-mix(in srgb, var(--tbw-color-accent, #1a73e8) 16%, transparent));
-    }
-    to {
-      box-shadow: inset 0 0 0 100vmax transparent;
     }
   }
 
